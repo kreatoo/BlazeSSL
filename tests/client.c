@@ -56,12 +56,10 @@ int main(int argc, char **argv) {
     dump_openssl_error_stack();
     assert(SSL_CTX_get_verify_mode(ctx) == SSL_VERIFY_PEER);
     assert(SSL_CTX_get_verify_callback(ctx) == NULL);
-    TRACE(sk_X509_OBJECT_num(
-        X509_STORE_get0_objects(SSL_CTX_get_cert_store(ctx))));
+    TRACE(store_object_count(SSL_CTX_get_cert_store(ctx)));
     TRACE(SSL_CTX_load_verify_file(ctx, cacert));
     dump_openssl_error_stack();
-    TRACE(sk_X509_OBJECT_num(
-        X509_STORE_get0_objects(SSL_CTX_get_cert_store(ctx))));
+    TRACE(store_object_count(SSL_CTX_get_cert_store(ctx)));
   }
   printf("SSL_CTX_get_verify_depth default %d\n",
          SSL_CTX_get_verify_depth(ctx));
@@ -110,7 +108,17 @@ int main(int argc, char **argv) {
   printf("SSL_get_servername: %s (%d)\n",
          SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name),
          SSL_get_servername_type(ssl));
+  // SSL_set1_host is deprecated in OpenSSL 4.0 in favour of
+  // SSL_set1_dnsname, but the latter is new in 4.0.  Keep using the old call
+  // so the same behaviour is tested on all supported OpenSSL versions.
+#if OPENSSL_VERSION_MAJOR >= 4
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
   TRACE(SSL_set1_host(ssl, host));
+#if OPENSSL_VERSION_MAJOR >= 4
+#pragma GCC diagnostic pop
+#endif
   dump_openssl_error_stack();
   TRACE(SSL_set_fd(ssl, sock));
   dump_openssl_error_stack();

@@ -1,0 +1,117 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  containers:
+    name: ${{ matrix.name }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-24.04
+            os: ubuntu-24.04
+            arch: x86-64
+          - name: debian-13
+            os: ubuntu-24.04
+            arch: x86-64
+          - name: ubuntu-26.10
+            os: ubuntu-24.04
+            arch: x86-64
+          - name: arch
+            os: ubuntu-24.04
+            arch: x86-64
+          - name: debian-13
+            os: ubuntu-24.04-arm
+            arch: arm64
+          - name: ubuntu-26.10
+            os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run tests in container
+        run: ci/test.sh ${{ matrix.name }}
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check src/entry.rs formatting
+        run: ./admin/format --all -- --check
+
+  c-format:
+    name: C format
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format
+
+      - name: Check C formatting
+        run: make format-check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev lld pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings -A unknown-lints
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev lld pkg-config
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+      - run: rustup override set "nightly-$(curl -s https://rust-lang.github.io/rustup-components-history/x86_64-unknown-linux-gnu/miri)"
+      - run: rustup component add miri
+      - run: cargo miri test

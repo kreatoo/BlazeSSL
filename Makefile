@@ -2,6 +2,12 @@ CARGO ?= cargo
 NFPM ?= nfpm
 CARGOFLAGS += --locked
 
+# The ABI (SONAME major) comes from the OpenSSL headers pkg-config finds.
+OPENSSL_VERSION := $(shell pkg-config --modversion openssl 2>/dev/null)
+SSL_ABI := $(firstword $(subst ., ,$(OPENSSL_VERSION)))
+BLAZESSL_ABI ?= $(SSL_ABI)
+export BLAZESSL_ABI
+
 CFLAGS := -Werror -Wall -Wextra -Wpedantic -g $(shell pkg-config --cflags openssl)
 PROFILE := debug
 
@@ -20,7 +26,17 @@ ifneq (,$(TARGET))
 	CARGOFLAGS += --target $(TARGET)
 endif
 
-all: target/ciphers target/client target/config target/constants target/server target/$(PROFILE)/libssl.so.3
+SSL_ABI_VALID := $(filter 3 4,$(SSL_ABI))
+SSL_LIB = target/$(PROFILE)/libssl.so.$(if $(SSL_ABI_VALID),$(SSL_ABI),unknown)
+
+.PHONY: check-openssl
+check-openssl:
+	@test -n "$(SSL_ABI_VALID)" || { \
+		echo "error: could not determine OpenSSL ABI from pkg-config (version '$(OPENSSL_VERSION)', expected 3 or 4)" >&2; \
+		exit 1; \
+	}
+
+all: check-openssl target/ciphers target/client target/config target/constants target/server $(SSL_LIB)
 
 test: all
 	${CARGO} test $(CARGOFLAGS)
@@ -31,13 +47,13 @@ integration: all
 target:
 	mkdir -p $@
 
-target/$(PROFILE)/libssl.so.3: target/$(PROFILE)/libssl.so
-	cp -v $^ $@
+$(SSL_LIB): target/$(PROFILE)/libssl.so
+	cp -v $< $@
 
-target/$(PROFILE)/libssl.so: *.rs src/*.rs Cargo.toml
+target/$(PROFILE)/libssl.so: build.rs Cargo.toml Cargo.lock $(wildcard src/*.rs src/*/*.rs abi/*)
 	${CARGO} build $(CARGOFLAGS)
 
-target/%.o: tests/%.c | target
+target/%.o: tests/%.c tests/helpers.h | target
 	$(CC) -o $@ -c $< $(CFLAGS)
 
 target/ciphers: target/ciphers.o
@@ -71,16 +87,18 @@ format-check:
 
 package: package-deb package-rpm
 
-package-deb: dist/nfpm.yaml target/release/libssl.so.3 target/VERSION
+package-deb: check-openssl dist/nfpm.yaml target/release/libssl.so.$(SSL_ABI) target/VERSION
 	mkdir --parents target/dist
 	env VERSION=$(shell $(CARGO) get package.version) \
 	    VERSION_PRERELEASE=$(shell $(CARGO) get package.version --pre) \
+	    SSL_ABI=$(SSL_ABI) \
 	    $(NFPM) package --config $< --target target/dist --packager deb
 
-package-rpm: dist/nfpm.yaml target/release/libssl.so.3 target/VERSION
+package-rpm: check-openssl dist/nfpm.yaml target/release/libssl.so.$(SSL_ABI) target/VERSION
 	mkdir --parents target/dist
 	env VERSION=$(shell $(CARGO) get package.version) \
 	    VERSION_PRERELEASE=$(shell $(CARGO) get package.version --pre) \
+	    SSL_ABI=$(SSL_ABI) \
 	    $(NFPM) package --config $< --target target/dist --packager rpm
 
 target/VERSION: ALWAYS
@@ -130,4 +148,4 @@ test-package-fedora-40: package-rpm
 
 ALWAYS: ;
 
-.PHONY: all clean test integration format format-check package package-deb ALWAYS test-package test-package-deb
+.PHONY: all clean test integration format format-check package package-deb package-rpm ALWAYS test-package test-package-deb check-openssl

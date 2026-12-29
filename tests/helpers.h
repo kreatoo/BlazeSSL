@@ -4,8 +4,23 @@
 #include <stdio.h>
 
 #include <openssl/err.h>
+#include <openssl/opensslv.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+
+static int store_object_count(X509_STORE *store) {
+#if OPENSSL_VERSION_MAJOR >= 4
+  STACK_OF(X509_OBJECT) *objects = X509_STORE_get1_objects(store);
+  if (objects == NULL) {
+    return -1;
+  }
+  int count = sk_X509_OBJECT_num(objects);
+  sk_X509_OBJECT_pop_free(objects, X509_OBJECT_free);
+  return count;
+#else
+  return sk_X509_OBJECT_num(X509_STORE_get0_objects(store));
+#endif
+}
 
 static int trace(int rc, const char *str) {
   printf("%s: %d\n", str, rc);

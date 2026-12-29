@@ -1,7 +1,8 @@
 use std::io::Read;
 use std::ops::{Add, Deref};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic;
+use std::sync::{atomic, OnceLock};
 use std::{fmt, fs, net, thread, time};
 
 use pretty_assertions::assert_eq;
@@ -73,7 +74,7 @@ fn client_unauthenticated() {
         .map(output_with_default_groups)
         .unwrap();
 
-    let rustls_insecure_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_insecure_output = compat_command()
         .args(["target/client", "localhost", &port_str, "insecure"])
         .stdout(Stdio::piped())
         .output()
@@ -96,7 +97,7 @@ fn client_unauthenticated() {
         .map(output_with_default_groups)
         .unwrap();
 
-    let rustls_secure_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_secure_output = compat_command()
         .args([
             "target/client",
             "localhost",
@@ -126,7 +127,7 @@ fn client_unauthenticated() {
         .map(output_with_default_groups)
         .unwrap();
 
-    let rustls_offered_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_offered_output = compat_command()
         .args([
             "target/client",
             "localhost",
@@ -193,7 +194,7 @@ fn client_auth() {
         .map(print_output)
         .unwrap();
 
-    let rustls_authed_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_authed_output = compat_command()
         .args([
             "target/client",
             "localhost",
@@ -223,7 +224,7 @@ fn client_auth() {
         .map(print_output)
         .unwrap();
 
-    let rustls_failed_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_failed_output = compat_command()
         .args([
             "target/client",
             "localhost",
@@ -251,7 +252,7 @@ fn client_real_world() {
         .map(output_with_default_groups)
         .unwrap();
 
-    let rustls_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_output = compat_command()
         .env("NO_ECHO", "1")
         .args(["target/client", "jbp.io", "443", "default"])
         .stdout(Stdio::piped())
@@ -273,7 +274,7 @@ fn config() {
         .map(print_output)
         .unwrap();
 
-    let rustls_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_output = compat_command()
         .args(["target/config"])
         .stdout(Stdio::piped())
         .output()
@@ -294,7 +295,7 @@ fn constants() {
         .map(print_output)
         .unwrap();
 
-    let rustls_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_output = compat_command()
         .args(["target/constants"])
         .stdout(Stdio::piped())
         .output()
@@ -315,7 +316,7 @@ fn ciphers() {
         .map(print_output)
         .unwrap();
 
-    let rustls_output = Command::new("tests/maybe-valgrind.sh")
+    let rustls_output = compat_command()
         .args(["target/ciphers"])
         .stdout(Stdio::piped())
         .output()
@@ -369,7 +370,7 @@ fn server() {
     let openssl_output = print_output(openssl_server.wait_with_timeout());
 
     let mut rustls_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args([
                 "target/server",
                 "0",
@@ -409,7 +410,7 @@ fn server() {
     let openssl_output = print_output(openssl_server.wait_with_timeout());
 
     let mut rustls_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args([
                 "target/server",
                 "0",
@@ -454,7 +455,7 @@ fn server() {
     let openssl_output = print_output(openssl_server.wait_with_timeout());
 
     let mut rustls_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args([
                 "target/server",
                 "0",
@@ -517,7 +518,7 @@ fn server_with_key_algorithm(key_type: &str, sig_algs: &str, version_flag: &str)
     let openssl_output = output_with_default_groups(openssl_server.wait_with_timeout());
 
     let mut rustls_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args([
                 "target/server",
                 "0",
@@ -613,7 +614,7 @@ fn nginx() {
     fs::write("target/nginx-tmp/basic/html/large.html", &big_file).unwrap();
 
     let nginx_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args([
                 "nginx",
                 "-g",
@@ -718,7 +719,7 @@ fn nginx_1_24() {
     .unwrap();
 
     let nginx_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args([
                 "nginx",
                 "-g",
@@ -834,7 +835,7 @@ fn nginx_version() -> (u32, u32) {
 #[ignore]
 fn haproxy() {
     fs::write(
-        "test-ca/rsa/server.both",
+        "target/server.both",
         (fs::read_to_string("test-ca/rsa/server.key").unwrap()
             + &fs::read_to_string("test-ca/rsa/server.cert").unwrap())
             .as_bytes(),
@@ -842,7 +843,7 @@ fn haproxy() {
     .unwrap();
 
     let mut haproxy_server = KillOnDrop(Some(
-        Command::new("tests/maybe-valgrind.sh")
+        compat_command()
             .args(["haproxy", "-VVV", "-dv", "--", "tests/haproxy.conf"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -936,6 +937,58 @@ fn haproxy() {
 
     // eventually we will want there to be zero of these.
     assert!(stderr.matches("OpenSSL error").count() > 0);
+}
+
+fn openssl_abi() -> &'static str {
+    static ABI: OnceLock<String> = OnceLock::new();
+    ABI.get_or_init(|| {
+        let output = Command::new("pkg-config")
+            .args(["--modversion", "openssl"])
+            .output()
+            .expect("failed to run pkg-config --modversion openssl");
+        assert!(
+            output.status.success(),
+            "pkg-config --modversion openssl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let version = String::from_utf8(output.stdout).expect("pkg-config output was not utf8");
+        let abi = version.trim().split('.').next().unwrap_or("").to_string();
+        assert!(
+            abi == "3" || abi == "4",
+            "unexpected OpenSSL version from pkg-config: {version:?}"
+        );
+        abi
+    })
+    .as_str()
+}
+
+fn target_profile_dir() -> PathBuf {
+    let mut dir = fs::canonicalize(std::env::current_exe().expect("current_exe failed"))
+        .expect("failed to canonicalize current_exe");
+    dir.pop(); // remove the test executable name
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.pop();
+    }
+    dir
+}
+
+/// Run a test binary or program against the library we built.
+///
+/// The ABI comes from the installed OpenSSL headers, so the matching
+/// libssl.so.<abi> is loaded from the cargo profile directory.
+fn compat_command() -> Command {
+    let abi = openssl_abi();
+    let dir = target_profile_dir();
+    let lib = dir.join(format!("libssl.so.{abi}"));
+    assert!(
+        lib.exists(),
+        "missing {}; build the library first (run via make test or make integration)",
+        lib.display()
+    );
+    let mut cmd = Command::new("tests/maybe-valgrind.sh");
+    cmd.env("BLAZESSL_ABI", abi);
+    cmd.env("BLAZESSL_LIBSSL_DIR", &dir);
+    cmd
 }
 
 struct KillOnDrop(Option<Child>);

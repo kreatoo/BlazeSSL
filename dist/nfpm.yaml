@@ -17,7 +17,7 @@ recommends:
 - curl
 
 contents:
-- src: ./target/release/libssl.so.3
+- src: ./target/release/libssl.so.${SSL_ABI}
   dst: /usr/lib/x86_64-linux-gnu/rustls-libssl/
 
 - src: ./dist/bin/
