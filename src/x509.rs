@@ -1,17 +1,12 @@
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::{ptr, slice};
-use std::path::PathBuf;
-use std::{fs, io};
 
 use openssl_sys::{
     d2i_X509, i2d_X509, stack_st_X509, OPENSSL_free, OPENSSL_sk_new_null, OPENSSL_sk_num,
-    OPENSSL_sk_push, OPENSSL_sk_value, X509_STORE_add_cert, X509_STORE_free,
-    X509_STORE_get0_objects, X509_STORE_get1_all_certs, X509_STORE_new, X509_free, EVP_PKEY,
-    OPENSSL_STACK, X509, X509_STORE,
+    OPENSSL_sk_push, OPENSSL_sk_value, X509_STORE_free, X509_STORE_new, X509_free, EVP_PKEY,
+    OPENSSL_STACK, X509, X509_STORE, X509_VERIFY_PARAM,
 };
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
-use rustls::RootCertStore;
 
 use crate::error::Error;
 use crate::evp_pkey::EvpPkey;
@@ -253,63 +248,73 @@ impl OwnedX509Store {
         Self { raw: store }
     }
 
-    pub fn add(
-        &mut self,
-        cert_ders: impl IntoIterator<Item = CertificateDer<'static>>,
-    ) -> Result<(), Error> {
-        for cert_der in cert_ders {
-            let item = OwnedX509::parse_der(cert_der.as_ref())
-                .ok_or_else(|| Error::bad_data("cannot parse certificate"))?;
-            match unsafe { X509_STORE_add_cert(self.raw, item.borrow_ref()) } {
-                1 => {}
-                _ => {
-                    return Err(Error::bad_data("cannot X509_STORE_add_cert"));
-                }
+    /// Create a new one, by incrementing an existing ref.
+    pub fn new_incref(store: *mut X509_STORE) -> Self {
+        unsafe { X509_STORE_up_ref(store) };
+        Self { raw: store }
+    }
+
+    // These report failure on the OpenSSL error stack themselves, so they only return
+    // whether they worked.
+
+    /// Trust the certificates in the PEM file `path`.
+    pub fn load_file(&self, path: &CStr) -> bool {
+        unsafe { X509_STORE_load_file(self.raw, path.as_ptr()) == 1 }
+    }
+
+    /// Look for issuers in the hashed directory `path` when they are needed.
+    pub fn load_path(&self, path: &CStr) -> bool {
+        unsafe { X509_STORE_load_path(self.raw, path.as_ptr()) == 1 }
+    }
+
+    /// Look for issuers in the `OSSL_STORE` at `uri` when they are needed.
+    pub fn load_store(&self, uri: &CStr) -> bool {
+        unsafe { X509_STORE_load_store(self.raw, uri.as_ptr()) == 1 }
+    }
+
+    /// Use the system's default certificate file, directory and store.
+    pub fn use_default_paths(&self) -> bool {
+        unsafe { X509_STORE_set_default_paths(self.raw) == 1 }
+    }
+
+    pub fn use_default_file(&self) -> bool {
+        const X509_L_FILE_LOAD: c_int = 1;
+        self.use_default(unsafe { X509_LOOKUP_file() }, X509_L_FILE_LOAD)
+    }
+
+    pub fn use_default_dir(&self) -> bool {
+        const X509_L_ADD_DIR: c_int = 2;
+        self.use_default(unsafe { X509_LOOKUP_hash_dir() }, X509_L_ADD_DIR)
+    }
+
+    pub fn use_default_store(&self) -> bool {
+        const X509_L_ADD_STORE: c_int = 3;
+        self.use_default(unsafe { X509_LOOKUP_store() }, X509_L_ADD_STORE)
+    }
+
+    fn use_default(&self, method: *mut X509LookupMethod, command: c_int) -> bool {
+        const X509_FILETYPE_DEFAULT: c_long = 3;
+        unsafe {
+            let lookup = X509_STORE_add_lookup(self.raw, method);
+            if lookup.is_null() {
+                return false;
             }
+            // A default location that does not exist is not an error.
+            ERR_set_mark();
+            X509_LOOKUP_ctrl(
+                lookup,
+                command,
+                ptr::null(),
+                X509_FILETYPE_DEFAULT,
+                ptr::null_mut(),
+            );
+            ERR_pop_to_mark();
         }
-
-        Ok(())
-    }
-
-    pub fn add_from_files(
-        &mut self,
-        file_names: impl IntoIterator<Item = PathBuf>,
-    ) -> Result<(), Error> {
-        self.add(load_certs(file_names.into_iter())?)
-    }
-
-    pub fn to_root_store(&self) -> Result<RootCertStore, rustls::Error> {
-        let ptr = unsafe { X509_STORE_get1_all_certs(self.raw) };
-
-        if ptr.is_null() {
-            return Err(rustls::Error::General(
-                "cannot retrieve trusted certs".to_string(),
-            ));
-        }
-
-        let certs = OwnedX509Stack::new(ptr);
-        let mut ret = RootCertStore::empty();
-
-        for i in 0..certs.len() {
-            ret.add(certs.item(i).der_bytes().into())?;
-        }
-
-        Ok(ret)
+        true
     }
 
     pub fn pointer(&self) -> *mut X509_STORE {
         self.raw
-    }
-
-    pub fn len(&self) -> usize {
-        match unsafe { OPENSSL_sk_num(X509_STORE_get0_objects(self.raw) as *const OPENSSL_STACK) } {
-            -1 | 0 => 0,
-            i => i as usize,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -338,31 +343,86 @@ impl Drop for OwnedX509Store {
     }
 }
 
-unsafe impl Send for OwnedX509Store {}
-unsafe impl Sync for OwnedX509Store {}
+/// Safe, owning wrapper around an OpenSSL `X509_VERIFY_PARAM`.
+#[derive(Debug)]
+pub struct OwnedVerifyParam {
+    raw: *mut X509_VERIFY_PARAM,
+}
 
-pub(crate) fn load_certs<'a>(
-    file_names: impl Iterator<Item = PathBuf>,
-) -> Result<Vec<CertificateDer<'a>>, Error> {
-    let mut certs = Vec::new();
-    for file_name in file_names {
-        let mut file_reader = match fs::File::open(file_name.clone()) {
-            Ok(content) => io::BufReader::new(content),
-            Err(err) => return Err(Error::from_io(err).raise()),
-        };
+impl OwnedVerifyParam {
+    /// Create a new one that starts with the settings of `parent`.
+    pub fn inherit(parent: &Self) -> Self {
+        let ret = Self::default();
+        unsafe { X509_VERIFY_PARAM_inherit(ret.raw, parent.raw) };
+        ret
+    }
 
-        for cert in CertificateDer::pem_reader_iter(&mut file_reader) {
-            match cert {
-                Ok(cert) => certs.push(cert),
-                Err(err) => {
-                    log::trace!("Failed to parse {file_name:?}: {err:?}");
-                    return Err(Error::from_pem(err).raise());
-                }
-            };
+    /// Leaks our pointer to the caller, who may change the settings. We retain ownership.
+    pub fn pointer(&self) -> *mut X509_VERIFY_PARAM {
+        self.raw
+    }
+
+    /// Take over every setting that is set in `other`.
+    pub fn copy_from(&self, other: *const X509_VERIFY_PARAM) -> bool {
+        unsafe { X509_VERIFY_PARAM_set1(self.raw, other) == 1 }
+    }
+
+    pub fn set_purpose(&self, purpose: c_int) -> bool {
+        unsafe { X509_VERIFY_PARAM_set_purpose(self.raw, purpose) == 1 }
+    }
+
+    pub fn set_trust(&self, trust: c_int) -> bool {
+        unsafe { X509_VERIFY_PARAM_set_trust(self.raw, trust) == 1 }
+    }
+
+    pub fn set_host_flags(&self, flags: c_uint) {
+        unsafe { X509_VERIFY_PARAM_set_hostflags(self.raw, flags) }
+    }
+
+    /// The name in the peer's certificate that matched. We retain ownership.
+    pub fn peer_name(&self) -> *const c_char {
+        unsafe { X509_VERIFY_PARAM_get0_peername(self.raw) }
+    }
+
+    pub fn depth(&self) -> c_int {
+        unsafe { X509_VERIFY_PARAM_get_depth(self.raw) }
+    }
+
+    pub fn set_depth(&self, depth: c_int) {
+        unsafe { X509_VERIFY_PARAM_set_depth(self.raw, depth) }
+    }
+
+    /// Expect a certificate for `host`, which may also be an IP address. None expects no name.
+    pub fn set_host(&self, host: Option<&CStr>) -> bool {
+        let host = host.map(CStr::as_ptr).unwrap_or_else(ptr::null);
+        unsafe {
+            if !host.is_null() && X509_VERIFY_PARAM_set1_ip_asc(self.raw, host) == 1 {
+                return true;
+            }
+            X509_VERIFY_PARAM_set1_host(self.raw, host, 0) == 1
         }
     }
-    Ok(certs)
 }
+
+impl Default for OwnedVerifyParam {
+    fn default() -> Self {
+        Self {
+            raw: unsafe { X509_VERIFY_PARAM_new() },
+        }
+    }
+}
+
+impl Drop for OwnedVerifyParam {
+    fn drop(&mut self) {
+        unsafe { X509_VERIFY_PARAM_free(self.raw) };
+    }
+}
+
+// SAFETY: `X509` reference counts are atomic, and we never change a certificate.
+unsafe impl Send for OwnedX509Stack {}
+
+unsafe impl Send for OwnedX509Store {}
+unsafe impl Sync for OwnedX509Store {}
 
 extern "C" {
     /// XXX: these missing from openssl-sys(?) investigate why that is.
@@ -373,5 +433,45 @@ extern "C" {
     fn OPENSSL_sk_dup(st: *const OPENSSL_STACK) -> *mut OPENSSL_STACK;
     fn X509_up_ref(x: *mut X509) -> c_int;
     fn X509_STORE_up_ref(xs: *mut X509_STORE) -> c_int;
+    fn X509_STORE_load_file(xs: *mut X509_STORE, file: *const c_char) -> c_int;
+    fn X509_STORE_load_path(xs: *mut X509_STORE, path: *const c_char) -> c_int;
+    fn X509_STORE_load_store(xs: *mut X509_STORE, uri: *const c_char) -> c_int;
+    fn X509_STORE_set_default_paths(xs: *mut X509_STORE) -> c_int;
+    fn X509_STORE_add_lookup(xs: *mut X509_STORE, method: *mut X509LookupMethod)
+        -> *mut X509Lookup;
+    fn X509_LOOKUP_file() -> *mut X509LookupMethod;
+    fn X509_LOOKUP_hash_dir() -> *mut X509LookupMethod;
+    fn X509_LOOKUP_store() -> *mut X509LookupMethod;
+    fn X509_LOOKUP_ctrl(
+        lookup: *mut X509Lookup,
+        command: c_int,
+        argc: *const c_char,
+        argl: c_long,
+        ret: *mut *mut c_char,
+    ) -> c_int;
+    fn ERR_set_mark() -> c_int;
+    fn ERR_pop_to_mark() -> c_int;
+    fn X509_VERIFY_PARAM_new() -> *mut X509_VERIFY_PARAM;
+    fn X509_VERIFY_PARAM_free(param: *mut X509_VERIFY_PARAM);
+    fn X509_VERIFY_PARAM_inherit(
+        to: *mut X509_VERIFY_PARAM,
+        from: *const X509_VERIFY_PARAM,
+    ) -> c_int;
+    fn X509_VERIFY_PARAM_set1(to: *mut X509_VERIFY_PARAM, from: *const X509_VERIFY_PARAM) -> c_int;
+    fn X509_VERIFY_PARAM_set_purpose(param: *mut X509_VERIFY_PARAM, purpose: c_int) -> c_int;
+    fn X509_VERIFY_PARAM_set_trust(param: *mut X509_VERIFY_PARAM, trust: c_int) -> c_int;
+    fn X509_VERIFY_PARAM_set_hostflags(param: *mut X509_VERIFY_PARAM, flags: c_uint);
+    fn X509_VERIFY_PARAM_get0_peername(param: *const X509_VERIFY_PARAM) -> *const c_char;
+    fn X509_VERIFY_PARAM_get_depth(param: *const X509_VERIFY_PARAM) -> c_int;
+    fn X509_VERIFY_PARAM_set_depth(param: *mut X509_VERIFY_PARAM, depth: c_int);
+    fn X509_VERIFY_PARAM_set1_host(
+        param: *mut X509_VERIFY_PARAM,
+        name: *const c_char,
+        name_len: usize,
+    ) -> c_int;
+    fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509_VERIFY_PARAM, ip: *const c_char) -> c_int;
     fn X509_get0_pubkey(x: *const X509) -> *mut EVP_PKEY;
 }
+
+pub enum X509Lookup {}
+pub enum X509LookupMethod {}

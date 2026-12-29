@@ -9,14 +9,27 @@ pub extern "C" fn X509_STORE_new() -> *mut X509_STORE {
     Box::into_raw(Box::new(X509_STORE(())))
 }
 
+pub struct X509_VERIFY_PARAM(());
+
 #[no_mangle]
-pub extern "C" fn X509_STORE_get0_objects(s: *mut X509_STORE) -> *mut c_void {
-    ptr::null_mut()
+pub extern "C" fn X509_VERIFY_PARAM_new() -> *mut X509_VERIFY_PARAM {
+    Box::into_raw(Box::new(X509_VERIFY_PARAM(())))
 }
 
 #[no_mangle]
-pub extern "C" fn OPENSSL_sk_num(sk: *mut c_void) -> c_int {
-    0
+pub extern "C" fn X509_VERIFY_PARAM_inherit(
+    _to: *mut X509_VERIFY_PARAM,
+    _from: *const X509_VERIFY_PARAM,
+) -> c_int {
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn X509_VERIFY_PARAM_free(ptr: *mut X509_VERIFY_PARAM) {
+    if ptr.is_null() {
+        return;
+    }
+    drop(unsafe { Box::from_raw(ptr) });
 }
 
 #[no_mangle]

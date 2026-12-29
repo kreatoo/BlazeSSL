@@ -4,23 +4,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use rustls::client::ClientSessionMemoryCache;
-use rustls::client::ClientSessionStore;
-use rustls::server::StoresServerSessions;
+use rustls::server::{ProducesTickets, StoresServerSessions};
 
 use crate::entry::{
     SSL_CTX_new_session_cb, SSL_CTX_sess_get_cb, SSL_CTX_sess_remove_cb, SSL_CTX, SSL_SESSION,
 };
 use crate::not_thread_safe::NotThreadSafe;
+use crate::verifier::VerifyState;
 use crate::{callbacks, SslSession, SslSessionLookup};
 
-/// A container for session caches that can live inside
-/// an `SSL_CTX` but outlive a rustls `ServerConfig`/`ClientConfig`
+/// A container for the session cache that can live inside
+/// an `SSL_CTX` but outlive a rustls `ServerConfig`
 pub struct SessionCaches {
     max_size: usize,
-
-    /// the underlying client store. This outlives any given connection.
-    client: Option<Arc<dyn ClientSessionStore + Send + Sync>>,
 
     /// the underlying server store. This outlives any given connection.
     server: Arc<ServerSessionStorage>,
@@ -28,16 +24,8 @@ pub struct SessionCaches {
 
 impl SessionCaches {
     pub fn with_size(max_size: usize) -> Self {
-        // a user who has one `SSL_CTX` for both clients and servers will end
-        // up with twice as many sessions as this, since rustls caches
-        // client and server sessions separately.
-        //
-        // the common case is to have those separate (it is, for example,
-        // impossible to configure certs/keys separately for client and
-        // servers in a given `SSL_CTX`) so this should be ok.
         Self {
             max_size,
-            client: None,
             server: Arc::new(ServerSessionStorage::new(max_size)),
         }
     }
@@ -46,20 +34,9 @@ impl SessionCaches {
         self.server.set_ssl_ctx(ptr);
     }
 
-    /// Get a cache that can be used for an in-construction `ClientConnection`
-    pub fn get_client(&mut self) -> Arc<dyn ClientSessionStore + Send + Sync> {
-        Arc::clone(self.client.get_or_insert_with(|| {
-            Arc::new(ClientSessionMemoryCache::new(if self.max_size == 0 {
-                usize::MAX
-            } else {
-                self.max_size
-            }))
-        }))
-    }
-
     /// Get a cache that can be used for a single `ServerConnection`
-    pub fn get_server(&mut self) -> Arc<SingleServerCache> {
-        Arc::new(SingleServerCache::new(self.server.clone()))
+    pub fn get_server(&mut self, verify_state: Arc<VerifyState>) -> Arc<SingleServerCache> {
+        Arc::new(SingleServerCache::new(self.server.clone(), verify_state))
     }
 
     pub fn set_mode(&mut self, mode: u32) -> u32 {
@@ -83,8 +60,6 @@ impl SessionCaches {
         self.max_size = size;
         self.server
             .set_size(if size == 0 { usize::MAX } else { size });
-        // divergence: openssl can change the size without emptying the (client) cache
-        self.client.take();
         old_size
     }
 
@@ -106,7 +81,6 @@ impl SessionCaches {
 
     pub fn flush_all(&mut self) {
         self.server.flush_all();
-        self.client.take();
     }
 }
 
@@ -391,13 +365,15 @@ impl CacheParameters {
 #[derive(Debug)]
 pub struct SingleServerCache {
     parent: Arc<ServerSessionStorage>,
+    verify_state: Arc<VerifyState>,
     most_recent_session: Mutex<Option<Arc<NotThreadSafe<SslSession>>>>,
 }
 
 impl SingleServerCache {
-    fn new(parent: Arc<ServerSessionStorage>) -> Self {
+    fn new(parent: Arc<ServerSessionStorage>, verify_state: Arc<VerifyState>) -> Self {
         Self {
             parent,
+            verify_state,
             most_recent_session: Mutex::new(None),
         }
     }
@@ -433,7 +409,7 @@ impl SingleServerCache {
 
 impl StoresServerSessions for SingleServerCache {
     fn put(&self, id: Vec<u8>, value: Vec<u8>) -> bool {
-        if !self.is_enabled() {
+        if !self.is_enabled() || !self.verify_state.may_resume() {
             return false;
         }
 
@@ -513,6 +489,43 @@ impl StoresServerSessions for SingleServerCache {
 
     fn can_cache(&self) -> bool {
         self.is_enabled()
+    }
+}
+
+/// A ticketer for one connection, which issues tickets only if the connection may be resumed.
+#[derive(Debug)]
+pub struct VerifiedTicketer {
+    inner: Arc<dyn ProducesTickets>,
+    verify_state: Arc<VerifyState>,
+}
+
+impl VerifiedTicketer {
+    pub fn new(inner: Arc<dyn ProducesTickets>, verify_state: Arc<VerifyState>) -> Self {
+        Self {
+            inner,
+            verify_state,
+        }
+    }
+}
+
+impl ProducesTickets for VerifiedTicketer {
+    fn enabled(&self) -> bool {
+        self.inner.enabled()
+    }
+
+    fn lifetime(&self) -> u32 {
+        self.inner.lifetime()
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        match self.verify_state.may_resume() {
+            true => self.inner.encrypt(plain),
+            false => None,
+        }
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.inner.decrypt(cipher)
     }
 }
 

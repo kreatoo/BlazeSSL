@@ -1,142 +1,262 @@
+//! Checking the peer's certificate, the way OpenSSL's libssl does it.
+//!
+//! rustls runs the protocol and tells us when the peer has sent its certificates. libcrypto decides
+//! whether they are acceptable, using the application's trust store, parameters and callbacks. This
+//! follows `ssl_verify_internal` in OpenSSL's `ssl/ssl_cert.c`.
+
+use core::ffi::{c_int, c_void};
+use core::fmt;
+use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use openssl_sys::{
-    X509_V_ERR_CERT_HAS_EXPIRED, X509_V_ERR_CERT_NOT_YET_VALID, X509_V_ERR_CERT_REVOKED,
-    X509_V_ERR_HOSTNAME_MISMATCH, X509_V_ERR_INVALID_PURPOSE,
-    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, X509_V_ERR_UNSPECIFIED, X509_V_OK,
+    ERR_clear_error, X509_STORE_CTX_free, X509_STORE_CTX_get_error, X509_STORE_CTX_new,
+    X509_verify_cert, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM, X509_V_OK,
 };
-
 use rustls::{
-    client::{
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        verify_server_cert_signed_by_trust_anchor, verify_server_name,
-    },
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
-    server::{ParsedCertificate, WebPkiClientVerifier},
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
 };
 
-use crate::x509::OwnedX509Store;
+use crate::entry::{SSL_CTX_cert_verify_cb_func, SSL_verify_cb, SSL};
+use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::VerifyMode;
 
-/// This is a verifier that implements the selection of bad ideas from OpenSSL:
+/// What we learned from checking the peer's certificate.
 ///
-/// - that the SNI name and verified certificate server name are unrelated
-/// - that the server name can be empty, and that implicitly disables hostname verification
-/// - that the behaviour defaults to verifying nothing
+/// This belongs to an `SSL` and is shared with the rustls configuration of its connection.
 #[derive(Debug)]
-pub struct ServerVerifier {
-    x509_store: OwnedX509Store,
-
-    provider: Arc<CryptoProvider>,
-
-    /// Expected server name.
-    ///
-    /// `None` means server name verification is disabled.
-    verify_hostname: Option<ServerName<'static>>,
-
-    mode: VerifyMode,
-
-    last_result: AtomicI64,
-
-    last_sig_scheme: RwLock<Option<SignatureScheme>>,
+pub struct VerifyState {
+    /// An `X509_V_*` value. It starts as `X509_V_OK`, as in OpenSSL.
+    result: AtomicI64,
+    chain: Mutex<Option<OwnedX509Stack>>,
+    sig_scheme: RwLock<Option<SignatureScheme>>,
 }
 
-impl ServerVerifier {
+impl VerifyState {
+    pub fn result(&self) -> i64 {
+        self.result.load(Ordering::Acquire)
+    }
+
+    pub fn set_result(&self, result: i64) {
+        self.result.store(result, Ordering::Release);
+    }
+
+    /// Whether this connection may be resumed.
+    ///
+    /// A resumed connection does not check the certificate again, and rustls has nowhere to keep
+    /// the result. So if a callback let a bad certificate through, do not resume: the application
+    /// would read `X509_V_OK` the next time.
+    pub fn may_resume(&self) -> bool {
+        self.result() == X509_V_OK as i64
+    }
+
+    /// Borrow the chain libcrypto built. It is valid until the next check, or `SSL_free`.
+    pub fn chain(&self) -> *mut openssl_sys::stack_st_X509 {
+        match self.chain.lock() {
+            Ok(chain) => chain
+                .as_ref()
+                .map(|chain| chain.pointer())
+                .unwrap_or_else(ptr::null_mut),
+            Err(_) => ptr::null_mut(),
+        }
+    }
+
+    pub fn sig_scheme(&self) -> Option<SignatureScheme> {
+        self.sig_scheme.read().ok().and_then(|scheme| *scheme)
+    }
+
+    fn set_chain(&self, new: Option<OwnedX509Stack>) {
+        if let Ok(mut chain) = self.chain.lock() {
+            *chain = new;
+        }
+    }
+
+    fn set_sig_scheme(&self, new: SignatureScheme) {
+        if let Ok(mut scheme) = self.sig_scheme.write() {
+            *scheme = Some(new);
+        }
+    }
+}
+
+impl Default for VerifyState {
+    fn default() -> Self {
+        Self {
+            result: AtomicI64::new(X509_V_OK as i64),
+            chain: Mutex::new(None),
+            sig_scheme: RwLock::new(None),
+        }
+    }
+}
+
+/// How the application wants the peer's certificate checked.
+pub struct VerifyPolicy {
+    /// The connection, to give to callbacks.
+    pub ssl: *mut SSL,
+
+    /// Whether the peer is a client, that is, whether we are the server.
+    pub peer_is_client: bool,
+
+    pub mode: VerifyMode,
+    pub store: OwnedX509Store,
+
+    /// Borrowed from `ssl`, which owns the connection and therefore outlives this.
+    pub param: *mut X509_VERIFY_PARAM,
+
+    pub security_level: c_int,
+
+    /// Called for each certificate, and may overrule the result.
+    pub callback: SSL_verify_cb,
+
+    /// Replaces the whole check.
+    pub chain_callback: ChainCallback,
+}
+
+impl fmt::Debug for VerifyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyPolicy")
+            .field("peer_is_client", &self.peer_is_client)
+            .field("mode", &self.mode)
+            .field("security_level", &self.security_level)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Set by `SSL_CTX_set_cert_verify_callback`.
+#[derive(Clone, Copy)]
+pub struct ChainCallback {
+    pub cb: SSL_CTX_cert_verify_cb_func,
+    pub context: *mut c_void,
+}
+
+impl Default for ChainCallback {
+    fn default() -> Self {
+        Self {
+            cb: None,
+            context: ptr::null_mut(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Verifier {
+    policy: VerifyPolicy,
+    state: Arc<VerifyState>,
+    provider: Arc<CryptoProvider>,
+}
+
+// SAFETY: OpenSSL does not allow an `SSL` to be used by two threads at once. The raw pointers here
+// belong to the `SSL` that owns this object, so they are only used by the thread using that `SSL`.
+unsafe impl Send for Verifier {}
+unsafe impl Sync for Verifier {}
+
+impl Verifier {
     pub fn new(
-        x509_store: OwnedX509Store,
+        policy: VerifyPolicy,
+        state: Arc<VerifyState>,
         provider: Arc<CryptoProvider>,
-        mode: VerifyMode,
-        hostname: &Option<ServerName<'static>>,
     ) -> Self {
         Self {
-            x509_store,
+            policy,
+            state,
             provider,
-            verify_hostname: hostname.clone(),
-            mode,
-            last_result: AtomicI64::new(X509_V_ERR_UNSPECIFIED as i64),
-            last_sig_scheme: RwLock::new(None),
         }
     }
 
-    pub fn last_result(&self) -> i64 {
-        self.last_result.load(Ordering::Acquire)
-    }
-
-    pub fn update_last_result(&self, v: i64) {
-        self.last_result.store(v, Ordering::Relaxed);
-    }
-
-    pub fn last_sig_scheme(&self) -> Option<SignatureScheme> {
-        self.last_sig_scheme.read().ok().map(|scheme| *scheme)?
-    }
-
-    fn verify_server_cert_inner(
+    /// Check the peer's certificates, and record the result.
+    ///
+    /// Returns whether libcrypto and the callbacks accepted them. An error means the certificates
+    /// could not be checked at all, which is fatal whatever the verify mode.
+    fn check(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<(), Error> {
-        let end_entity = ParsedCertificate::try_from(end_entity)?;
-        let root_store = self.x509_store.to_root_store()?;
-        if root_store.is_empty() {
-            log::warn!("X509_STORE has no cached certificates");
+    ) -> Result<bool, Error> {
+        let parse = |der: &CertificateDer<'_>| {
+            OwnedX509::parse_der(der.as_ref())
+                .ok_or(Error::InvalidCertificate(CertificateError::BadEncoding))
+        };
+
+        let leaf = parse(end_entity)?;
+        let mut untrusted = OwnedX509Stack::empty();
+        untrusted.push(&leaf);
+        for der in intermediates {
+            untrusted.push(&parse(der)?);
         }
 
-        verify_server_cert_signed_by_trust_anchor(
-            &end_entity,
-            &root_store,
-            intermediates,
-            now,
-            self.provider.signature_verification_algorithms.all,
-        )?;
+        let internal = || Error::General("cannot set up certificate verification".to_string());
+        let ctx = StoreCtx::new().ok_or_else(internal)?;
+        let policy = &self.policy;
 
-        if let Some(server_name) = &self.verify_hostname {
-            verify_server_name(&end_entity, server_name)?;
-        }
+        // SAFETY: `ctx`, `leaf` and `untrusted` live until the end of this function, and
+        // `policy.param` as long as `self`. `ctx` keeps borrowed pointers to the others.
+        let accepted = unsafe {
+            if X509_STORE_CTX_init(
+                ctx.0,
+                policy.store.pointer(),
+                leaf.borrow_ref(),
+                untrusted.pointer(),
+            ) != 1
+            {
+                return Err(internal());
+            }
 
-        Ok(())
+            let param = X509_STORE_CTX_get0_param(ctx.0);
+            X509_VERIFY_PARAM_set_auth_level(param, policy.security_level);
+
+            if X509_STORE_CTX_set_ex_data(ctx.0, ssl_ex_data_index(), policy.ssl.cast()) != 1 {
+                return Err(internal());
+            }
+
+            let purpose = match policy.peer_is_client {
+                true => c"ssl_client",
+                false => c"ssl_server",
+            };
+            X509_STORE_CTX_set_default(ctx.0, purpose.as_ptr());
+
+            // Anything the application set on the connection wins over those defaults.
+            if X509_VERIFY_PARAM_set1(param, policy.param) != 1 {
+                return Err(internal());
+            }
+
+            if policy.callback.is_some() {
+                X509_STORE_CTX_set_verify_cb(ctx.0, policy.callback);
+            }
+
+            let accepted = match policy.chain_callback.cb {
+                Some(callback) => callback(ctx.0, policy.chain_callback.context),
+                None => X509_verify_cert(ctx.0),
+            } > 0;
+
+            self.state
+                .set_result(X509_STORE_CTX_get_error(ctx.0) as i64);
+            let chain = X509_STORE_CTX_get1_chain(ctx.0);
+            self.state
+                .set_chain((!chain.is_null()).then(|| OwnedX509Stack::new(chain)));
+
+            // So that `SSL_get0_peername` can say which name matched.
+            X509_VERIFY_PARAM_move_peername(policy.param, param);
+            accepted
+        };
+
+        Ok(accepted)
     }
 
-    fn update_sig_scheme(&self, scheme: SignatureScheme) {
-        if let Ok(mut last_scheme) = self.last_sig_scheme.write() {
-            *last_scheme = Some(scheme);
-        }
-    }
-}
-
-impl ServerCertVerifier for ServerVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _ignored_server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        let result = self.verify_server_cert_inner(end_entity, intermediates, now);
-
-        let openssl_rv = translate_verify_result(&result);
-        self.last_result.store(openssl_rv as i64, Ordering::Release);
-
-        // Call it success if it succeeded, or the `mode` says not to care.
-        if openssl_rv == X509_V_OK || !self.mode.client_must_verify_server() {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(result.unwrap_err())
-        }
+    fn rejection(&self) -> Error {
+        Error::InvalidCertificate(certificate_error(self.state.result() as c_int))
     }
 
-    fn verify_tls12_signature(
+    fn check_tls12_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.update_sig_scheme(dss.scheme);
+        self.state.set_sig_scheme(dss.scheme);
         verify_tls12_signature(
             message,
             cert,
@@ -145,13 +265,13 @@ impl ServerCertVerifier for ServerVerifier {
         )
     }
 
-    fn verify_tls13_signature(
+    fn check_tls13_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.update_sig_scheme(dss.scheme);
+        self.state.set_sig_scheme(dss.scheme);
         verify_tls13_signature(
             message,
             cert,
@@ -160,101 +280,32 @@ impl ServerCertVerifier for ServerVerifier {
         )
     }
 
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    fn verify_schemes(&self) -> Vec<SignatureScheme> {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-#[derive(Debug)]
-pub struct ClientVerifier {
-    parent: Arc<dyn ClientCertVerifier>,
-    mode: VerifyMode,
-    last_result: AtomicI64,
-    last_sig_scheme: RwLock<Option<SignatureScheme>>,
-}
-
-impl ClientVerifier {
-    pub fn new(
-        x509_store: &OwnedX509Store,
-        provider: Arc<CryptoProvider>,
-        mode: VerifyMode,
-    ) -> Result<Self, Error> {
-        let root_store = x509_store.to_root_store()?;
-
-        let (parent, initial_result) = if !mode.server_must_attempt_client_auth() {
-            (Ok(WebPkiClientVerifier::no_client_auth()), X509_V_OK)
-        } else {
-            let builder = WebPkiClientVerifier::builder_with_provider(root_store.into(), provider);
-
-            if mode.server_must_verify_client() {
-                (builder.build(), X509_V_ERR_UNSPECIFIED)
-            } else {
-                (
-                    builder.allow_unauthenticated().build(),
-                    X509_V_ERR_UNSPECIFIED,
-                )
-            }
-        };
-
-        let parent = parent.map_err(|err| Error::General(err.to_string()))?;
-
-        Ok(Self {
-            parent,
-            mode,
-            last_result: AtomicI64::new(initial_result as i64),
-            last_sig_scheme: RwLock::new(None),
-        })
-    }
-
-    pub fn last_result(&self) -> i64 {
-        self.last_result.load(Ordering::Acquire)
-    }
-
-    pub fn update_last_result(&self, v: i64) {
-        self.last_result.store(v, Ordering::Relaxed);
-    }
-
-    pub fn last_sig_scheme(&self) -> Option<SignatureScheme> {
-        self.last_sig_scheme.read().ok().map(|scheme| *scheme)?
-    }
-
-    fn update_sig_scheme(&self, scheme: SignatureScheme) {
-        if let Ok(mut last_scheme) = self.last_sig_scheme.write() {
-            *last_scheme = Some(scheme);
-        }
-    }
-}
-
-impl ClientCertVerifier for ClientVerifier {
-    fn offer_client_auth(&self) -> bool {
-        self.mode.server_must_attempt_client_auth()
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        self.mode.server_must_verify_client()
-    }
-
-    fn verify_client_cert(
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<ClientCertVerified, Error> {
-        let result = self
-            .parent
-            .verify_client_cert(end_entity, intermediates, now)
-            .map(|_| ());
+        // OpenSSL does not connect the SNI name with the name to verify.
+        _sni_server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        // libcrypto uses the current time, or the one set in the parameters.
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let accepted = self.check(end_entity, intermediates)?;
 
-        let openssl_rv = translate_verify_result(&result);
-        self.last_result.store(openssl_rv as i64, Ordering::Release);
-
-        // Call it success if it succeeded, or the `mode` says not to care.
-        if openssl_rv == X509_V_OK || !self.mode.server_must_verify_client() {
-            Ok(ClientCertVerified::assertion())
+        if accepted || !self.policy.mode.client_must_verify_server() {
+            // As OpenSSL does. The result stays available from `SSL_get_verify_result`.
+            unsafe { ERR_clear_error() };
+            Ok(ServerCertVerified::assertion())
         } else {
-            Err(result.unwrap_err())
+            Err(self.rejection())
         }
     }
 
@@ -264,8 +315,7 @@ impl ClientCertVerifier for ClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.update_sig_scheme(dss.scheme);
-        self.parent.verify_tls12_signature(message, cert, dss)
+        self.check_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -274,32 +324,154 @@ impl ClientCertVerifier for ClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.update_sig_scheme(dss.scheme);
-        self.parent.verify_tls13_signature(message, cert, dss)
+        self.check_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.parent.supported_verify_schemes()
-    }
-
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        self.parent.root_hint_subjects()
+        self.verify_schemes()
     }
 }
 
-fn translate_verify_result(result: &Result<(), Error>) -> i32 {
-    use CertificateError::*;
-    match result {
-        Ok(()) => X509_V_OK,
-        Err(Error::InvalidCertificate(error)) => match error {
-            UnknownIssuer => X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
-            NotValidYet | NotValidYetContext { .. } => X509_V_ERR_CERT_NOT_YET_VALID,
-            Expired | ExpiredContext { .. } => X509_V_ERR_CERT_HAS_EXPIRED,
-            Revoked => X509_V_ERR_CERT_REVOKED,
-            InvalidPurpose | InvalidPurposeContext { .. } => X509_V_ERR_INVALID_PURPOSE,
-            NotValidForName | NotValidForNameContext { .. } => X509_V_ERR_HOSTNAME_MISMATCH,
-            _ => X509_V_ERR_UNSPECIFIED,
-        },
-        Err(_) => X509_V_ERR_UNSPECIFIED,
+impl ClientCertVerifier for Verifier {
+    fn offer_client_auth(&self) -> bool {
+        self.policy.mode.server_must_attempt_client_auth()
     }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.policy.mode.server_must_verify_client()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        // A client may send no certificate if the mode allows it, but one it does send has to be
+        // acceptable.
+        match self.check(end_entity, intermediates)? {
+            true => Ok(ClientCertVerified::assertion()),
+            false => Err(self.rejection()),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.check_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.check_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.verify_schemes()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        // OpenSSL sends the names from `SSL_CTX_set_client_CA_list`, which we do not have yet, and
+        // never the contents of the trust store. No names means any certificate may be tried.
+        &[]
+    }
+}
+
+struct StoreCtx(*mut X509_STORE_CTX);
+
+impl StoreCtx {
+    fn new() -> Option<Self> {
+        let raw = unsafe { X509_STORE_CTX_new() };
+        (!raw.is_null()).then_some(Self(raw))
+    }
+}
+
+impl Drop for StoreCtx {
+    fn drop(&mut self) {
+        unsafe { X509_STORE_CTX_free(self.0) };
+    }
+}
+
+/// Where callbacks find the `SSL` in an `X509_STORE_CTX`, or -1 if there is no room for it.
+pub fn ssl_ex_data_index() -> c_int {
+    const CRYPTO_EX_INDEX_X509_STORE_CTX: c_int = 5;
+    static INDEX: OnceLock<c_int> = OnceLock::new();
+
+    *INDEX.get_or_init(|| unsafe {
+        CRYPTO_get_ex_new_index(
+            CRYPTO_EX_INDEX_X509_STORE_CTX,
+            0,
+            c"SSL for verify callback".as_ptr() as *mut c_void,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    })
+}
+
+/// Choose the rustls error that sends the alert OpenSSL would send for `result`.
+///
+/// See `ssl_x509err2alert` in OpenSSL's `ssl/statem/statem_lib.c`.
+fn certificate_error(result: c_int) -> CertificateError {
+    use openssl_sys::*;
+
+    match result {
+        X509_V_ERR_CERT_HAS_EXPIRED | X509_V_ERR_CRL_HAS_EXPIRED => CertificateError::Expired,
+        X509_V_ERR_CERT_REVOKED => CertificateError::Revoked,
+        X509_V_ERR_CERT_SIGNATURE_FAILURE | X509_V_ERR_CRL_SIGNATURE_FAILURE => {
+            CertificateError::BadSignature
+        }
+        X509_V_ERR_INVALID_PURPOSE => CertificateError::InvalidPurpose,
+        X509_V_ERR_CERT_CHAIN_TOO_LONG
+        | X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
+        | X509_V_ERR_INVALID_CA
+        | X509_V_ERR_PATH_LENGTH_EXCEEDED
+        | X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN
+        | X509_V_ERR_UNABLE_TO_GET_CRL
+        | X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER
+        | X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT
+        | X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY
+        | X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE => CertificateError::UnknownIssuer,
+        // The rest are `bad_certificate`, which this one sends.
+        _ => CertificateError::NotValidForName,
+    }
+}
+
+extern "C" {
+    fn CRYPTO_get_ex_new_index(
+        class_index: c_int,
+        argl: core::ffi::c_long,
+        argp: *mut c_void,
+        new_func: *mut c_void,
+        dup_func: *mut c_void,
+        free_func: *mut c_void,
+    ) -> c_int;
+    fn X509_STORE_CTX_init(
+        ctx: *mut X509_STORE_CTX,
+        store: *mut X509_STORE,
+        leaf: *mut openssl_sys::X509,
+        chain: *mut openssl_sys::stack_st_X509,
+    ) -> c_int;
+    fn X509_STORE_CTX_get0_param(ctx: *mut X509_STORE_CTX) -> *mut X509_VERIFY_PARAM;
+    fn X509_STORE_CTX_get1_chain(ctx: *mut X509_STORE_CTX) -> *mut openssl_sys::stack_st_X509;
+    fn X509_STORE_CTX_set_default(
+        ctx: *mut X509_STORE_CTX,
+        name: *const core::ffi::c_char,
+    ) -> c_int;
+    fn X509_STORE_CTX_set_ex_data(
+        ctx: *mut X509_STORE_CTX,
+        index: c_int,
+        data: *mut c_void,
+    ) -> c_int;
+    fn X509_STORE_CTX_set_verify_cb(ctx: *mut X509_STORE_CTX, callback: SSL_verify_cb);
+    fn X509_VERIFY_PARAM_set1(to: *mut X509_VERIFY_PARAM, from: *const X509_VERIFY_PARAM) -> c_int;
+    fn X509_VERIFY_PARAM_set_auth_level(param: *mut X509_VERIFY_PARAM, level: c_int);
+    fn X509_VERIFY_PARAM_move_peername(to: *mut X509_VERIFY_PARAM, from: *mut X509_VERIFY_PARAM);
 }

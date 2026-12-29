@@ -1,6 +1,6 @@
 # What an unimplemented libssl function does when it is called.
 #
-# NAME VALUE [out=ARGS] [refuse=ctx|ssl[:i]]  # reason
+# NAME VALUE [out=ARGS] [refuse=ctx|ssl]  # reason
 #
 # Every unimplemented function pushes a "not supported" error and returns 0 or NULL unless it is
 # listed here. Covers the names exported by OpenSSL 3.6.5 and 4.1.1 (647 in total).
@@ -9,8 +9,8 @@
 # out     arguments (counted from 1) that callers may read even after a failure; they are set to
 #         zero. p is 8 bytes (pointer, size_t, uint64_t), i is 4 bytes (int, unsigned int).
 # refuse  a security setting whose function returns void, so ignoring it would leave the program
-#         less protected than it believes. While argument 2 is not NULL (or not 0, for a 4 byte
-#         integer marked :i), every handshake on the SSL_CTX or SSL in argument 1 fails.
+#         less protected than it believes. While argument 2 is not NULL, every handshake on the
+#         SSL_CTX or SSL in argument 1 fails.
 
 # Failure values
 DTLSv1_listen -1  # doc/man3/DTLSv1_listen.pod: 0 is non-fatal retry, <0 fatal error; ssl/d1_lib.c returns -1 on failure
@@ -23,7 +23,6 @@ SSL_ech_get1_status -103 out=2p,3p  # include/openssl/ech.h: SSL_ECH_STATUS_NOT_
 SSL_get0_dane_authority -1 out=2p,3p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
 SSL_get0_dane_tlsa -1 out=5p,6p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
 SSL_get_blocking_mode -1  # doc/man3/SSL_set_blocking_mode.pod: returns -1 on unsupported SSL object; ssl/ssl_lib.c returns -1 for non-QUIC
-SSL_get_ex_data_X509_STORE_CTX_idx -1  # ssl/ssl_cert.c returns -1 if RUN_ONCE fails; 0 is not a safe failure sentinel
 SSL_get_fd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
 SSL_get_handshake_rtt -1 out=2p  # doc/man3/SSL_get_handshake_rtt.pod: 0 means not available yet, -1 on error; ssl/ssl_lib.c returns -1, the honest failure
 SSL_get_rfd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
@@ -85,7 +84,6 @@ SSL_write_ex2 0 out=5p  # outputs only: callers may read them after a failure
 
 # Security settings that must not be ignored
 SSL_CTX_set_allow_early_data_cb 0 refuse=ctx  # returns void, so failure cannot be reported; decides whether replayable data is accepted
-SSL_CTX_set_cert_verify_callback 0 refuse=ctx  # returns void, so failure cannot be reported; replaces certificate verification
 SSL_CTX_set_not_resumable_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; forbids resuming some sessions
 SSL_CTX_set_psk_client_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
 SSL_CTX_set_psk_find_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
@@ -95,7 +93,6 @@ SSL_CTX_set_record_padding_callback 0 refuse=ctx  # returns void, so failure can
 SSL_CTX_set_security_callback 0 refuse=ctx  # returns void, so failure cannot be reported; adds the application's own security policy
 SSL_set_allow_early_data_cb 0 refuse=ssl  # returns void, so failure cannot be reported; decides whether replayable data is accepted
 SSL_set_cert_cb 0 refuse=ssl  # returns void, so failure cannot be reported; may reject the connection
-SSL_set_hostflags 0 refuse=ssl:i  # returns void, so failure cannot be reported; tightens host name matching
 SSL_set_not_resumable_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; forbids resuming some sessions
 SSL_set_psk_client_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
 SSL_set_psk_find_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key

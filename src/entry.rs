@@ -4,11 +4,11 @@
 //! the safe APIs implemented elsewhere.
 
 use core::{mem, ptr};
+use std::fs;
 use std::io::{self, Read};
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::{fs, path::PathBuf};
 
 use libc::time_t;
 use openssl_sys::{
@@ -16,7 +16,7 @@ use openssl_sys::{
     OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_CIPHER_CTX, EVP_PKEY, HMAC_CTX,
     OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
     SSL_MODE_AUTO_RETRY, SSL_MODE_ENABLE_PARTIAL_WRITE, SSL_MODE_RELEASE_BUFFERS, X509, X509_STORE,
-    X509_STORE_CTX,
+    X509_STORE_CTX, X509_VERIFY_PARAM,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -28,13 +28,15 @@ use crate::error::{ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
 use crate::evp_pkey::EvpPkey;
 use crate::ex_data::ExData;
 use crate::ffi::{
-    clone_arc, free_arc, free_arc_into_inner, free_box, str_from_cstring, string_from_cstring,
-    to_arc_mut_ptr, to_boxed_mut_ptr, try_clone_arc, try_from, try_mut_slice_int, try_ref_from_ptr,
-    try_slice, try_slice_int, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
+    clone_arc, cstr_from_ptr, free_arc, free_arc_into_inner, free_box, string_from_cstring,
+    to_arc_mut_ptr, to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice_int,
+    try_ref_from_ptr, try_slice, try_slice_int, try_str, Castable, OwnershipArc, OwnershipBox,
+    OwnershipRef,
 };
 use crate::not_thread_safe::NotThreadSafe;
 use crate::sign::OpenSslCertifiedKey;
-use crate::x509::{load_certs, OwnedX509, OwnedX509Stack};
+use crate::verifier::{ssl_ex_data_index, ChainCallback};
+use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::{conf, HandshakeState, ShutdownResult};
 
 /// Makes a entry function definition.
@@ -334,16 +336,9 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, callback: SSL_verify_cb) {
-        if callback.is_some() {
-            // supporting verify callbacks would mean we need to fully use
-            // the openssl certificate verifier, because X509_STORE and
-            // X509_STORE_CTX are both in libcrypto.
-            return Error::not_supported("verify callback").raise().into();
-        }
-
-        try_clone_arc!(ctx)
-            .get_mut()
-            .set_verify(crate::VerifyMode::from(mode));
+        let ctx = try_clone_arc!(ctx);
+        ctx.get_mut().set_verify(crate::VerifyMode::from(mode));
+        ctx.get_mut().set_verify_callback(callback);
     }
 }
 
@@ -361,18 +356,64 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_set_verify_depth(ctx: *mut SSL_CTX, depth: c_int) {
-        try_clone_arc!(ctx).get_mut().set_verify_depth(depth)
+        try_clone_arc!(ctx).get().verify_param.set_depth(depth)
     }
 }
 
 entry! {
     pub fn _SSL_CTX_get_verify_depth(ctx: *mut SSL_CTX) -> c_int {
-        try_clone_arc!(ctx).get().get_verify_depth()
+        try_clone_arc!(ctx).get().verify_param.depth()
     }
 }
 
 pub type SSL_verify_cb =
     Option<unsafe extern "C" fn(preverify_ok: c_int, x509_ctx: *mut X509_STORE_CTX) -> c_int>;
+
+pub type SSL_CTX_cert_verify_cb_func =
+    Option<unsafe extern "C" fn(x509_ctx: *mut X509_STORE_CTX, arg: *mut c_void) -> c_int>;
+
+entry! {
+    pub fn _SSL_CTX_set_cert_verify_callback(
+        ctx: *mut SSL_CTX,
+        cb: SSL_CTX_cert_verify_cb_func,
+        context: *mut c_void,
+    ) {
+        try_clone_arc!(ctx).get_mut().chain_callback = ChainCallback { cb, context };
+    }
+}
+
+entry! {
+    pub fn _SSL_get_ex_data_X509_STORE_CTX_idx() -> c_int {
+        ssl_ex_data_index()
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_get0_param(ctx: *mut SSL_CTX) -> *mut X509_VERIFY_PARAM {
+        try_clone_arc!(ctx).get().verify_param.pointer()
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_set1_param(ctx: *mut SSL_CTX, param: *mut X509_VERIFY_PARAM) -> c_int {
+        let ctx = try_clone_arc!(ctx);
+        ctx.get().verify_param.copy_from(param) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_set_purpose(ctx: *mut SSL_CTX, purpose: c_int) -> c_int {
+        let ctx = try_clone_arc!(ctx);
+        ctx.get().verify_param.set_purpose(purpose) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_set_trust(ctx: *mut SSL_CTX, trust: c_int) -> c_int {
+        let ctx = try_clone_arc!(ctx);
+        ctx.get().verify_param.set_trust(trust) as c_int
+    }
+}
 
 entry! {
     pub fn _SSL_CTX_get_cert_store(ctx: *const SSL_CTX) -> *mut X509_STORE {
@@ -386,64 +427,62 @@ entry! {
     }
 }
 
-fn load_verify_files(
-    ctx: &NotThreadSafe<SSL_CTX>,
-    file_names: impl Iterator<Item = PathBuf>,
-) -> c_int {
-    let certs = match load_certs(file_names) {
-        Err(e) => return e.into(),
-        Ok(certs) => certs,
-    };
-
-    match ctx.get_mut().add_trusted_certs(certs) {
-        Err(e) => e.raise().into(),
-        Ok(()) => C_INT_SUCCESS,
+entry! {
+    pub fn _SSL_CTX_set1_cert_store(ctx: *mut SSL_CTX, store: *mut X509_STORE) {
+        let ctx = try_clone_arc!(ctx);
+        if store.is_null() {
+            ctx.get_mut().set_x509_store(store);
+        } else {
+            ctx.get_mut().cert_store = OwnedX509Store::new_incref(store);
+        }
     }
 }
 
 entry! {
     pub fn _SSL_CTX_set_default_verify_paths(ctx: *mut SSL_CTX) -> c_int {
-        try_clone_arc!(ctx).get_mut().set_default_verify_paths();
-        C_INT_SUCCESS
+        try_clone_arc!(ctx).get().cert_store.use_default_paths() as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_set_default_verify_dir(ctx: *mut SSL_CTX) -> c_int {
-        try_clone_arc!(ctx).get_mut().set_default_verify_dir();
-        C_INT_SUCCESS
+        try_clone_arc!(ctx).get().cert_store.use_default_dir() as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_set_default_verify_file(ctx: *mut SSL_CTX) -> c_int {
-        try_clone_arc!(ctx).get_mut().set_default_verify_file();
-        C_INT_SUCCESS
+        try_clone_arc!(ctx).get().cert_store.use_default_file() as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_set_default_verify_store(ctx: *mut SSL_CTX) -> c_int {
+        try_clone_arc!(ctx).get().cert_store.use_default_store() as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_load_verify_file(ctx: *mut SSL_CTX, ca_file: *const c_char) -> c_int {
         let ctx = try_clone_arc!(ctx);
-        let ca_file = try_str!(ca_file);
-        let path_buf = PathBuf::from(ca_file);
-        load_verify_files(&ctx, [path_buf].into_iter())
+        let ca_file = try_cstr!(ca_file);
+        ctx.get().cert_store.load_file(ca_file) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_load_verify_dir(ctx: *mut SSL_CTX, ca_dir: *const c_char) -> c_int {
         let ctx = try_clone_arc!(ctx);
-        let ca_dir = try_str!(ca_dir);
+        let ca_dir = try_cstr!(ca_dir);
+        ctx.get().cert_store.load_path(ca_dir) as c_int
+    }
+}
 
-        let entries = match fs::read_dir(ca_dir) {
-            Ok(iter) => iter,
-            Err(err) => return Error::from_io(err).raise().into(),
-        }
-        .filter_map(|entry| entry.ok())
-        .map(|dir_entry| dir_entry.path());
-
-        load_verify_files(ctx.as_ref(), entries)
+entry! {
+    pub fn _SSL_CTX_load_verify_store(ctx: *mut SSL_CTX, ca_store: *const c_char) -> c_int {
+        let ctx = try_clone_arc!(ctx);
+        let ca_store = try_cstr!(ca_store);
+        ctx.get().cert_store.load_store(ca_store) as c_int
     }
 }
 
@@ -453,7 +492,7 @@ entry! {
         ca_file: *const c_char,
         ca_path: *const c_char,
     ) -> c_int {
-        if ca_path.is_null() && ca_path.is_null() {
+        if ca_file.is_null() && ca_path.is_null() {
             return 0;
         }
 
@@ -925,8 +964,13 @@ pub type SSL_client_hello_cb_func =
 
 entry! {
     pub fn _SSL_CTX_set_security_level(ctx: *mut SSL_CTX, level: c_int) {
-        let _null_check = try_clone_arc!(ctx);
-        security_level_diagnostic(level)
+        try_clone_arc!(ctx).get_mut().set_security_level(level)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_get_security_level(ctx: *const SSL_CTX) -> c_int {
+        try_clone_arc!(ctx).get().security_level
     }
 }
 
@@ -952,7 +996,10 @@ entry! {
         };
 
         // safety: we just made this object, the pointer must be valid.
-        clone_arc(out).unwrap().get_mut().install_ex_data(ex_data);
+        clone_arc(out)
+            .unwrap()
+            .get_mut()
+            .complete_construction(out, ex_data);
         out
     }
 }
@@ -1146,22 +1193,13 @@ entry! {
 
 entry! {
     pub fn _SSL_set_security_level(ssl: *mut SSL, level: c_int) {
-        let _null_check = try_clone_arc!(ssl);
-        security_level_diagnostic(level)
+        try_clone_arc!(ssl).get_mut().set_security_level(level)
     }
 }
 
-fn security_level_diagnostic(level: c_int) {
-    match level {
-        // this is the rustls default
-        2 => {}
-        // all of these are possible with sufficient CryptoProvider plumbing. the signature verification
-        // facets would be the most complex to arrange.
-        3 => log::warn!("security level for 128-bit security requested but NYI"),
-        4 => log::warn!("security level for 192-bit security requested but NYI"),
-        5 => log::warn!("security level for 256-bit security requested but NYI"),
-        // others (lower, or negative, or huge are not reasonable)
-        _ => log::warn!("security level {level:?} not supported"),
+entry! {
+    pub fn _SSL_get_security_level(ssl: *const SSL) -> c_int {
+        try_clone_arc!(ssl).get().security_level
     }
 }
 
@@ -1226,10 +1264,9 @@ entry! {
 
 entry! {
     pub fn _SSL_set1_host(ssl: *mut SSL, hostname: *const c_char) -> c_int {
-        let maybe_hostname = str_from_cstring(hostname);
-        try_clone_arc!(ssl)
-            .get_mut()
-            .set_verify_hostname(maybe_hostname) as c_int
+        let ssl = try_clone_arc!(ssl);
+        let hostname = cstr_from_ptr(hostname);
+        ssl.get().verify_param.set_host(hostname) as c_int
     }
 }
 
@@ -1456,7 +1493,8 @@ entry! {
 
         let sigalg_nid = try_clone_arc!(ssl)
             .get()
-            .get_last_verification_sig_scheme()
+            .verify_state
+            .sig_scheme()
             .and_then(sig_scheme_to_type_nid);
 
         match sigalg_nid {
@@ -1471,7 +1509,7 @@ entry! {
 
 entry! {
     pub fn _SSL_get0_verified_chain(ssl: *const SSL) -> *mut stack_st_X509 {
-        _SSL_get_peer_cert_chain(ssl)
+        try_clone_arc!(ssl).get().verify_state.chain()
     }
 }
 
@@ -1559,13 +1597,13 @@ entry! {
 
 entry! {
     pub fn _SSL_get_verify_result(ssl: *const SSL) -> c_long {
-        try_clone_arc!(ssl).get().get_last_verification_result()
+        try_clone_arc!(ssl).get().verify_state.result()
     }
 }
 
 entry! {
     pub fn _SSL_set_verify_result(ssl: *mut SSL, v: c_long) {
-        try_clone_arc!(ssl).get().set_last_verification_result(v)
+        try_clone_arc!(ssl).get().verify_state.set_result(v)
     }
 }
 
@@ -1702,15 +1740,58 @@ entry! {
 entry! {
     pub fn _SSL_set_verify(ssl: *mut SSL, mode: c_int, callback: SSL_verify_cb) {
         let ssl = try_clone_arc!(ssl);
-
-        if callback.is_some() {
-            // supporting verify callbacks would mean we need to fully use
-            // the openssl certificate verifier, because X509_STORE and
-            // X509_STORE_CTX are both in libcrypto.
-            return Error::not_supported("verify callback").raise().into();
-        }
-
         ssl.get_mut().set_verify(crate::VerifyMode::from(mode));
+        // Unlike `SSL_CTX_set_verify`, NULL keeps the current callback.
+        if callback.is_some() {
+            ssl.get_mut().set_verify_callback(callback);
+        }
+    }
+}
+
+entry! {
+    pub fn _SSL_get_verify_callback(ssl: *const SSL) -> SSL_verify_cb {
+        try_clone_arc!(ssl).get().get_verify_callback()
+    }
+}
+
+entry! {
+    pub fn _SSL_get0_param(ssl: *mut SSL) -> *mut X509_VERIFY_PARAM {
+        try_clone_arc!(ssl).get().verify_param.pointer()
+    }
+}
+
+entry! {
+    pub fn _SSL_set1_param(ssl: *mut SSL, param: *mut X509_VERIFY_PARAM) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        ssl.get().verify_param.copy_from(param) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_set_purpose(ssl: *mut SSL, purpose: c_int) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        ssl.get().verify_param.set_purpose(purpose) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_set_trust(ssl: *mut SSL, trust: c_int) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        ssl.get().verify_param.set_trust(trust) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_set_hostflags(ssl: *mut SSL, flags: c_uint) {
+        let ssl = try_clone_arc!(ssl);
+        ssl.get().verify_param.set_host_flags(flags)
+    }
+}
+
+entry! {
+    pub fn _SSL_get0_peername(ssl: *mut SSL) -> *const c_char {
+        let ssl = try_clone_arc!(ssl);
+        ssl.get().verify_param.peer_name()
     }
 }
 
@@ -1722,13 +1803,13 @@ entry! {
 
 entry! {
     pub fn _SSL_set_verify_depth(ssl: *mut SSL, depth: c_int) {
-        try_clone_arc!(ssl).get_mut().set_verify_depth(depth)
+        try_clone_arc!(ssl).get().verify_param.set_depth(depth)
     }
 }
 
 entry! {
     pub fn _SSL_get_verify_depth(ssl: *mut SSL) -> c_int {
-        try_clone_arc!(ssl).get().get_verify_depth()
+        try_clone_arc!(ssl).get().verify_param.depth()
     }
 }
 
@@ -2419,10 +2500,6 @@ pub type SSL_client_cert_cb_func = Option<
 >;
 
 // The SSL_CTX X509_STORE isn't being meaningfully used yet.
-entry_stub! {
-    pub fn _SSL_CTX_set_default_verify_store(_ctx: *mut SSL_CTX) -> c_int;
-}
-
 entry_stub! {
     pub fn _SSL_CTX_get_client_CA_list(_ctx: *const SSL_CTX) -> *mut stack_st_X509_NAME;
 }

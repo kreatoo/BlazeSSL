@@ -443,6 +443,28 @@ pub(crate) fn str_from_cstring(s: *const c_char) -> Option<&'static str> {
     cstr.to_str().ok()
 }
 
+/// Borrow a C string, or return None if the pointer is `NULL`.
+///
+/// The caller must not keep the result after returning to the application.
+pub(crate) fn cstr_from_ptr<'a>(s: *const c_char) -> Option<&'a CStr> {
+    match s.is_null() {
+        true => None,
+        false => Some(unsafe { CStr::from_ptr(s) }),
+    }
+}
+
+/// Borrow a C string, which need not be UTF-8. If the pointer is `NULL`, raise an error and return.
+macro_rules! try_cstr {
+    ( $ptr:expr) => {
+        match $crate::ffi::cstr_from_ptr($ptr) {
+            Some(s) => s,
+            None => return $crate::error::Error::null_pointer().raise().into(),
+        }
+    };
+}
+
+pub(crate) use try_cstr;
+
 macro_rules! try_string {
     ( $ptr:expr) => {
         match $crate::ffi::string_from_cstring($ptr) {

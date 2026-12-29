@@ -1,4 +1,5 @@
 /// Implementation of the `SSL_CONF_*` API functions.
+use std::ffi::CString;
 use std::os::raw::{c_int, c_uint};
 use std::sync::Arc;
 
@@ -8,6 +9,10 @@ use crate::entry::{use_cert_chain_file, use_private_key_file, FILETYPE_PEM};
 use crate::error::Error;
 use crate::not_thread_safe::NotThreadSafe;
 use crate::{Ssl, SslContext, VerifyMode};
+
+fn c_path(path: &str) -> Result<CString, Error> {
+    CString::new(path).map_err(|_| Error::bad_data("path contains a zero byte"))
+}
 
 #[derive(Default)]
 pub(super) struct SslConfigCtx {
@@ -220,8 +225,11 @@ impl SslConfigCtx {
         match &self.state {
             State::Validating => Ok(ActionResult::Applied),
             State::ApplyingToCtx(ctx) => {
-                ctx.get_mut().default_cert_dir = vec![path.into()];
-                Ok(ActionResult::Applied)
+                let path = c_path(path)?;
+                match ctx.get_mut().configured_verify_store().load_path(&path) {
+                    true => Ok(ActionResult::Applied),
+                    false => Err(Error::bad_data("VerifyCAPath")),
+                }
             }
             State::ApplyingToSsl(_) => {
                 // NYI: would require setting a constructed `RootCertStore` on the `Ssl` instance.
@@ -240,8 +248,11 @@ impl SslConfigCtx {
         match &self.state {
             State::Validating => Ok(ActionResult::Applied),
             State::ApplyingToCtx(ctx) => {
-                ctx.get_mut().default_cert_file = Some(path.into());
-                Ok(ActionResult::Applied)
+                let path = c_path(path)?;
+                match ctx.get_mut().configured_verify_store().load_file(&path) {
+                    true => Ok(ActionResult::Applied),
+                    false => Err(Error::bad_data("VerifyCAFile")),
+                }
             }
             State::ApplyingToSsl(_) => {
                 // NYI: would require setting a constructed `RootCertStore` on the `Ssl` instance.

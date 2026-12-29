@@ -18,15 +18,19 @@ use crate::not_thread_safe::NotThreadSafe;
 
 /// Smuggling SSL* pointers from the outer entrypoint into the
 /// callback call site.
-pub struct SslCallbackContext;
+pub struct SslCallbackContext {
+    outer: Option<*mut SSL>,
+}
 
 impl SslCallbackContext {
     /// Register the original SSL* pointer for use in later callbacks.
     ///
-    /// The returned object de-registers itself when dropped.
+    /// The returned object de-registers itself when dropped, and restores the pointer that was
+    /// registered before, because callbacks may use other `SSL`s.
     pub fn new(ssl: *mut SSL) -> Self {
-        SSL_CALLBACK_CONTEXT.set(Some(ssl));
-        Self
+        Self {
+            outer: SSL_CALLBACK_CONTEXT.replace(Some(ssl)),
+        }
     }
 
     /// Get the original SSL* pointer, or else `NULL`
@@ -45,7 +49,7 @@ impl SslCallbackContext {
 
 impl Drop for SslCallbackContext {
     fn drop(&mut self) {
-        SSL_CALLBACK_CONTEXT.set(None);
+        SSL_CALLBACK_CONTEXT.set(self.outer);
     }
 }
 

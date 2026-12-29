@@ -27,6 +27,7 @@ enum Reason {
     OperationFailed,
     Unsupported,
     WouldBlock,
+    CertificateVerifyFailed,
     Alert(AlertDescription),
 }
 
@@ -41,6 +42,7 @@ impl From<Reason> for c_int {
             Unsupported => ERR_RFLAG_COMMON | 268,
             WouldBlock => 0,
             // `sslerr.h`
+            CertificateVerifyFailed => 134,
             Alert(alert) => 1000 + u8::from(alert) as Self,
         }
     }
@@ -92,6 +94,11 @@ impl Error {
                 lib: Lib::Ssl,
                 reason: Reason::Alert(alert),
                 string: Some(format!("SSL alert number {}", u8::from(alert))),
+            },
+            rustls::Error::InvalidCertificate(_) => Self {
+                lib: Lib::Ssl,
+                reason: Reason::CertificateVerifyFailed,
+                string: Some(err.to_string()),
             },
             _ => Self {
                 lib: Lib::User,

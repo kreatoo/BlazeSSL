@@ -876,6 +876,9 @@ fn haproxy() {
                 "test-ca/ecdsa-p256/server.cert",
                 "-key",
                 "test-ca/ecdsa-p256/server.key",
+                // `-cert` only loads the first certificate, which haproxy could not verify.
+                "-cert_chain",
+                "test-ca/ecdsa-p256/server.cert",
                 "-accept",
                 "127.0.0.1:10443",
                 "-www",

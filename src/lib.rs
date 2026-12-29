@@ -1,15 +1,12 @@
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::{borrow, cmp, fmt, mem, ptr};
 use std::ffi::CString;
-use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use openssl_probe::ProbeResult;
 use openssl_sys::{
     EVP_PKEY, SSL_ERROR_NONE, SSL_ERROR_SSL, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE, X509,
-    X509_STORE, X509_V_ERR_UNSPECIFIED,
+    X509_STORE,
 };
 
 use rustls::client::Resumption;
@@ -18,11 +15,11 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor, ProducesTickets};
 use rustls::{
     AlertDescription, CipherSuite, ClientConfig, ClientConnection, Connection, HandshakeKind,
-    NamedGroup, ProtocolVersion, ServerConfig, SignatureScheme, SupportedProtocolVersion,
+    NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion,
 };
 
 use not_thread_safe::NotThreadSafe;
-use x509::OwnedX509Store;
+use x509::{OwnedVerifyParam, OwnedX509Store};
 
 mod bio;
 mod cache;
@@ -451,11 +448,15 @@ pub struct SslContext {
     num_tickets: usize,
     raw_options: u64,
     verify_mode: VerifyMode,
-    verify_depth: c_int,
-    verify_x509_store: OwnedX509Store,
+    verify_callback: entry::SSL_verify_cb,
+    chain_callback: verifier::ChainCallback,
+    verify_param: OwnedVerifyParam,
+    cert_store: OwnedX509Store,
+    /// Set by the `VerifyCAFile` and `VerifyCAPath` configuration commands. Used instead of
+    /// `cert_store` if present.
+    verify_store: Option<OwnedX509Store>,
+    security_level: c_int,
     alpn: Vec<Vec<u8>>,
-    default_cert_file: Option<PathBuf>,
-    default_cert_dir: Vec<PathBuf>,
     alpn_callback: callbacks::AlpnCallbackConfig,
     cert_callback: callbacks::CertCallbackConfig,
     servername_callback: callbacks::ServerNameCallbackConfig,
@@ -485,11 +486,13 @@ impl SslContext {
             num_tickets: 2, // match OpenSSL default: see `man SSL_CTX_set_num_tickets`
             raw_options: 0,
             verify_mode: VerifyMode::default(),
-            verify_depth: -1,
-            verify_x509_store: OwnedX509Store::default(),
+            verify_callback: None,
+            chain_callback: verifier::ChainCallback::default(),
+            verify_param: OwnedVerifyParam::default(),
+            cert_store: OwnedX509Store::default(),
+            verify_store: None,
+            security_level: DEFAULT_SECURITY_LEVEL,
             alpn: vec![],
-            default_cert_file: None,
-            default_cert_dir: vec![],
             alpn_callback: callbacks::AlpnCallbackConfig::default(),
             cert_callback: callbacks::CertCallbackConfig::default(),
             servername_callback: callbacks::ServerNameCallbackConfig::default(),
@@ -640,58 +643,38 @@ impl SslContext {
         self.verify_mode = mode;
     }
 
-    fn set_default_verify_paths(&mut self) {
-        let ProbeResult {
-            cert_file,
-            cert_dir,
-        } = openssl_probe::probe();
-        self.default_cert_file = cert_file;
-        self.default_cert_dir = cert_dir;
-    }
-
-    fn set_default_verify_dir(&mut self) {
-        let ProbeResult { cert_dir, .. } = openssl_probe::probe();
-        self.default_cert_dir = cert_dir;
-    }
-
-    fn set_default_verify_file(&mut self) {
-        let ProbeResult { cert_file, .. } = openssl_probe::probe();
-        self.default_cert_file = cert_file;
-    }
-
     fn get_verify_mode(&self) -> VerifyMode {
         self.verify_mode
     }
 
+    fn set_verify_callback(&mut self, callback: entry::SSL_verify_cb) {
+        self.verify_callback = callback;
+    }
+
     fn get_verify_callback(&self) -> entry::SSL_verify_cb {
-        // TODO: `SSL_CTX_set_verify` currently rejects non-NULL callback
-        None
+        self.verify_callback
     }
 
-    fn set_verify_depth(&mut self, depth: c_int) {
-        self.verify_depth = depth;
-    }
-
-    fn get_verify_depth(&self) -> c_int {
-        self.verify_depth
-    }
-
-    fn add_trusted_certs(
-        &mut self,
-        certs: Vec<CertificateDer<'static>>,
-    ) -> Result<(), error::Error> {
-        self.verify_x509_store.add(certs)
+    fn set_security_level(&mut self, level: c_int) {
+        self.security_level = level;
+        self.refused_settings
+            .set(TOO_HIGH_SECURITY_LEVEL, level > MAX_SECURITY_LEVEL);
     }
 
     fn get_x509_store(&self) -> *mut X509_STORE {
-        self.verify_x509_store.pointer()
+        self.cert_store.pointer()
     }
 
     fn set_x509_store(&mut self, store: *mut X509_STORE) {
-        self.verify_x509_store = match store.is_null() {
+        self.cert_store = match store.is_null() {
             true => OwnedX509Store::default(),
             false => OwnedX509Store::new(store),
         };
+    }
+
+    /// The store for the configuration commands to add to.
+    fn configured_verify_store(&mut self) -> &OwnedX509Store {
+        self.verify_store.get_or_insert_with(Default::default)
     }
 
     fn set_alpn_offer(&mut self, alpn: Vec<Vec<u8>>) {
@@ -882,10 +865,13 @@ struct Ssl {
     raw_options: u64,
     num_tickets: usize,
     mode: ConnMode,
+    /// The pointer the application has for this object.
+    pointer: *mut Self,
     verify_mode: VerifyMode,
-    verify_depth: c_int,
-    verify_server_name: Option<ServerName<'static>>,
-    verify_x509_store: OwnedX509Store,
+    verify_callback: entry::SSL_verify_cb,
+    verify_param: OwnedVerifyParam,
+    verify_state: Arc<verifier::VerifyState>,
+    security_level: c_int,
     alpn: Vec<Vec<u8>>,
     alpn_callback: callbacks::AlpnCallbackConfig,
     cert_callback: callbacks::CertCallbackConfig,
@@ -907,14 +893,10 @@ struct Ssl {
 #[allow(clippy::large_enum_variant)]
 enum ConnState {
     Nothing,
-    Client(Connection, Arc<verifier::ServerVerifier>),
+    Client(Connection),
     Accepting(Acceptor),
     Accepted(Accepted),
-    Server(
-        Connection,
-        Arc<verifier::ClientVerifier>,
-        Arc<cache::SingleServerCache>,
-    ),
+    Server(Connection, Arc<cache::SingleServerCache>),
 }
 
 impl Ssl {
@@ -926,10 +908,12 @@ impl Ssl {
             raw_options: inner.raw_options,
             num_tickets: inner.num_tickets,
             mode: inner.method.mode(),
+            pointer: ptr::null_mut(),
             verify_mode: inner.verify_mode,
-            verify_depth: inner.verify_depth,
-            verify_server_name: None,
-            verify_x509_store: Self::load_verify_certs(inner)?,
+            verify_callback: inner.verify_callback,
+            verify_param: OwnedVerifyParam::inherit(&inner.verify_param),
+            verify_state: Arc::default(),
+            security_level: inner.security_level,
             alpn: inner.alpn.clone(),
             alpn_callback: inner.alpn_callback.clone(),
             cert_callback: inner.cert_callback.clone(),
@@ -949,7 +933,9 @@ impl Ssl {
         })
     }
 
-    fn install_ex_data(&mut self, ex_data: ex_data::ExData) {
+    /// Finish construction, now that the application's pointer to this object is known.
+    fn complete_construction(&mut self, pointer: *mut Self, ex_data: ex_data::ExData) {
+        self.pointer = pointer;
         self.ex_data = ex_data;
     }
 
@@ -1110,24 +1096,6 @@ impl Ssl {
         self.auth_keys.commit_private_key(key)
     }
 
-    fn set_verify_hostname(&mut self, hostname: Option<&str>) -> bool {
-        match hostname {
-            // If name is NULL or the empty string, the list of hostnames is
-            // cleared and name checks are not performed on the peer certificate.
-            None | Some("") => {
-                self.verify_server_name = None;
-                true
-            }
-            Some(hostname) => match ServerName::try_from(hostname).ok() {
-                Some(server_name) => {
-                    self.verify_server_name = Some(server_name.to_owned());
-                    true
-                }
-                None => false,
-            },
-        }
-    }
-
     fn set_verify(&mut self, mode: VerifyMode) {
         self.verify_mode = mode;
     }
@@ -1136,12 +1104,37 @@ impl Ssl {
         self.verify_mode
     }
 
-    fn set_verify_depth(&mut self, depth: c_int) {
-        self.verify_depth = depth;
+    fn set_verify_callback(&mut self, callback: entry::SSL_verify_cb) {
+        self.verify_callback = callback;
     }
 
-    fn get_verify_depth(&self) -> c_int {
-        self.verify_depth
+    fn get_verify_callback(&self) -> entry::SSL_verify_cb {
+        self.verify_callback
+    }
+
+    fn set_security_level(&mut self, level: c_int) {
+        self.security_level = level;
+        self.refused_settings
+            .set(TOO_HIGH_SECURITY_LEVEL, level > MAX_SECURITY_LEVEL);
+    }
+
+    fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<verifier::Verifier> {
+        let ctx = self.ctx.get();
+        let policy = verifier::VerifyPolicy {
+            ssl: self.pointer,
+            peer_is_client: self.is_server(),
+            mode: self.verify_mode,
+            store: ctx.verify_store.as_ref().unwrap_or(&ctx.cert_store).clone(),
+            param: self.verify_param.pointer(),
+            security_level: self.security_level,
+            callback: self.verify_callback,
+            chain_callback: ctx.chain_callback,
+        };
+        Arc::new(verifier::Verifier::new(
+            policy,
+            self.verify_state.clone(),
+            provider,
+        ))
     }
 
     fn set_sni_hostname(&mut self, hostname: &str) -> bool {
@@ -1238,12 +1231,7 @@ impl Ssl {
         };
 
         let provider = self.client_crypto_provider();
-        let verifier = Arc::new(verifier::ServerVerifier::new(
-            self.verify_x509_store.clone(),
-            provider.clone(),
-            self.verify_mode,
-            &self.verify_server_name,
-        ));
+        let verifier = self.verifier(provider.clone());
 
         let versions = self
             .versions
@@ -1253,7 +1241,7 @@ impl Ssl {
             .with_protocol_versions(&versions)
             .map_err(error::Error::from_rustls)?
             .dangerous()
-            .with_custom_certificate_verifier(verifier.clone());
+            .with_custom_certificate_verifier(verifier);
 
         let mut config = if let Some(resolver) = self.auth_keys.client_resolver() {
             wants_resolver.with_client_cert_resolver(resolver)
@@ -1262,12 +1250,15 @@ impl Ssl {
         };
 
         config.alpn_protocols.clone_from(&self.alpn);
-        config.resumption = Resumption::store(self.ctx.get_mut().caches.get_client());
+        // OpenSSL clients resume only a session given to `SSL_set_session`, which we do not have
+        // yet. Resuming on our own would skip checking the certificate, although this connection
+        // may expect a different name or be stricter than the one that made the session.
+        config.resumption = Resumption::disabled();
 
         let client_conn = ClientConnection::new(Arc::new(config), sni_server_name.clone())
             .map_err(error::Error::from_rustls)?;
 
-        self.conn = ConnState::Client(client_conn.into(), verifier);
+        self.conn = ConnState::Client(client_conn.into());
         Ok(())
     }
 
@@ -1342,14 +1333,7 @@ impl Ssl {
         self.refused_settings.check()?;
 
         let provider = self.server_crypto_provider();
-        let verifier = Arc::new(
-            verifier::ClientVerifier::new(
-                &self.verify_x509_store,
-                provider.clone(),
-                self.verify_mode,
-            )
-            .map_err(error::Error::from_rustls)?,
-        );
+        let verifier = self.verifier(provider.clone());
 
         let resolver = self
             .auth_keys
@@ -1363,20 +1347,28 @@ impl Ssl {
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&versions)
             .map_err(error::Error::from_rustls)?
-            .with_client_cert_verifier(verifier.clone())
+            .with_client_cert_verifier(verifier)
             .with_cert_resolver(resolver);
 
         config.alpn_protocols = mem::take(&mut self.alpn);
         config.max_early_data_size = self.max_early_data;
 
         if let Some(ticketer) = &self.ctx.get().ticketer {
-            if (self.raw_options & SSL_OP_NO_TICKET) != SSL_OP_NO_TICKET {
-                config.ticketer = ticketer.clone();
+            // "Session tickets are disabled" from level 3, see `SSL_CTX_set_security_level`.
+            if self.raw_options & SSL_OP_NO_TICKET == 0 && self.security_level < 3 {
+                config.ticketer = Arc::new(cache::VerifiedTicketer::new(
+                    ticketer.clone(),
+                    self.verify_state.clone(),
+                ));
             }
         }
 
         config.send_tls13_tickets = self.num_tickets;
-        let cache = self.ctx.get_mut().caches.get_server();
+        let cache = self
+            .ctx
+            .get_mut()
+            .caches
+            .get_server(self.verify_state.clone());
         config.session_storage = cache.clone();
 
         let ConnState::Accepted(accepted) = mem::replace(&mut self.conn, ConnState::Nothing) else {
@@ -1388,27 +1380,27 @@ impl Ssl {
             .into_connection(Arc::new(config))
             .map_err(|(err, _alert)| error::Error::from_rustls(err))?;
 
-        self.conn = ConnState::Server(server_conn.into(), verifier, cache);
+        self.conn = ConnState::Server(server_conn.into(), cache);
         Ok(())
     }
 
     fn conn(&self) -> Option<&Connection> {
         match &self.conn {
-            ConnState::Client(conn, _) | ConnState::Server(conn, _, _) => Some(conn),
+            ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
             _ => None,
         }
     }
 
     fn conn_mut(&mut self) -> Option<&mut Connection> {
         match &mut self.conn {
-            ConnState::Client(conn, _) | ConnState::Server(conn, _, _) => Some(conn),
+            ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
             _ => None,
         }
     }
 
     fn want(&self) -> Want {
         match &self.conn {
-            ConnState::Client(conn, _) | ConnState::Server(conn, _, _) => Want {
+            ConnState::Client(conn) | ConnState::Server(conn, _) => Want {
                 read: conn.wants_read(),
                 write: conn.wants_write(),
             },
@@ -1464,7 +1456,7 @@ impl Ssl {
         };
 
         match &mut self.conn {
-            ConnState::Client(conn, _) | ConnState::Server(conn, _, _) => {
+            ConnState::Client(conn) | ConnState::Server(conn, _) => {
                 match conn.complete_io(bio) {
                     Ok(_) => {}
                     Err(e) => {
@@ -1642,30 +1634,6 @@ impl Ssl {
             .and_then(|conn| conn.negotiated_key_exchange_group())
     }
 
-    fn get_last_verification_result(&self) -> i64 {
-        match &self.conn {
-            ConnState::Client(_, verifier) => verifier.last_result(),
-            ConnState::Server(_, verifier, _) => verifier.last_result(),
-            _ => X509_V_ERR_UNSPECIFIED as i64,
-        }
-    }
-
-    fn set_last_verification_result(&self, v: i64) {
-        match &self.conn {
-            ConnState::Client(_, verifier) => verifier.update_last_result(v),
-            ConnState::Server(_, verifier, _) => verifier.update_last_result(v),
-            _ => {}
-        }
-    }
-
-    fn get_last_verification_sig_scheme(&self) -> Option<SignatureScheme> {
-        match &self.conn {
-            ConnState::Client(_, verifier) => verifier.last_sig_scheme(),
-            ConnState::Server(_, verifier, _) => verifier.last_sig_scheme(),
-            _ => None,
-        }
-    }
-
     fn get_error(&mut self) -> c_int {
         // protocol errors take precedence
         if let Some(conn) = self.conn_mut() {
@@ -1687,35 +1655,6 @@ impl Ssl {
         }
 
         SSL_ERROR_NONE
-    }
-
-    fn load_verify_certs(ctx: &SslContext) -> Result<OwnedX509Store, error::Error> {
-        // If verify_roots isn't empty then it was configured with `SSL_CTX_load_verify_file`
-        // or `SSL_CTX_load_verify_dir` and we should use it as-is.
-        if !ctx.verify_x509_store.is_empty() {
-            return Ok(ctx.verify_x509_store.clone());
-        }
-
-        // Otherwise, try to load the default cert file or cert dir.
-        let mut verify_roots = OwnedX509Store::default();
-
-        if let Some(default_cert_file) = &ctx.default_cert_file {
-            verify_roots.add_from_files([default_cert_file.to_path_buf()])?;
-        }
-
-        for cert_dir in &ctx.default_cert_dir {
-            let entries = match fs::read_dir(cert_dir) {
-                Ok(iter) => iter,
-                Err(err) => return Err(error::Error::from_io(err).raise()),
-            }
-            .filter_map(|entry| entry.ok())
-            .map(|dir_entry| dir_entry.path())
-            .filter(|path| path.is_file());
-
-            verify_roots.add_from_files(entries)?;
-        }
-
-        Ok(verify_roots)
     }
 
     fn get_certificate(&self) -> *mut X509 {
@@ -1754,7 +1693,7 @@ impl Ssl {
 
     fn get_current_session(&self) -> Option<Arc<NotThreadSafe<SslSession>>> {
         match &self.conn {
-            ConnState::Server(_, _, cache) => cache.get_most_recent_session(),
+            ConnState::Server(_, cache) => cache.get_most_recent_session(),
             // divergence: `SSL_get1_session` etc only work for server SSLs
             _ => None,
         }
@@ -1762,7 +1701,7 @@ impl Ssl {
 
     fn borrow_current_session(&self) -> *mut entry::SSL_SESSION {
         match &self.conn {
-            ConnState::Server(_, _, cache) => cache.borrow_most_recent_session(),
+            ConnState::Server(_, cache) => cache.borrow_most_recent_session(),
             // divergence: `SSL_get_session` etc only work for server SSLs
             _ => ptr::null_mut(),
         }
@@ -1893,13 +1832,13 @@ impl ShutdownFlags {
 pub struct VerifyMode(i32);
 
 impl VerifyMode {
-    const _NONE: i32 = 0x0;
+    const NONE: i32 = 0x0;
     const PEER: i32 = 0x1;
     const FAIL_IF_NO_PEER_CERT: i32 = 0x2;
     // other flags not mentioned here are not implemented.
 
     pub fn client_must_verify_server(&self) -> bool {
-        self.0 & Self::PEER == Self::PEER
+        self.0 != Self::NONE
     }
 
     pub fn server_must_attempt_client_auth(&self) -> bool {
@@ -1909,10 +1848,6 @@ impl VerifyMode {
     pub fn server_must_verify_client(&self) -> bool {
         let bitmap = Self::PEER | Self::FAIL_IF_NO_PEER_CERT;
         self.0 & bitmap == bitmap
-    }
-
-    pub fn server_should_verify_client_but_allow_anon(&self) -> bool {
-        self.0 & (Self::PEER | Self::FAIL_IF_NO_PEER_CERT) == Self::PEER
     }
 }
 
@@ -1982,6 +1917,14 @@ impl From<EarlyDataStatus> for c_int {
 
 pub(crate) const SSL_OP_NO_TICKET: u64 = 1 << 14; // See ssl.h
 pub(crate) const SSL_OP_CIPHER_SERVER_PREFERENCE: u64 = 1 << 22;
+
+/// `OPENSSL_TLS_SECURITY_LEVEL`, which distributions set to 2 for OpenSSL 3.0 as well.
+const DEFAULT_SECURITY_LEVEL: c_int = 2;
+
+/// Everything rustls has is good for 128 bits of security, which is level 3. Higher levels would
+/// have to exclude some cipher suites and groups, which we cannot do yet.
+const MAX_SECURITY_LEVEL: c_int = 3;
+const TOO_HIGH_SECURITY_LEVEL: &str = "security level above 3";
 
 #[cfg(test)]
 mod tests {
