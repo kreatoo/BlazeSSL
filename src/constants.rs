@@ -40,6 +40,8 @@ pub fn alert_desc_to_long_string(value: c_int) -> &'static CStr {
         AlertDescription::BadCertificateHashValue => c"bad certificate hash value",
         AlertDescription::UnknownPSKIdentity => c"unknown PSK identity",
         AlertDescription::NoApplicationProtocol => c"no application protocol",
+        #[cfg(ossl_abi = "4")]
+        AlertDescription::EncryptedClientHelloRequired => c"ECH required",
         // these are not supported by openssl:
         // AlertDescription::InappropriateFallback => c"inappropriate fallback",
         // AlertDescription::MissingExtension => c"missing extension",
@@ -85,6 +87,8 @@ pub fn alert_desc_to_short_string(value: c_int) -> &'static CStr {
         // AlertDescription::InappropriateFallback => c"inappropriate fallback",
         // AlertDescription::MissingExtension => c"missing extension",
         // AlertDescription::CertificateRequired => c"certificate required",
+        #[cfg(ossl_abi = "4")]
+        AlertDescription::EncryptedClientHelloRequired => c"RR",
         _ => c"UK",
     }
 }
