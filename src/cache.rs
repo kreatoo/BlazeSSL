@@ -55,6 +55,14 @@ impl SessionCaches {
         self.max_size
     }
 
+    pub fn get_mode(&self) -> u32 {
+        self.server.mode()
+    }
+
+    pub fn number(&self) -> usize {
+        self.server.number()
+    }
+
     pub fn set_size(&mut self, size: usize) -> usize {
         let old_size = self.max_size;
         self.max_size = size;
@@ -77,6 +85,10 @@ impl SessionCaches {
 
     pub fn set_context(&mut self, context: &[u8]) {
         self.server.set_context(context);
+    }
+
+    pub fn context(&self) -> Vec<u8> {
+        self.server.get_context()
     }
 
     /// The store itself, for `flush_all` without holding on to the `SSL_CTX`.
@@ -188,6 +200,10 @@ impl ServerSessionStorage {
             .lock()
             .map(|inner| inner.mode)
             .unwrap_or_default()
+    }
+
+    pub fn number(&self) -> usize {
+        self.items.lock().map(|items| items.len()).unwrap_or(0)
     }
 
     fn callbacks(&self) -> CacheCallbacks {

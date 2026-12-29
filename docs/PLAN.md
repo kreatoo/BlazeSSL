@@ -34,13 +34,13 @@ Phase 0 is finished. Every row below is the output of `ci/test.sh` on x86-64.
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, openssl |
 
-Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Five
-tests, `verify`, `reentrant`, `errors`, `random` and `cipher_strings`, are new. Python on Arch still uses OpenSSL 3.
+Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Eight
+tests, in `tests/compare.rs`, are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -48,9 +48,9 @@ Phase 1:
 - [x] No Rust reference held while application code runs
 - [x] `SSL_get_error`, return values and the error queue
 - [x] Cipher strings
-- [ ] Group lists and signature algorithm lists
-- [ ] The `SSL_ctrl` commands that programs use
-- [ ] Protocol versions switched off through `SSL_set_options`
+- [x] Group lists and signature algorithm lists
+- [x] The `SSL_ctrl` commands that programs use
+- [x] Protocol versions switched off through `SSL_set_options`
 - [ ] Client sessions: `SSL_get1_session` and `SSL_set_session`
 - [ ] First benchmark, and the choice of crypto library
 
@@ -76,6 +76,19 @@ These fail cleanly instead of working:
 - OpenSSL's own QUIC connection API
 
 Saved sessions and session tickets are not interchangeable with real OpenSSL.
+
+Smaller differences in settings:
+
+- A list of groups or signature algorithms may name some that rustls lacks (X448, P-521, FFDHE, Ed448, SHA-1). They
+  are left out, and the call fails only if nothing is left.
+- Certificates with RSA-PSS keys are refused, and those on other curves than P-256, P-384 and P-521 are not used. A
+  TLS 1.2 client cannot use a server that has only a P-521 certificate.
+- `SSL_get_extms_support` returns 0 for TLS 1.2, because rustls does not say.
+- Our client always asks for a stapled OCSP response. On a server, the callback for it also runs when a session is
+  resumed.
+- Suite B mode, building chains with `SSL_CTX_build_cert_chain`, and exporting the peer's temporary key are refused.
+- Message and debug callbacks, read-ahead, split fragments and pipelines are accepted without effect.
+- The groups offered by default are those of OpenSSL 3.5 and later, also in the library for older 3.x releases.
 
 Smaller differences in cipher suites:
 

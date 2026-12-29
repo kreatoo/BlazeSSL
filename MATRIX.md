@@ -209,7 +209,7 @@
 | `SSL_CTX_set_stateless_cookie_verify_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_timeout`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_tlsext_max_fragment_length`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_set_tlsext_ticket_key_evp_cb`  |  |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_CTX_set_tlsext_ticket_key_evp_cb`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_tlsext_use_srtp` [^srtp] |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_tmp_dh_callback` [^deprecatedin_3_0] [^dh] |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_trust`  |  |  |  | :white_check_mark: |
@@ -291,7 +291,7 @@
 | `SSL_alert_type_string_long`  |  |  |  | :white_check_mark: |
 | `SSL_alloc_buffers`  |  |  |  | :exclamation: [^stub] |
 | `SSL_bytes_to_cipher_list`  |  |  |  | :white_check_mark: |
-| `SSL_callback_ctrl`  |  |  |  | :exclamation: [^stub] |
+| `SSL_callback_ctrl`  |  |  |  | :white_check_mark: |
 | `SSL_certs_clear`  |  |  |  | :exclamation: [^stub] |
 | `SSL_check_chain`  |  |  |  | :exclamation: [^stub] |
 | `SSL_check_private_key`  |  |  |  | :white_check_mark: |

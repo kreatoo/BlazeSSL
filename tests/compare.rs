@@ -10,6 +10,18 @@ use pretty_assertions::assert_eq;
 
 #[test]
 #[ignore]
+fn selection() {
+    compare("selection");
+}
+
+#[test]
+#[ignore]
+fn settings() {
+    compare("settings");
+}
+
+#[test]
+#[ignore]
 fn verify() {
     compare("verify");
 }
@@ -38,9 +50,26 @@ fn cipher_strings() {
     compare("cipher_strings");
 }
 
-/// Build `tests/{name}.c`, and run it with each library.
-fn compare(name: &str) {
-    let program = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
+/// What ours deliberately answers differently, so there is nothing to compare with.
+#[test]
+#[ignore]
+fn extended_master_secret_is_not_claimed() {
+    let program = build("selection", "selection-alone");
+    let ours = env::var("LD_LIBRARY_PATH").expect("set LD_LIBRARY_PATH to the built library");
+    let output = Command::new(program)
+        .arg("ours")
+        .env("LD_LIBRARY_PATH", ours)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "connected 1\nextended master secret 0\n"
+    );
+}
+
+/// Build `tests/{name}.c` as `output_name`, and return its path.
+fn build(name: &str, output_name: &str) -> String {
+    let program = format!("{}/{output_name}", env!("CARGO_TARGET_TMPDIR"));
     let flags = Command::new("pkg-config")
         .args(["--cflags", "--libs", "openssl"])
         .output()
@@ -53,6 +82,12 @@ fn compare(name: &str) {
         .status()
         .unwrap();
     assert!(built.success());
+    program
+}
+
+/// Build `tests/{name}.c`, and run it with each library.
+fn compare(name: &str) {
+    let program = build(name, name);
 
     let ours = env::var("LD_LIBRARY_PATH").expect("set LD_LIBRARY_PATH to the built library");
     assert_eq!(output(&program, ""), output(&program, &ours));

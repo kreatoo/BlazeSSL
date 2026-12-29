@@ -62,6 +62,28 @@ impl EvpPkey {
         }
     }
 
+    /// An RSA key restricted to PSS signatures, which OpenSSL keeps apart from plain RSA
+    /// keys and announces with other code points.
+    pub fn is_rsa_pss(&self) -> bool {
+        self.is_a(c"RSA-PSS")
+    }
+
+    /// The TLS number of an ECDSA key's curve, if it is one rustls has signature schemes for.
+    pub fn curve(&self) -> Option<u16> {
+        let mut name = [0u8; 64];
+        let mut len = 0;
+        // SAFETY: `name` has room for the length we give.
+        let ok = unsafe {
+            EVP_PKEY_get_group_name(self.pkey, name.as_mut_ptr().cast(), name.len(), &mut len)
+        };
+        match (ok == 1).then(|| name.get(..len))?? {
+            b"prime256v1" => Some(23),
+            b"secp384r1" => Some(24),
+            b"secp521r1" => Some(25),
+            _ => None,
+        }
+    }
+
     /// Return the Subject Public Key Info bytes for this key.
     pub fn subject_public_key_info(&self) -> Vec<u8> {
         let (ptr, len) = unsafe {
@@ -322,6 +344,12 @@ impl Drop for SignCtx {
 
 extern "C" {
     pub fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
+    fn EVP_PKEY_get_group_name(
+        pkey: *const EVP_PKEY,
+        name: *mut c_char,
+        size: usize,
+        len: *mut usize,
+    ) -> c_int;
 }
 
 #[cfg(all(test, not(miri)))]

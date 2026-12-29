@@ -964,14 +964,19 @@ fn openssl_abi() -> &'static str {
     .as_str()
 }
 
+/// The cargo profile directory, which has the library. Cargo versions differ in how far below it
+/// they put this program.
 fn target_profile_dir() -> PathBuf {
-    let mut dir = fs::canonicalize(std::env::current_exe().expect("current_exe failed"))
+    let program = fs::canonicalize(std::env::current_exe().expect("current_exe failed"))
         .expect("failed to canonicalize current_exe");
-    dir.pop(); // remove the test executable name
-    if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.pop();
-    }
-    dir
+    let name = format!("libssl.so.{}", openssl_abi());
+    program
+        .ancestors()
+        .find(|dir| dir.join(&name).exists())
+        .unwrap_or_else(|| {
+            panic!("no {name} above this program; run via make test or make integration")
+        })
+        .to_path_buf()
 }
 
 /// Run a test binary or program against the library we built.
@@ -981,12 +986,6 @@ fn target_profile_dir() -> PathBuf {
 fn compat_command() -> Command {
     let abi = openssl_abi();
     let dir = target_profile_dir();
-    let lib = dir.join(format!("libssl.so.{abi}"));
-    assert!(
-        lib.exists(),
-        "missing {}; build the library first (run via make test or make integration)",
-        lib.display()
-    );
     let mut cmd = Command::new("tests/maybe-valgrind.sh");
     cmd.env("BLAZESSL_ABI", abi);
     cmd.env("BLAZESSL_LIBSSL_DIR", &dir);

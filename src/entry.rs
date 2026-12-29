@@ -13,9 +13,8 @@ use std::sync::OnceLock;
 use libc::time_t;
 use openssl_sys::{
     stack_st_SSL_CIPHER, stack_st_X509, stack_st_X509_NAME, stack_st_void, NID_undef,
-    OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_CIPHER_CTX, EVP_PKEY, HMAC_CTX,
-    OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP, SSL_ERROR_SSL, X509, X509_STORE,
-    X509_STORE_CTX, X509_VERIFY_PARAM,
+    OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_PKEY, OPENSSL_NPN_NEGOTIATED,
+    OPENSSL_NPN_NO_OVERLAP, SSL_ERROR_SSL, X509, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1817,37 +1816,6 @@ const FILETYPE_DER: c_int = 2;
 
 const SSL_MAX_SID_CTX_LENGTH: usize = 32;
 
-/// Define an enum that can round trip through a c_int, with no
-/// UB for unknown values.
-macro_rules! num_enum {
-    ($enum_vis:vis enum $enum_name:ident
-    { $( $enum_var:ident = $enum_val:expr ),* $(,)? }
-    ) => {
-        #[derive(Debug, PartialEq, Clone, Copy)]
-        $enum_vis enum $enum_name {
-            $( $enum_var),*
-        }
-
-        impl From<$enum_name> for c_int {
-            fn from(item: $enum_name) -> Self {
-                match item {
-                    $( $enum_name::$enum_var => $enum_val),*
-                }
-            }
-        }
-
-        impl TryFrom<c_int> for $enum_name {
-            type Error = ();
-            fn try_from(i: c_int) -> Result<Self, ()> {
-                match i {
-                    $( $enum_val => Ok(Self::$enum_var), )*
-                    _ => Err(()),
-                }
-            }
-        }
-    }
-}
-
 // --- unimplemented stubs below here ---
 
 macro_rules! entry_stub {
@@ -1905,24 +1873,6 @@ entry_stub! {
         _type_: c_int,
     ) -> c_int;
 }
-
-entry_stub! {
-    pub fn _SSL_CTX_set_tlsext_ticket_key_evp_cb(
-        _ctx: *mut SSL_CTX,
-        _fp: SSL_CTX_tlsext_ticket_key_evp_cb_func,
-    ) -> c_int;
-}
-
-pub type SSL_CTX_tlsext_ticket_key_evp_cb_func = Option<
-    unsafe extern "C" fn(
-        _ssl: *mut SSL,
-        _key_name: *mut c_uchar,
-        _iv: *mut c_uchar,
-        _ctx: *mut EVP_CIPHER_CTX,
-        _hctx: *mut HMAC_CTX,
-        _enc: c_int,
-    ) -> c_int,
->;
 
 entry_stub! {
     pub fn _SSL_state_string(_ssl: *const SSL) -> *const c_char;

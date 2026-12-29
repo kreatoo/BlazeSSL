@@ -22,6 +22,7 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
 };
 
+use crate::ctrl_support::StatusCallback;
 use crate::entry::{SSL_CTX_cert_verify_cb_func, SSL_verify_cb, SSL};
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::VerifyMode;
@@ -114,6 +115,19 @@ pub struct VerifyPolicy {
 
     /// Replaces the whole check.
     pub chain_callback: ChainCallback,
+
+    /// Signature algorithms in preference order, for our own signatures and
+    /// for what we accept from the peer. None means OpenSSL's defaults.
+    pub sigalgs: Option<Vec<SignatureScheme>>,
+
+    /// Client authentication signature algorithms, sent in a CertificateRequest.
+    pub client_sigalgs: Option<Vec<SignatureScheme>>,
+
+    /// Maximum size of the peer's certificate chain in bytes.
+    pub max_cert_list: core::ffi::c_long,
+
+    /// For a client which asked for a stapled OCSP response, what to do with it.
+    pub status: Option<StatusCallback>,
 }
 
 impl fmt::Debug for VerifyPolicy {
@@ -176,6 +190,17 @@ impl Verifier {
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
     ) -> Result<bool, Error> {
+        let total: usize = end_entity.as_ref().len()
+            + intermediates
+                .iter()
+                .map(|cert| cert.as_ref().len())
+                .sum::<usize>();
+        if self.policy.max_cert_list >= 0 && total > self.policy.max_cert_list as usize {
+            return Err(Error::General(
+                "peer certificate chain exceeds max_cert_list".to_string(),
+            ));
+        }
+
         let parse = |der: &CertificateDer<'_>| {
             OwnedX509::parse_der(der.as_ref())
                 .ok_or(Error::InvalidCertificate(CertificateError::BadEncoding))
@@ -186,6 +211,13 @@ impl Verifier {
         untrusted.push(&leaf);
         for der in intermediates {
             untrusted.push(&parse(der)?);
+        }
+
+        // A client's callbacks may ask for the server's chain, which rustls only reports later.
+        // OpenSSL shows the leaf alone only once verification is done, and a server's
+        // callbacks see neither.
+        if !self.policy.peer_is_client {
+            self.report_peer(end_entity, intermediates, false);
         }
 
         let internal = || Error::General("cannot set up certificate verification".to_string());
@@ -246,6 +278,29 @@ impl Verifier {
         Ok(accepted)
     }
 
+    /// Set what `SSL_get_peer_cert_chain` and, with `leaf`, `SSL_get0_peer_certificate`
+    /// return while the handshake is running, if there are callbacks to ask.
+    fn report_peer(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        leaf: bool,
+    ) {
+        let has_callbacks = self.policy.callback.is_some()
+            || self.policy.chain_callback.cb.is_some()
+            || self.policy.status.is_some();
+        if !has_callbacks {
+            return;
+        }
+        if let Some(ssl) = crate::ffi::clone_arc(self.policy.ssl) {
+            let certs: Vec<CertificateDer<'_>> = core::iter::once(end_entity)
+                .chain(intermediates)
+                .cloned()
+                .collect();
+            ssl.get_mut().set_peer_certs(&certs, leaf);
+        }
+    }
+
     fn rejection(&self) -> Error {
         Error::InvalidCertificate(certificate_error(self.state.result() as c_int))
     }
@@ -256,6 +311,11 @@ impl Verifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
+        if !self.scheme_allowed(dss.scheme) {
+            return Err(Error::General(
+                "peer used a signature algorithm we did not offer".to_string(),
+            ));
+        }
         self.state.set_sig_scheme(dss.scheme);
         verify_tls12_signature(
             message,
@@ -271,6 +331,11 @@ impl Verifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
+        if !self.scheme_allowed(dss.scheme) {
+            return Err(Error::General(
+                "peer used a signature algorithm we did not offer".to_string(),
+            ));
+        }
         self.state.set_sig_scheme(dss.scheme);
         verify_tls13_signature(
             message,
@@ -280,10 +345,41 @@ impl Verifier {
         )
     }
 
+    fn scheme_allowed(&self, scheme: SignatureScheme) -> bool {
+        match &self.policy.sigalgs {
+            Some(list) => list.contains(&scheme),
+            None => self
+                .provider
+                .signature_verification_algorithms
+                .supported_schemes()
+                .contains(&scheme),
+        }
+    }
+
     fn verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
+        let supported = self
+            .provider
             .signature_verification_algorithms
-            .supported_schemes()
+            .supported_schemes();
+        let configured = if self.policy.peer_is_client {
+            self.policy
+                .client_sigalgs
+                .as_ref()
+                .or(self.policy.sigalgs.as_ref())
+        } else {
+            self.policy.sigalgs.as_ref()
+        };
+        match configured {
+            Some(list) => list
+                .iter()
+                .copied()
+                .filter(|s| supported.contains(s))
+                .collect(),
+            None => crate::ctrl_support::default_sigalgs()
+                .into_iter()
+                .filter(|s| supported.contains(s))
+                .collect(),
+        }
     }
 }
 
@@ -294,13 +390,27 @@ impl ServerCertVerifier for Verifier {
         intermediates: &[CertificateDer<'_>],
         // OpenSSL does not connect the SNI name with the name to verify.
         _sni_server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         // libcrypto uses the current time, or the one set in the parameters.
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let accepted = self.check(end_entity, intermediates)?;
 
         if accepted || !self.policy.mode.client_must_verify_server() {
+            if let Some(status) = self.policy.status {
+                self.report_peer(end_entity, intermediates, true);
+                match status.check(ocsp_response) {
+                    0 => {
+                        return Err(Error::InvalidCertificate(
+                            CertificateError::InvalidOcspResponse,
+                        ))
+                    }
+                    ret if ret < 0 => {
+                        return Err(Error::General("OCSP status callback failed".to_string()))
+                    }
+                    _ => {}
+                }
+            }
             // As OpenSSL does. The result stays available from `SSL_get_verify_result`.
             unsafe { ERR_clear_error() };
             Ok(ServerCertVerified::assertion())
@@ -397,6 +507,28 @@ impl Drop for StoreCtx {
     fn drop(&mut self) {
         unsafe { X509_STORE_CTX_free(self.0) };
     }
+}
+
+/// The chain OpenSSL sends for a certificate configured without one: as much of it as
+/// `store` can complete. Nothing is verified, so the root comes with it if it is there.
+pub fn build_chain(
+    store: &OwnedX509Store,
+    end_entity: &CertificateDer<'_>,
+) -> Option<Vec<CertificateDer<'static>>> {
+    let leaf = OwnedX509::parse_der(end_entity.as_ref())?;
+    let ctx = StoreCtx::new()?;
+    // SAFETY: `ctx` borrows `store` and `leaf`, which outlive it.
+    let chain = unsafe {
+        if X509_STORE_CTX_init(ctx.0, store.pointer(), leaf.borrow_ref(), ptr::null_mut()) != 1 {
+            return None;
+        }
+        // It is expected to fail, for example for want of the root.
+        X509_verify_cert(ctx.0);
+        ERR_clear_error();
+        X509_STORE_CTX_get1_chain(ctx.0)
+    };
+    let chain = (!chain.is_null()).then(|| OwnedX509Stack::new(chain))?;
+    Some(chain.to_rustls()).filter(|chain| !chain.is_empty())
 }
 
 /// Where callbacks find the `SSL` in an `X509_STORE_CTX`, or -1 if there is no room for it.

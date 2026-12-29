@@ -1,20 +1,91 @@
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use openssl_sys::{EVP_PKEY, X509};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign;
+use rustls::{NamedGroup, ProtocolVersion};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
+use crate::ctrl_support::StatusCallback;
 use crate::error;
 use crate::evp_pkey::{
     ecdsa_sha256, ecdsa_sha384, ecdsa_sha512, ed25519, rsa_pkcs1_sha256, rsa_pkcs1_sha384,
     rsa_pkcs1_sha512, rsa_pss_sha256, rsa_pss_sha384, rsa_pss_sha512, EvpPkey, EvpScheme,
 };
-use crate::x509::{OwnedX509, OwnedX509Stack};
+use crate::verifier::build_chain;
+use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
+
+/// The signature algorithm choices of an SSL or SSL_CTX, passed to the
+/// signer/resolver and used to select the certificate.
+pub type ChosenScheme = Arc<Mutex<Option<SignatureScheme>>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct SigningPolicy {
+    /// Configured algorithms in preference order, or None for the defaults.
+    pub schemes: Option<Arc<Vec<SignatureScheme>>>,
+    /// SSL_OP_CIPHER_SERVER_PREFERENCE (or the equivalent for sigalgs).
+    pub prefer_server: bool,
+    /// Where the scheme actually used for our CertificateVerify is recorded.
+    pub record: Option<ChosenScheme>,
+    /// The protocol version, where it is known when the certificate is chosen.
+    pub version: Option<ProtocolVersion>,
+    /// What to build the chain from, for a certificate which came without one.
+    pub chain_store: Option<OwnedX509Store>,
+    /// Our cipher suites in order, if a server's order decides.
+    pub suites: Vec<u16>,
+}
+
+impl SigningPolicy {
+    pub fn new(
+        schemes: Option<Vec<SignatureScheme>>,
+        prefer_server: bool,
+        record: ChosenScheme,
+    ) -> Self {
+        Self {
+            schemes: schemes.map(Arc::new),
+            prefer_server,
+            record: Some(record),
+            version: None,
+            chain_store: None,
+            suites: Vec::new(),
+        }
+    }
+
+    /// Order the schemes `offered` by the peer according to our configuration.
+    pub fn order(&self, offered: &[SignatureScheme]) -> Vec<SignatureScheme> {
+        match &self.schemes {
+            Some(allowed) => {
+                if self.prefer_server {
+                    allowed
+                        .iter()
+                        .copied()
+                        .filter(|s| offered.contains(s))
+                        .collect()
+                } else {
+                    offered
+                        .iter()
+                        .copied()
+                        .filter(|s| allowed.contains(s))
+                        .collect()
+                }
+            }
+            None => {
+                if self.prefer_server {
+                    crate::ctrl_support::default_sigalgs()
+                        .into_iter()
+                        .filter(|s| offered.contains(s))
+                        .collect()
+                } else {
+                    offered.to_vec()
+                }
+            }
+        }
+    }
+}
 
 /// This matches up to the implied state machine in `SSL_CTX_use_certificate_chain_file`
 /// and `SSL_CTX_use_PrivateKey_file`, and matching man pages.
@@ -71,13 +142,119 @@ impl CertifiedKeySet {
         }
     }
 
+    /// `SSL_CTX_set0_chain(ctx, NULL)` / `SSL_CTX_clear_chain_certs`.
+    pub fn clear_certificate_chain_tail(&mut self) -> Result<(), error::Error> {
+        self.pending_cert_chain_tail = None;
+        if let Some(alg) = self.last_algorithm {
+            let item = self.item_mut(alg);
+            item.set_chain_tail(None);
+            item.promote()?;
+        }
+        Ok(())
+    }
+
+    /// Append one certificate to the current chain tail (`add0/add1_chain_cert`).
+    pub fn add_certificate_chain_tail(
+        &mut self,
+        cert: CertificateDer<'static>,
+    ) -> Result<(), error::Error> {
+        if let Some(alg) = self.last_algorithm {
+            let item = self.item_mut(alg);
+            let mut tail = item.cert_chain_tail.clone().unwrap_or_default();
+            tail.push(cert);
+            item.set_chain_tail(Some(tail));
+            item.promote()
+        } else {
+            self.pending_cert_chain_tail
+                .get_or_insert_with(Vec::new)
+                .push(cert);
+            Ok(())
+        }
+    }
+
+    /// The chain tail of the current certificate, as an OpenSSL stack, for
+    /// `SSL_CTX_get0_chain_certs`.  The pointer stays valid until the chain changes.
+    pub fn current_chain_tail_stack(&mut self) -> *mut openssl_sys::stack_st_X509 {
+        if let Some(alg) = self.last_algorithm {
+            if let Some(item) = self.by_algorithm.get_mut(&u8::from(alg)) {
+                if let Some(tail) = &item.cert_chain_tail {
+                    if item.chain_tail_stack.is_none() {
+                        item.chain_tail_stack = if tail.is_empty() {
+                            None
+                        } else {
+                            OwnedX509Stack::from_rustls(tail).ok()
+                        };
+                    }
+                    return item
+                        .chain_tail_stack
+                        .as_ref()
+                        .map(|s| s.pointer())
+                        .unwrap_or(ptr::null_mut());
+                }
+            }
+        }
+        ptr::null_mut()
+    }
+
+    /// Select an already loaded certificate as current (SSL_(CTX_)select_current_cert).
+    pub fn select_current_cert(&mut self, der: &[u8]) -> bool {
+        let mut found = None;
+        for (alg, item) in &self.by_algorithm {
+            if item.key.is_some()
+                && item
+                    .cert_end_entity
+                    .as_ref()
+                    .map(|c| c.as_ref() == der)
+                    .unwrap_or(false)
+            {
+                found = Some(algorithm_from_key(*alg));
+                break;
+            }
+        }
+        if let Some(alg) = found {
+            self.last_algorithm = Some(alg);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// SSL_(CTX_)set_current_cert with SSL_CERT_SET_FIRST or _NEXT.
+    pub fn set_current_cert_first_next(&mut self, op: core::ffi::c_long) -> bool {
+        let mut algorithms: Vec<u8> = self
+            .by_algorithm
+            .iter()
+            .filter_map(|(alg, item)| item.constructed.as_ref().map(|_| *alg))
+            .collect();
+        algorithms.sort_unstable();
+        let next = match op {
+            1 => algorithms.first().copied(),
+            2 => {
+                let current = self.last_algorithm.map(u8::from);
+                match current {
+                    Some(cur) => algorithms.into_iter().find(|a| *a > cur),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(alg) = next {
+            self.last_algorithm = Some(algorithm_from_key(alg));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn stage_certificate_end_entity(
         &mut self,
         end: CertificateDer<'static>,
     ) -> Result<(), error::Error> {
-        let alg = OwnedX509::parse_der(end.as_ref())
-            .ok_or_else(|| error::Error::bad_data("cannot parse certificate"))
-            .map(|x509| x509.public_key().algorithm())?;
+        let key = OwnedX509::parse_der(end.as_ref())
+            .ok_or_else(|| error::Error::bad_data("cannot parse certificate"))?
+            .public_key();
+        refuse_rsa_pss(&key)?;
+        let alg = key.algorithm();
         self.last_algorithm = Some(alg);
 
         let tail = self.pending_cert_chain_tail.take();
@@ -88,6 +265,7 @@ impl CertifiedKeySet {
     }
 
     pub fn commit_private_key(&mut self, key: EvpPkey) -> Result<(), error::Error> {
+        refuse_rsa_pss(&key)?;
         let alg = key.algorithm();
         self.last_algorithm = Some(alg);
 
@@ -98,12 +276,27 @@ impl CertifiedKeySet {
         item.promote()
     }
 
-    pub fn client_resolver(&self) -> Option<Arc<dyn ResolvesClientCert>> {
-        Some(Arc::new(ResolverByAlgorithm::new(&self.by_algorithm)))
+    pub fn client_resolver_with(
+        &self,
+        extra_chain: &[CertificateDer<'static>],
+        policy: SigningPolicy,
+    ) -> Option<Arc<dyn ResolvesClientCert>> {
+        Some(Arc::new(ResolverByAlgorithm::new(
+            &self.by_algorithm,
+            extra_chain,
+            policy,
+        )))
     }
 
-    pub fn server_resolver(&self) -> Option<Arc<dyn ResolvesServerCert>> {
-        Some(Arc::new(ResolverByAlgorithm::new(&self.by_algorithm)))
+    pub fn server_resolver_with(
+        &self,
+        extra_chain: &[CertificateDer<'static>],
+        policy: SigningPolicy,
+        status: Option<StatusCallback>,
+    ) -> Option<Arc<dyn ResolvesServerCert>> {
+        let mut resolver = ResolverByAlgorithm::new(&self.by_algorithm, extra_chain, policy);
+        resolver.status = status;
+        Some(Arc::new(resolver))
     }
 
     /// For `SSL_get_certificate`
@@ -138,6 +331,9 @@ pub struct KeySetItem {
     /// Most recent certificate chain tail.
     cert_chain_tail: Option<Vec<CertificateDer<'static>>>,
 
+    /// X509 view of `cert_chain_tail`, for SSL_CTX_get0_chain_certs.
+    chain_tail_stack: Option<OwnedX509Stack>,
+
     /// Most recent end-entity certificate.
     cert_end_entity: Option<CertificateDer<'static>>,
 
@@ -153,8 +349,16 @@ pub struct KeySetItem {
 impl KeySetItem {
     fn adopt_chain_tail(&mut self, cert_chain_tail: Option<Vec<CertificateDer<'static>>>) {
         if let Some(tail) = cert_chain_tail {
-            self.cert_chain_tail = Some(tail);
+            self.set_chain_tail(Some(tail));
         }
+    }
+
+    fn set_chain_tail(&mut self, tail: Option<Vec<CertificateDer<'static>>>) {
+        self.chain_tail_stack = match &tail {
+            Some(t) if !t.is_empty() => OwnedX509Stack::from_rustls(t).ok(),
+            _ => None,
+        };
+        self.cert_chain_tail = tail;
     }
 
     /// If `self` has enough parts (a key and at least an end-entity cert) then fill in
@@ -202,7 +406,11 @@ impl OpenSslCertifiedKey {
     pub(super) fn keys_match(&self) -> bool {
         match sign::CertifiedKey::new(
             self.rustls_chain.clone(),
-            Arc::new(OpenSslKey(self.key.clone())),
+            Arc::new(OpenSslKey {
+                key: self.key.clone(),
+                chosen: None,
+                record: None,
+            }),
         )
         .keys_match()
         {
@@ -225,31 +433,101 @@ impl OpenSslCertifiedKey {
     }
 }
 
+/// One certificate and its key.
 #[derive(Debug)]
-struct ResolverByAlgorithm(HashMap<u8, Arc<sign::CertifiedKey>>);
+struct Candidate {
+    key: EvpPkey,
+    chain: Vec<CertificateDer<'static>>,
+}
+
+#[derive(Debug)]
+struct ResolverByAlgorithm {
+    keys: HashMap<u8, Candidate>,
+    policy: SigningPolicy,
+    /// A server's OCSP stapling callback, if the client asked for a response.
+    status: Option<StatusCallback>,
+}
 
 impl ResolverByAlgorithm {
-    fn new(by_algorithm: &HashMap<u8, KeySetItem>) -> Self {
+    fn new(
+        by_algorithm: &HashMap<u8, KeySetItem>,
+        extra_chain: &[CertificateDer<'static>],
+        policy: SigningPolicy,
+    ) -> Self {
         let mut keys = HashMap::new();
         for (alg, item) in by_algorithm.iter() {
             let Some(constructed) = &item.constructed else {
                 continue;
             };
+            let mut chain = constructed.rustls_chain.clone();
+            if chain.len() == 1 {
+                chain.extend(extra_chain.iter().cloned());
+            }
             keys.insert(
                 *alg,
-                Arc::new(sign::CertifiedKey::new(
-                    constructed.rustls_chain.clone(),
-                    Arc::new(OpenSslKey(constructed.key.clone())),
-                )),
+                Candidate {
+                    key: constructed.key.clone(),
+                    chain,
+                },
             );
         }
-        Self(keys)
+        Self {
+            keys,
+            policy,
+            status: None,
+        }
     }
+
+    /// Choose a certificate together with the scheme to sign with, as OpenSSL does: the
+    /// first of our schemes, in order, for which there is a certificate that fits.
+    fn choose(
+        &self,
+        offered: &[SignatureScheme],
+        fits: impl Fn(&Candidate, SignatureScheme) -> bool,
+    ) -> Option<(&Candidate, SignatureScheme)> {
+        self.policy.order(offered).into_iter().find_map(|scheme| {
+            if !is_signable(scheme) {
+                return None;
+            }
+            self.keys
+                .get(&u8::from(scheme_algorithm(&scheme)))
+                .filter(|candidate| fits(candidate, scheme))
+                .map(|candidate| (candidate, scheme))
+        })
+    }
+
+    fn certified_key(&self, candidate: &Candidate, scheme: SignatureScheme) -> sign::CertifiedKey {
+        let mut chain = candidate.chain.clone();
+        // A certificate without any configured chain gets one from the store.
+        if let (1, Some(store)) = (chain.len(), &self.policy.chain_store) {
+            if let Some(built) = build_chain(store, &chain[0]) {
+                chain = built;
+            }
+        }
+        sign::CertifiedKey::new(
+            chain,
+            Arc::new(OpenSslKey {
+                key: candidate.key.clone(),
+                chosen: Some(scheme),
+                record: self.policy.record.clone(),
+            }),
+        )
+    }
+}
+
+/// Whether an ECDSA key's curve is the one TLS1.3 ties to `scheme`.
+fn curve_matches(key: &EvpPkey, scheme: SignatureScheme) -> bool {
+    matches!(
+        (key.curve(), scheme),
+        (Some(23), SignatureScheme::ECDSA_NISTP256_SHA256)
+            | (Some(24), SignatureScheme::ECDSA_NISTP384_SHA384)
+            | (Some(25), SignatureScheme::ECDSA_NISTP521_SHA512)
+    )
 }
 
 impl ResolvesClientCert for ResolverByAlgorithm {
     fn has_certs(&self) -> bool {
-        !self.0.is_empty()
+        !self.keys.is_empty()
     }
 
     fn resolve(
@@ -257,23 +535,123 @@ impl ResolvesClientCert for ResolverByAlgorithm {
         _root_hint_subjects: &[&[u8]],
         schemes: &[SignatureScheme],
     ) -> Option<Arc<sign::CertifiedKey>> {
-        for scheme in schemes {
-            if let Some(key) = self.0.get(&u8::from(scheme_algorithm(scheme))) {
-                return Some(key.clone());
-            }
-        }
-        None
+        let ecdsa = |candidate: &Candidate| candidate.key.algorithm() == SignatureAlgorithm::ECDSA;
+        // With the version unknown, first try to satisfy TLS1.3, then take what TLS1.2
+        // allows.
+        let exact = self.choose(schemes, |candidate, scheme| {
+            !ecdsa(candidate) || curve_matches(&candidate.key, scheme)
+        });
+        let chosen = exact.or_else(|| match self.policy.version {
+            Some(ProtocolVersion::TLSv1_3) => None,
+            _ => self.choose(schemes, |candidate, _| {
+                !ecdsa(candidate) || candidate.key.curve().is_some()
+            }),
+        });
+        chosen.map(|(candidate, scheme)| Arc::new(self.certified_key(candidate, scheme)))
     }
 }
 
 impl ResolvesServerCert for ResolverByAlgorithm {
     fn resolve(&self, client_hello: ClientHello) -> Option<Arc<sign::CertifiedKey>> {
-        for scheme in client_hello.signature_schemes() {
-            if let Some(key) = self.0.get(&u8::from(scheme_algorithm(scheme))) {
-                return Some(key.clone());
-            }
+        let tls13 = self.policy.version == Some(ProtocolVersion::TLSv1_3);
+        let groups = client_hello.named_groups().unwrap_or_default();
+        let offered = client_hello.signature_schemes();
+        let (candidate, scheme) = if tls13 {
+            self.choose(offered, |candidate, scheme| {
+                !is_pkcs1(scheme)
+                    && (candidate.key.algorithm() != SignatureAlgorithm::ECDSA
+                        || curve_matches(&candidate.key, scheme))
+            })?
+        } else {
+            // In TLS1.2 the cipher suite comes first, and says which kind of key signs. An
+            // ECDSA key may use any hash, but the client has to support its curve.
+            let theirs: Vec<u16> = client_hello
+                .cipher_suites()
+                .iter()
+                .map(|suite| u16::from(*suite))
+                .collect();
+            let (order, other) = match self.policy.suites.is_empty() {
+                true => (&theirs, &theirs),
+                false => (&self.policy.suites, &theirs),
+            };
+            order
+                .iter()
+                .filter(|suite| other.contains(suite))
+                .find_map(|suite| {
+                    let rsa = match suite {
+                        0xc02f | 0xc030 | 0xcca8 => true,
+                        0xc02b | 0xc02c | 0xcca9 => false,
+                        _ => return None,
+                    };
+                    self.choose(offered, |candidate, _| {
+                        let algorithm = candidate.key.algorithm();
+                        if (algorithm == SignatureAlgorithm::RSA) != rsa {
+                            return false;
+                        }
+                        algorithm != SignatureAlgorithm::ECDSA
+                            || candidate.key.curve().is_some_and(|curve| {
+                                groups.is_empty() || groups.contains(&NamedGroup::from(curve))
+                            })
+                    })
+                })?
+        };
+
+        let mut certified = self.certified_key(candidate, scheme);
+        if let Some(status) = self.status.filter(|status| status.cb.is_some()) {
+            let end_entity = certified.cert.first()?.clone();
+            // rustls asks again after a hello retry request, and OpenSSL calls the callback
+            // for both client hellos too.
+            certified.ocsp = status.staple(&end_entity).ok()?;
         }
-        None
+        Some(Arc::new(certified))
+    }
+}
+
+fn is_signable(scheme: SignatureScheme) -> bool {
+    evp_scheme(scheme).is_some()
+}
+
+fn is_pkcs1(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        SignatureScheme::RSA_PKCS1_SHA256
+            | SignatureScheme::RSA_PKCS1_SHA384
+            | SignatureScheme::RSA_PKCS1_SHA512
+    )
+}
+
+fn evp_scheme(scheme: SignatureScheme) -> Option<Box<dyn EvpScheme + Send + Sync>> {
+    Some(match scheme {
+        SignatureScheme::RSA_PSS_SHA256 => rsa_pss_sha256(),
+        SignatureScheme::RSA_PSS_SHA384 => rsa_pss_sha384(),
+        SignatureScheme::RSA_PSS_SHA512 => rsa_pss_sha512(),
+        SignatureScheme::RSA_PKCS1_SHA256 => rsa_pkcs1_sha256(),
+        SignatureScheme::RSA_PKCS1_SHA384 => rsa_pkcs1_sha384(),
+        SignatureScheme::RSA_PKCS1_SHA512 => rsa_pkcs1_sha512(),
+        SignatureScheme::ECDSA_NISTP256_SHA256 => ecdsa_sha256(),
+        SignatureScheme::ECDSA_NISTP384_SHA384 => ecdsa_sha384(),
+        SignatureScheme::ECDSA_NISTP521_SHA512 => ecdsa_sha512(),
+        SignatureScheme::ED25519 => ed25519(),
+        _ => return None,
+    })
+}
+
+fn refuse_rsa_pss(key: &EvpPkey) -> Result<(), error::Error> {
+    match key.is_rsa_pss() {
+        // It would take the place of an RSA key, and sign as one.
+        true => Err(error::Error::not_supported("RSA-PSS keys")),
+        false => Ok(()),
+    }
+}
+
+fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
+    match key {
+        1 => SignatureAlgorithm::RSA,
+        2 => SignatureAlgorithm::DSA,
+        3 => SignatureAlgorithm::ECDSA,
+        7 => SignatureAlgorithm::ED25519,
+        8 => SignatureAlgorithm::ED448,
+        other => SignatureAlgorithm::Unknown(other),
     }
 }
 
@@ -293,106 +671,35 @@ fn scheme_algorithm(scheme: &SignatureScheme) -> SignatureAlgorithm {
 }
 
 #[derive(Debug)]
-struct OpenSslKey(EvpPkey);
+struct OpenSslKey {
+    key: EvpPkey,
+    /// The scheme chosen together with this certificate.
+    chosen: Option<SignatureScheme>,
+    record: Option<ChosenScheme>,
+}
 
 impl sign::SigningKey for OpenSslKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn sign::Signer>> {
-        match self.0.algorithm() {
-            SignatureAlgorithm::RSA => {
-                if offered.contains(&SignatureScheme::RSA_PSS_SHA512) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: rsa_pss_sha512(),
-                        scheme: SignatureScheme::RSA_PSS_SHA512,
-                    }));
-                }
-                if offered.contains(&SignatureScheme::RSA_PSS_SHA384) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: rsa_pss_sha384(),
-                        scheme: SignatureScheme::RSA_PSS_SHA384,
-                    }));
-                }
-                if offered.contains(&SignatureScheme::RSA_PSS_SHA256) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: rsa_pss_sha256(),
-                        scheme: SignatureScheme::RSA_PSS_SHA256,
-                    }));
-                }
-
-                if offered.contains(&SignatureScheme::RSA_PKCS1_SHA512) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: rsa_pkcs1_sha512(),
-                        scheme: SignatureScheme::RSA_PKCS1_SHA512,
-                    }));
-                }
-                if offered.contains(&SignatureScheme::RSA_PKCS1_SHA384) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: rsa_pkcs1_sha384(),
-                        scheme: SignatureScheme::RSA_PKCS1_SHA384,
-                    }));
-                }
-                if offered.contains(&SignatureScheme::RSA_PKCS1_SHA256) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: rsa_pkcs1_sha256(),
-                        scheme: SignatureScheme::RSA_PKCS1_SHA256,
-                    }));
-                }
-
-                None
-            }
-            SignatureAlgorithm::ED25519 => {
-                if offered.contains(&SignatureScheme::ED25519) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: ed25519(),
-                        scheme: SignatureScheme::ED25519,
-                    }));
-                }
-
-                None
-            }
-            SignatureAlgorithm::ECDSA => {
-                if offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: ecdsa_sha256(),
-                        scheme: SignatureScheme::ECDSA_NISTP256_SHA256,
-                    }));
-                }
-                if offered.contains(&SignatureScheme::ECDSA_NISTP384_SHA384) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: ecdsa_sha384(),
-                        scheme: SignatureScheme::ECDSA_NISTP384_SHA384,
-                    }));
-                }
-                if offered.contains(&SignatureScheme::ECDSA_NISTP521_SHA512) {
-                    return Some(Box::new(OpenSslSigner {
-                        pkey: self.0.clone(),
-                        pscheme: ecdsa_sha512(),
-                        scheme: SignatureScheme::ECDSA_NISTP521_SHA512,
-                    }));
-                }
-
-                None
-            }
-            _ => None,
+        let scheme = self.chosen.filter(|scheme| offered.contains(scheme))?;
+        let pscheme = evp_scheme(scheme)?;
+        if let Some(mut slot) = self.record.as_ref().and_then(|record| record.lock().ok()) {
+            *slot = Some(scheme);
         }
+        Some(Box::new(OpenSslSigner {
+            pkey: self.key.clone(),
+            pscheme,
+            scheme,
+        }))
     }
 
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
         Some(SubjectPublicKeyInfoDer::from(
-            self.0.subject_public_key_info(),
+            self.key.subject_public_key_info(),
         ))
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
-        self.0.algorithm()
+        self.key.algorithm()
     }
 }
 
@@ -412,5 +719,30 @@ impl sign::Signer for OpenSslSigner {
 
     fn scheme(&self) -> SignatureScheme {
         self.scheme
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod pss_tests {
+    use openssl_sys::{
+        EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id, EVP_PKEY_keygen, EVP_PKEY_keygen_init,
+    };
+
+    use super::*;
+
+    #[test]
+    fn rsa_pss_keys_are_refused() {
+        // SAFETY: each pointer is checked before it is used.
+        let key = unsafe {
+            let ctx = EVP_PKEY_CTX_new_id(openssl_sys::EVP_PKEY_RSA_PSS, ptr::null_mut());
+            assert!(!ctx.is_null());
+            let mut key = ptr::null_mut();
+            assert_eq!(EVP_PKEY_keygen_init(ctx), 1);
+            assert_eq!(EVP_PKEY_keygen(ctx, &mut key), 1);
+            EVP_PKEY_CTX_free(ctx);
+            key
+        };
+        let key = EvpPkey::new_incref(key);
+        assert!(CertifiedKeySet::default().commit_private_key(key).is_err());
     }
 }

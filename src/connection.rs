@@ -25,6 +25,7 @@ use rustls::{AlertDescription, Connection, ProtocolVersion};
 
 use crate::bio::{self, Bio, Retry, BIO};
 use crate::callbacks::{Info, Refusal, SslCallbackContext};
+use crate::ctrl_support;
 use crate::error::{self, Error};
 use crate::not_thread_safe::NotThreadSafe;
 use crate::{encode_alpn, ConnMode, ConnState, HandshakeState, ShutdownFlags, Ssl, SSL_IN_USE};
@@ -870,6 +871,21 @@ impl NotThreadSafe<Ssl> {
 
     /// Read until we have the whole client hello, if this is a server that waits for one.
     fn read_client_hello(&self) -> Result<(), Stop> {
+        // Kept across calls, as the hello may arrive in pieces.
+        let mut seen = mem::take(&mut self.get_mut().hello_bytes);
+        let result = self.read_until_client_hello(&mut seen);
+        let mut ssl = self.get_mut();
+        ssl.hello_bytes = seen;
+        if result.is_ok()
+            && matches!(ssl.conn, ConnState::Accepted(_))
+            && !ssl.hello_bytes.is_empty()
+        {
+            ssl.read_hello();
+        }
+        result
+    }
+
+    fn read_until_client_hello(&self, seen: &mut Vec<u8>) -> Result<(), Stop> {
         let mut io = Io::begin(self)?;
         let ConnState::Accepting(acceptor) = &mut io.conn else {
             return Ok(());
@@ -888,7 +904,7 @@ impl NotThreadSafe<Ssl> {
                 }
             }
 
-            match acceptor.read_tls(bio) {
+            match acceptor.read_tls(&mut Tee { from: bio, seen }) {
                 Ok(0) => return Err(Stop::Eof),
                 Ok(_) => {}
                 Err(err) => return Err(Stop::from_read(err)),
@@ -986,7 +1002,11 @@ impl NotThreadSafe<Ssl> {
             // This is what rustls says when it asked us for a certificate, and we had none to offer.
             Err((rustls::Error::General(text), _)) if text.contains("no server certificate") => {
                 self.get_mut().conn = ConnState::Nothing;
-                let error = Error::ssl(error::NO_SHARED_CIPHER);
+                // The server's OCSP callback fails the handshake by leaving us without one.
+                let error = Error::ssl(match self.get().status_failed {
+                    true => ctrl_support::CLIENTHELLO_TLSEXT,
+                    false => error::NO_SHARED_CIPHER,
+                });
                 Io::begin(self)?.refuse_client(error.alert());
                 Err(Stop::broken(error))
             }
@@ -996,6 +1016,20 @@ impl NotThreadSafe<Ssl> {
                 Err(Stop::from_rustls(error))
             }
         }
+    }
+}
+
+/// Keeps a copy of what is read.
+struct Tee<'a, R> {
+    from: &'a mut R,
+    seen: &'a mut Vec<u8>,
+}
+
+impl<R: Read> Read for Tee<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let len = self.from.read(buffer)?;
+        self.seen.extend_from_slice(&buffer[..len]);
+        Ok(len)
     }
 }
 
