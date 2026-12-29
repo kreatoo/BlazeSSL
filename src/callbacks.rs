@@ -14,7 +14,7 @@ use crate::entry::{
 };
 use crate::error::Error;
 use crate::ffi;
-use crate::not_thread_safe::NotThreadSafe;
+use crate::not_thread_safe::Shared;
 
 /// Smuggling SSL* pointers from the outer entrypoint into the
 /// callback call site.
@@ -192,7 +192,7 @@ impl Default for ServerNameCallbackConfig {
 /// It is unknowable if this means something was stored externally.
 pub fn invoke_session_new_callback(
     callback: SSL_CTX_new_session_cb,
-    sess: Arc<NotThreadSafe<SSL_SESSION>>,
+    sess: Arc<Shared<SSL_SESSION>>,
 ) -> bool {
     let Some(callback) = callback else {
         return false;
@@ -213,7 +213,7 @@ pub fn invoke_session_new_callback(
 pub fn invoke_session_get_callback(
     callback: SSL_CTX_sess_get_cb,
     id: &[u8],
-) -> Option<Arc<NotThreadSafe<SSL_SESSION>>> {
+) -> Option<Arc<Shared<SSL_SESSION>>> {
     let callback = callback?;
 
     let ssl_ptr = SslCallbackContext::ssl_ptr();
@@ -236,7 +236,7 @@ pub fn invoke_session_get_callback(
 pub fn invoke_session_remove_callback(
     callback: SSL_CTX_sess_remove_cb,
     ssl_ctx: *mut SSL_CTX,
-    sess: Arc<NotThreadSafe<SSL_SESSION>>,
+    sess: Arc<Shared<SSL_SESSION>>,
 ) {
     let Some(callback) = callback else {
         return;

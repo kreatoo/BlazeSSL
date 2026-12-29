@@ -7,7 +7,7 @@ use rustls::ProtocolVersion;
 
 use crate::entry::{use_cert_chain_file, use_private_key_file, FILETYPE_PEM};
 use crate::error::Error;
-use crate::not_thread_safe::NotThreadSafe;
+use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::{Ssl, SslContext, VerifyMode};
 
 fn c_path(path: &str) -> Result<CString, Error> {
@@ -68,7 +68,7 @@ impl SslConfigCtx {
         prefix.clone_into(&mut self.prefix)
     }
 
-    pub(super) fn apply_to_ctx(&mut self, ctx: Arc<NotThreadSafe<SslContext>>) {
+    pub(super) fn apply_to_ctx(&mut self, ctx: Arc<Shared<SslContext>>) {
         self.state = ctx.into()
     }
 
@@ -305,14 +305,14 @@ impl SslConfigCtx {
                 "SessionTicket is only supported for servers",
             ));
         }
-        let opts = match &self.state {
-            State::ApplyingToCtx(ctx) => &mut ctx.get_mut().raw_options,
-            State::ApplyingToSsl(ssl) => &mut ssl.get_mut().raw_options,
-            State::Validating => return Ok(()),
-        };
-        match flag {
+        let apply = |opts: &mut u64| match flag {
             OptionFlag::Disable => *opts |= crate::SSL_OP_NO_TICKET,
             OptionFlag::Enable => *opts &= !crate::SSL_OP_NO_TICKET,
+        };
+        match &self.state {
+            State::ApplyingToCtx(ctx) => apply(&mut ctx.get_mut().raw_options),
+            State::ApplyingToSsl(ssl) => apply(&mut ssl.get_mut().raw_options),
+            State::Validating => {}
         }
         Ok(())
     }
@@ -393,13 +393,13 @@ enum State {
     #[default]
     Validating,
     /// Commands are applied to a [`SslContext`]
-    ApplyingToCtx(Arc<NotThreadSafe<SslContext>>),
+    ApplyingToCtx(Arc<Shared<SslContext>>),
     /// Commands are applied to a [`Ssl`]
     ApplyingToSsl(Arc<NotThreadSafe<Ssl>>),
 }
 
-impl From<Arc<NotThreadSafe<SslContext>>> for State {
-    fn from(ctx: Arc<NotThreadSafe<SslContext>>) -> Self {
+impl From<Arc<Shared<SslContext>>> for State {
+    fn from(ctx: Arc<Shared<SslContext>>) -> Self {
         Self::ApplyingToCtx(ctx)
     }
 }

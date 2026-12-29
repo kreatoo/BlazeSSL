@@ -1,24 +1,21 @@
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
-use core::{borrow, cmp, fmt, mem, ptr};
+use core::{fmt, mem, ptr};
 use std::ffi::CString;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
-use openssl_sys::{
-    EVP_PKEY, SSL_ERROR_NONE, SSL_ERROR_SSL, SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE, X509,
-    X509_STORE,
-};
+use openssl_sys::{EVP_PKEY, X509, X509_STORE};
 
 use rustls::client::Resumption;
 use rustls::crypto::{aws_lc_rs as provider, CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor, ProducesTickets};
 use rustls::{
-    AlertDescription, CipherSuite, ClientConfig, ClientConnection, Connection, HandshakeKind,
-    NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion,
+    CipherSuite, ClientConfig, ClientConnection, Connection, HandshakeKind, NamedGroup,
+    ProtocolVersion, ServerConfig, SupportedProtocolVersion,
 };
 
-use not_thread_safe::NotThreadSafe;
+use not_thread_safe::Shared;
 use x509::{OwnedVerifyParam, OwnedX509Store};
 
 mod bio;
@@ -42,6 +39,7 @@ mod ex_data;
 #[allow(unused_macros, dead_code, unused_imports)]
 mod ffi;
 mod conf;
+mod connection;
 #[cfg(miri)]
 #[allow(non_camel_case_types, dead_code)]
 mod miri;
@@ -240,10 +238,8 @@ static TLS13_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
 };
 
 /// Backs a server-side SSL_SESSION object
-///
-/// Note that this has equality and ordering entirely based on the `id` field.
 pub struct SslSession {
-    id: SslSessionLookup,
+    id: Vec<u8>,
     value: Vec<u8>,
     context: Vec<u8>,
     creation_time: cache::TimeBase,
@@ -257,6 +253,8 @@ impl SslSession {
     /// We are not compatible with these.
     const MAGIC: &'static [u8] = b"rustlsv1";
 
+    const MAX_ID_LEN: usize = 32;
+
     pub fn new(
         id: Vec<u8>,
         value: Vec<u8>,
@@ -265,7 +263,7 @@ impl SslSession {
         time_out: u64,
     ) -> Self {
         Self {
-            id: SslSessionLookup(id),
+            id,
             value,
             context,
             creation_time,
@@ -277,7 +275,7 @@ impl SslSession {
     ///
     /// This could be DER (OpenSSL does) but currently is ad-hoc.
     pub fn encode(&self) -> Vec<u8> {
-        let id_len = self.id.0.len().to_le_bytes();
+        let id_len = self.id.len().to_le_bytes();
         let value_len = self.value.len().to_le_bytes();
         let context_len = self.context.len().to_le_bytes();
         let creation_time = self.creation_time.0.to_le_bytes();
@@ -286,7 +284,7 @@ impl SslSession {
         let mut ret = Vec::with_capacity(
             Self::MAGIC.len()
                 + id_len.len()
-                + self.id.0.len()
+                + self.id.len()
                 + value_len.len()
                 + self.value.len()
                 + context_len.len()
@@ -296,7 +294,7 @@ impl SslSession {
         );
         ret.extend_from_slice(Self::MAGIC);
         ret.extend_from_slice(&id_len);
-        ret.extend_from_slice(&self.id.0);
+        ret.extend_from_slice(&self.id);
         ret.extend_from_slice(&value_len);
         ret.extend_from_slice(&self.value);
         ret.extend_from_slice(&context_len);
@@ -343,7 +341,7 @@ impl SslSession {
         let (time_out, slice) = split_at(slice, u64_len)?;
         Some((
             Self {
-                id: SslSessionLookup(id.to_vec()),
+                id: id.to_vec(),
                 value: value.to_vec(),
                 context: context.to_vec(),
                 creation_time: cache::TimeBase(slice_to_u64(creation_time)),
@@ -354,13 +352,13 @@ impl SslSession {
     }
 
     pub fn get_id(&self) -> &[u8] {
-        &self.id.0
+        &self.id
     }
 
     pub fn set_id(&mut self, new_value: &[u8]) -> Result<(), error::Error> {
         match new_value.len() {
-            0..=SslSessionLookup::MAX_LEN => {
-                self.id = SslSessionLookup::for_id(new_value);
+            0..=Self::MAX_ID_LEN => {
+                self.id = new_value.to_vec();
                 Ok(())
             }
             _ => Err(error::Error::bad_data("excess SSL_SESSION id length")),
@@ -392,32 +390,6 @@ impl SslSession {
     }
 }
 
-impl PartialOrd<Self> for SslSession {
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SslSession {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.id.cmp(&other.id)
-    }
-}
-
-impl PartialEq<Self> for SslSession {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for SslSession {}
-
-impl borrow::Borrow<SslSessionLookup> for Arc<NotThreadSafe<SslSession>> {
-    fn borrow(&self) -> &SslSessionLookup {
-        &self.get().id
-    }
-}
-
 impl fmt::Debug for SslSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
         f.debug_struct("SslSession")
@@ -426,17 +398,6 @@ impl fmt::Debug for SslSession {
             .field("time_out", &self.time_out)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Debug, PartialOrd, Ord, Eq, PartialEq)]
-pub struct SslSessionLookup(Vec<u8>);
-
-impl SslSessionLookup {
-    pub fn for_id(id: &[u8]) -> Self {
-        Self(id.to_vec())
-    }
-
-    const MAX_LEN: usize = 32;
 }
 
 pub struct SslContext {
@@ -505,13 +466,10 @@ impl SslContext {
         }
     }
 
-    fn complete_construction(&mut self, pointer_to_self: *mut Self) -> Result<(), error::Error> {
-        self.caches.set_pointer_to_owning_ssl_ctx(pointer_to_self);
-
-        self.ex_data = ex_data::ExData::new_ssl_ctx(pointer_to_self)
-            .ok_or_else(|| error::Error::bad_data("ex_data construction failed"))?;
-
-        Ok(())
+    /// Finish construction, now that the application's pointer to this object is known.
+    fn complete_construction(&mut self, pointer: *mut Self, ex_data: ex_data::ExData) {
+        self.caches.set_pointer_to_owning_ssl_ctx(pointer);
+        self.ex_data = ex_data;
     }
 
     fn set_ex_data(&mut self, idx: c_int, data: *mut c_void) -> Result<(), error::Error> {
@@ -612,10 +570,6 @@ impl SslContext {
 
     fn set_session_timeout(&mut self, timeout: u64) -> u64 {
         self.caches.set_timeout(timeout)
-    }
-
-    fn flush_all_sessions(&mut self) {
-        self.caches.flush_all();
     }
 
     fn set_info_callback(&mut self, callback: entry::SSL_CTX_info_callback_func) {
@@ -829,6 +783,37 @@ pub fn iter_alpn(mut slice: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     })
 }
 
+/// A reference to an `SSL_CTX`.
+///
+/// Dropping the last one tells the application, whose callbacks may still use the object. So that
+/// has to happen while there is a reference.
+struct ContextRef(Arc<Shared<SslContext>>);
+
+impl Clone for ContextRef {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl core::ops::Deref for ContextRef {
+    type Target = Arc<Shared<SslContext>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ContextRef {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) == 1 {
+            let sessions = self.get().caches.server_storage();
+            sessions.flush_all();
+            let ex_data = mem::take(&mut self.get_mut().ex_data);
+            drop(ex_data);
+        }
+    }
+}
+
 /// Security settings the application made that we cannot honour yet.
 ///
 /// The functions that make them return nothing, so the application cannot be told. Refusing to
@@ -859,7 +844,7 @@ impl RefusedSettings {
 }
 
 struct Ssl {
-    ctx: Arc<NotThreadSafe<SslContext>>,
+    ctx: ContextRef,
     ex_data: ex_data::ExData,
     versions: EnabledVersions,
     raw_options: u64,
@@ -881,6 +866,8 @@ struct Ssl {
     sni_server_name: Option<ServerName<'static>>,
     server_name: Option<CString>,
     bio: Option<bio::Bio>,
+    /// While `bio` is taken out by `connection::Io`, its read and write pointers.
+    busy_bio: (*mut bio::BIO, *mut bio::BIO),
     conn: ConnState,
     peer_cert: Option<x509::OwnedX509>,
     peer_cert_chain: Option<x509::OwnedX509Stack>,
@@ -893,16 +880,37 @@ struct Ssl {
 #[allow(clippy::large_enum_variant)]
 enum ConnState {
     Nothing,
+    /// The connection is taken out by `connection::Io`, and application code may be running.
+    Busy,
     Client(Connection),
     Accepting(Acceptor),
     Accepted(Accepted),
     Server(Connection, Arc<cache::SingleServerCache>),
 }
 
+impl ConnState {
+    fn want(&self) -> Want {
+        match self {
+            Self::Client(conn) | Self::Server(conn, _) => Want {
+                read: conn.wants_read(),
+                write: conn.wants_write(),
+            },
+            Self::Accepting(_) => Want {
+                read: true,
+                write: false,
+            },
+            _ => Want::default(),
+        }
+    }
+}
+
+const SSL_IN_USE: &str = "SSL is already in use, further up the call stack";
+
 impl Ssl {
-    fn new(ctx: Arc<NotThreadSafe<SslContext>>, inner: &SslContext) -> Result<Self, error::Error> {
-        Ok(Self {
-            ctx,
+    fn new(ctx: ContextRef) -> Self {
+        let inner = ctx.get();
+        Self {
+            ctx: ctx.clone(),
             ex_data: ex_data::ExData::default(),
             versions: inner.versions.clone(),
             raw_options: inner.raw_options,
@@ -923,6 +931,7 @@ impl Ssl {
             sni_server_name: None,
             server_name: None,
             bio: None,
+            busy_bio: (ptr::null_mut(), ptr::null_mut()),
             conn: ConnState::Nothing,
             peer_cert: None,
             peer_cert_chain: None,
@@ -930,7 +939,7 @@ impl Ssl {
             auth_keys: inner.auth_keys.clone(),
             max_early_data: inner.max_early_data,
             refused_settings: inner.refused_settings.clone(),
-        })
+        }
     }
 
     /// Finish construction, now that the application's pointer to this object is known.
@@ -947,7 +956,7 @@ impl Ssl {
         self.ex_data.get(idx)
     }
 
-    fn set_ctx(&mut self, ctx: Arc<NotThreadSafe<SslContext>>) {
+    fn set_ctx(&mut self, ctx: ContextRef) {
         // there are no docs for `SSL_set_SSL_CTX`.  it seems the only
         // meaningful reason to use this is key/certificate switching
         // (eg, based on SNI).  So only bother updating `auth_keys`
@@ -965,13 +974,13 @@ impl Ssl {
         self.raw_options
     }
 
-    fn get_groups(&self) -> &[&'static dyn SupportedKxGroup] {
-        self.ctx.get().get_groups()
+    fn get_groups(&self) -> Vec<&'static dyn SupportedKxGroup> {
+        self.ctx.get().get_groups().to_vec()
     }
 
     /// The rustls crypto provider for a new client connection, with its configured groups.
     fn client_crypto_provider(&self) -> Arc<CryptoProvider> {
-        crypto_provider(self.get_groups().to_vec())
+        crypto_provider(self.get_groups())
     }
 
     /// The rustls crypto provider for answering the client hello we just accepted.
@@ -981,7 +990,7 @@ impl Ssl {
             _ => None,
         };
         crypto_provider(groups_for_client(
-            self.get_groups(),
+            &self.get_groups(),
             client_groups.unwrap_or_default(),
             self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
         ))
@@ -1187,38 +1196,17 @@ impl Ssl {
     }
 
     fn get_rbio(&self) -> *mut bio::BIO {
-        self.bio
-            .as_ref()
-            .map(|b| b.borrow_read())
-            .unwrap_or_else(ptr::null_mut)
+        match &self.bio {
+            Some(bio) => bio.borrow_read(),
+            None => self.busy_bio.0,
+        }
     }
 
     fn get_wbio(&self) -> *mut bio::BIO {
-        self.bio
-            .as_ref()
-            .map(|b| b.borrow_write())
-            .unwrap_or_else(ptr::null_mut)
-    }
-
-    fn handshake(&mut self) -> Result<(), error::Error> {
-        match self.mode {
-            ConnMode::Client => self.connect(),
-            ConnMode::Server => self.accept(),
-            ConnMode::Unknown => Err(error::Error::bad_data("connection mode required")),
+        match &self.bio {
+            Some(bio) => bio.borrow_write(),
+            None => self.busy_bio.1,
         }
-    }
-
-    fn connect(&mut self) -> Result<(), error::Error> {
-        if let ConnMode::Unknown = self.mode {
-            self.set_client_mode();
-        }
-
-        if matches!(self.conn, ConnState::Nothing) {
-            self.init_client_conn()?;
-        }
-
-        self.try_io()?;
-        self.check_handshake_complete()
     }
 
     fn init_client_conn(&mut self) -> Result<(), error::Error> {
@@ -1262,19 +1250,6 @@ impl Ssl {
         Ok(())
     }
 
-    fn accept(&mut self) -> Result<(), error::Error> {
-        if let ConnMode::Unknown = self.mode {
-            self.set_server_mode();
-        }
-
-        if matches!(self.conn, ConnState::Nothing) {
-            self.conn = ConnState::Accepting(Acceptor::default());
-        }
-
-        self.try_io()?;
-        self.check_handshake_complete()
-    }
-
     /// Return an error if handshake is still in-progress.
     ///
     /// `SSL_accept`, `SSL_connect` and `SSL_do_handshake` must not report
@@ -1291,45 +1266,10 @@ impl Ssl {
         }
     }
 
-    fn invoke_accepted_callbacks(&mut self) -> Result<(), error::Error> {
-        // called on transition from `Accepting` -> `Accepted`
-        let ConnState::Accepted(accepted) = &self.conn else {
-            unreachable!();
-        };
-
-        self.client_hello_callback.invoke()?;
-
-        self.server_name = accepted
-            .client_hello()
-            .server_name()
-            .and_then(|sni| CString::new(sni.as_bytes()).ok());
-
-        self.servername_callback.invoke()?;
-
-        if let Some(alpn_iter) = accepted.client_hello().alpn() {
-            let offer = encode_alpn(alpn_iter);
-
-            let choice = self.alpn_callback.invoke(&offer)?;
-
-            if let Some(choice) = choice {
-                self.alpn = vec![choice];
-            }
-        }
-
-        self.cert_callback.invoke()?;
-
-        self.complete_accept()
-    }
-
-    fn complete_accept(&mut self) -> Result<(), error::Error> {
-        if let ConnState::Accepted(_) = self.conn {
-            self.init_server_conn()?;
-        }
-
-        self.try_io()
-    }
-
-    fn init_server_conn(&mut self) -> Result<(), error::Error> {
+    /// Take out the accepted client hello, with what is needed to answer it.
+    fn prepare_server_conn(
+        &mut self,
+    ) -> Result<(Accepted, ServerConfig, Arc<cache::SingleServerCache>), error::Error> {
         self.refused_settings.check()?;
 
         let provider = self.server_crypto_provider();
@@ -1364,24 +1304,16 @@ impl Ssl {
         }
 
         config.send_tls13_tickets = self.num_tickets;
-        let cache = self
-            .ctx
-            .get_mut()
-            .caches
-            .get_server(self.verify_state.clone());
+        let cache = self.ctx.get().caches.get_server(self.verify_state.clone());
         config.session_storage = cache.clone();
 
-        let ConnState::Accepted(accepted) = mem::replace(&mut self.conn, ConnState::Nothing) else {
-            unreachable!();
-        };
-
-        // TODO: send alert
-        let server_conn = accepted
-            .into_connection(Arc::new(config))
-            .map_err(|(err, _alert)| error::Error::from_rustls(err))?;
-
-        self.conn = ConnState::Server(server_conn.into(), cache);
-        Ok(())
+        match mem::replace(&mut self.conn, ConnState::Busy) {
+            ConnState::Accepted(accepted) => Ok((accepted, config, cache)),
+            other => {
+                self.conn = other;
+                Err(error::Error::bad_data("no client hello to answer"))
+            }
+        }
     }
 
     fn conn(&self) -> Option<&Connection> {
@@ -1399,153 +1331,7 @@ impl Ssl {
     }
 
     fn want(&self) -> Want {
-        match &self.conn {
-            ConnState::Client(conn) | ConnState::Server(conn, _) => Want {
-                read: conn.wants_read(),
-                write: conn.wants_write(),
-            },
-            ConnState::Accepting(_) => Want {
-                read: true,
-                write: false,
-            },
-            _ => Want::default(),
-        }
-    }
-
-    fn write(&mut self, slice: &[u8]) -> Result<usize, error::Error> {
-        let written = match self.conn_mut() {
-            Some(conn) => conn.writer().write(slice).map_err(error::Error::from_io)?,
-            None => 0,
-        };
-        self.try_io()?;
-        Ok(written)
-    }
-
-    fn read(&mut self, slice: &mut [u8]) -> Result<usize, error::Error> {
-        let (late_err, read_count) = loop {
-            let late_err = self.try_io();
-
-            match self.conn_mut() {
-                Some(conn) => match conn.reader().read(slice) {
-                    Ok(read) => break (late_err, read),
-                    Err(err) if err.kind() == ErrorKind::WouldBlock && late_err.is_ok() => {
-                        // no data available, go around again.
-                        continue;
-                    }
-                    Err(err) if late_err.is_ok() => {
-                        return Err(error::Error::from_io(err));
-                    }
-                    Err(_) => break (late_err, 0),
-                },
-                None => break (late_err, 0),
-            };
-        };
-
-        if read_count > 0 {
-            Ok(read_count)
-        } else {
-            // Only raise IO errors after all data has been read.
-            late_err?;
-            Ok(0)
-        }
-    }
-
-    fn try_io(&mut self) -> Result<(), error::Error> {
-        let Some(bio) = self.bio.as_mut() else {
-            return Ok(()); // investigate OpenSSL behaviour without a BIO
-        };
-
-        match &mut self.conn {
-            ConnState::Client(conn) | ConnState::Server(conn, _) => {
-                match conn.complete_io(bio) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        // obtain underlying TLS protocol error (if any), and let it stamp
-                        // out the one wrapped in io::Error.
-                        if let Some(tls_err) = conn.process_new_packets().err() {
-                            if let rustls::Error::AlertReceived(alert) = &tls_err {
-                                self.info_callback
-                                    .invoke(callbacks::Info::AlertReceived(*alert));
-                            }
-                            return Err(error::Error::from_rustls(tls_err));
-                        }
-                        return Err(error::Error::from_io(e));
-                    }
-                };
-                let io_state = conn
-                    .process_new_packets()
-                    .map_err(error::Error::from_rustls)?;
-                if io_state.peer_has_closed() {
-                    self.shutdown_flags.set_received();
-                }
-                Ok(())
-            }
-            ConnState::Accepting(acceptor) => {
-                // Keep reading until we have the whole `ClientHello`.  Stopping
-                // early and returning `Ok(())` would tell `SSL_accept` the
-                // handshake had succeeded, which callers take to mean the
-                // connection is fully established.
-                let accepted = loop {
-                    match acceptor.accept() {
-                        Ok(Some(accepted)) => break accepted,
-                        Ok(None) => {}
-                        Err((error, mut alert)) => {
-                            let mut buffer = Vec::new();
-                            alert.write_all(&mut buffer).unwrap();
-
-                            // this only works for unencrypted alerts (header plus `Alert` structure)
-                            if buffer.len() == (5 + 2) {
-                                self.info_callback.invoke(callbacks::Info::AlertSent(
-                                    AlertDescription::from(buffer[6]),
-                                ));
-                            }
-
-                            bio.write_all(&buffer).map_err(error::Error::from_io)?;
-                            return Err(error::Error::from_rustls(error));
-                        }
-                    }
-
-                    match acceptor.read_tls(bio) {
-                        // `WouldBlock` here leaves `SSL_get_error` to report
-                        // `SSL_ERROR_WANT_READ`, as OpenSSL would.
-                        Err(e) => return Err(error::Error::from_io(e)),
-                        Ok(0) => {
-                            return Err(error::Error::from_io(io::Error::from(
-                                ErrorKind::UnexpectedEof,
-                            )))
-                        }
-                        Ok(_) => {}
-                    }
-                };
-
-                self.conn = ConnState::Accepted(accepted);
-                self.invoke_accepted_callbacks()
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn try_shutdown(&mut self) -> Result<ShutdownResult, error::Error> {
-        if self.shutdown_flags.quiet() {
-            self.shutdown_flags.set_sent();
-            self.shutdown_flags.set_received();
-            return Ok(ShutdownResult::Received);
-        }
-
-        if !self.shutdown_flags.is_sent() {
-            if let Some(conn) = self.conn_mut() {
-                conn.send_close_notify();
-            };
-
-            self.shutdown_flags.set_sent();
-        }
-
-        self.try_io()?;
-        Ok(if self.shutdown_flags.is_received() {
-            ShutdownResult::Received
-        } else {
-            ShutdownResult::Sent
-        })
+        self.conn.want()
     }
 
     fn get_shutdown(&self) -> i32 {
@@ -1558,16 +1344,6 @@ impl Ssl {
 
     fn set_quiet_shutdown(&mut self, enabled: bool) {
         self.shutdown_flags.set_quiet(enabled);
-    }
-
-    fn get_pending_plaintext(&mut self) -> usize {
-        self.conn_mut()
-            .as_mut()
-            .and_then(|conn| {
-                let io_state = conn.process_new_packets().ok()?;
-                Some(io_state.plaintext_bytes_to_read())
-            })
-            .unwrap_or_default()
     }
 
     fn get_agreed_alpn(&self) -> Option<&[u8]> {
@@ -1634,54 +1410,12 @@ impl Ssl {
             .and_then(|conn| conn.negotiated_key_exchange_group())
     }
 
-    fn get_error(&mut self) -> c_int {
-        // protocol errors take precedence
-        if let Some(conn) = self.conn_mut() {
-            if let Err(e) = conn.process_new_packets() {
-                error::Error::from_rustls(e).raise();
-                return SSL_ERROR_SSL;
-            }
-        }
-
-        // io errors remain
-        let want = self.want();
-
-        if let Some(bio) = self.bio.as_ref() {
-            if want.write && bio.write_would_block() {
-                return SSL_ERROR_WANT_WRITE;
-            } else if want.read && bio.read_would_block() {
-                return SSL_ERROR_WANT_READ;
-            }
-        }
-
-        SSL_ERROR_NONE
-    }
-
     fn get_certificate(&self) -> *mut X509 {
         self.auth_keys.borrow_current_cert()
     }
 
     fn get_privatekey(&self) -> *mut EVP_PKEY {
         self.auth_keys.borrow_current_key()
-    }
-
-    fn handshake_state(&mut self) -> HandshakeState {
-        let mode = self.mode;
-        match self.conn_mut() {
-            Some(conn) => {
-                if conn.process_new_packets().is_err() {
-                    return HandshakeState::Error;
-                }
-
-                match (mode, conn.is_handshaking()) {
-                    (ConnMode::Server, true) => HandshakeState::ServerAwaitingClientHello,
-                    (ConnMode::Client, true) => HandshakeState::ClientAwaitingServerHello,
-                    (ConnMode::Unknown, true) => HandshakeState::Before,
-                    (_, false) => HandshakeState::Finished,
-                }
-            }
-            None => HandshakeState::Before,
-        }
     }
 
     fn was_session_reused(&self) -> bool {
@@ -1691,7 +1425,7 @@ impl Ssl {
         }
     }
 
-    fn get_current_session(&self) -> Option<Arc<NotThreadSafe<SslSession>>> {
+    fn get_current_session(&self) -> Option<Arc<Shared<SslSession>>> {
         match &self.conn {
             ConnState::Server(_, cache) => cache.get_most_recent_session(),
             // divergence: `SSL_get1_session` etc only work for server SSLs

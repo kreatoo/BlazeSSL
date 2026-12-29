@@ -1,5 +1,5 @@
-use core::ptr;
-use std::collections::BTreeSet;
+use core::{mem, ptr};
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -9,9 +9,9 @@ use rustls::server::{ProducesTickets, StoresServerSessions};
 use crate::entry::{
     SSL_CTX_new_session_cb, SSL_CTX_sess_get_cb, SSL_CTX_sess_remove_cb, SSL_CTX, SSL_SESSION,
 };
-use crate::not_thread_safe::NotThreadSafe;
+use crate::not_thread_safe::Shared;
 use crate::verifier::VerifyState;
-use crate::{callbacks, SslSession, SslSessionLookup};
+use crate::{callbacks, SslSession};
 
 /// A container for the session cache that can live inside
 /// an `SSL_CTX` but outlive a rustls `ServerConfig`
@@ -35,7 +35,7 @@ impl SessionCaches {
     }
 
     /// Get a cache that can be used for a single `ServerConnection`
-    pub fn get_server(&mut self, verify_state: Arc<VerifyState>) -> Arc<SingleServerCache> {
+    pub fn get_server(&self, verify_state: Arc<VerifyState>) -> Arc<SingleServerCache> {
         Arc::new(SingleServerCache::new(self.server.clone(), verify_state))
     }
 
@@ -79,8 +79,9 @@ impl SessionCaches {
         self.server.set_context(context);
     }
 
-    pub fn flush_all(&mut self) {
-        self.server.flush_all();
+    /// The store itself, for `flush_all` without holding on to the `SSL_CTX`.
+    pub fn server_storage(&self) -> Arc<ServerSessionStorage> {
+        self.server.clone()
     }
 }
 
@@ -91,18 +92,20 @@ impl Default for SessionCaches {
     }
 }
 
+type Sessions = BTreeMap<Vec<u8>, Arc<Shared<SslSession>>>;
+
 #[derive(Debug)]
 pub struct ServerSessionStorage {
-    items: Mutex<BTreeSet<Arc<NotThreadSafe<SslSession>>>>,
+    /// Sessions by the id they had when they were added.
+    items: Mutex<Sessions>,
     parameters: Mutex<CacheParameters>,
     op_count: AtomicUsize,
 }
 
-#[allow(clippy::mutable_key_type)] // clippy can't see that we don't mutate SslSession::id
 impl ServerSessionStorage {
     fn new(max_size: usize) -> Self {
         Self {
-            items: Mutex::new(BTreeSet::new()),
+            items: Mutex::new(BTreeMap::new()),
             parameters: Mutex::new(CacheParameters::new(max_size)),
             op_count: AtomicUsize::new(0),
         }
@@ -194,11 +197,11 @@ impl ServerSessionStorage {
             .unwrap_or_default()
     }
 
-    fn invoke_new_callback(&self, sess: Arc<NotThreadSafe<SslSession>>) -> bool {
+    fn invoke_new_callback(&self, sess: Arc<Shared<SslSession>>) -> bool {
         callbacks::invoke_session_new_callback(self.callbacks().new_callback, sess)
     }
 
-    fn invoke_remove_callback(&self, sess: Arc<NotThreadSafe<SslSession>>) {
+    fn invoke_remove_callback(&self, sess: Arc<Shared<SslSession>>) {
         let callbacks = self.callbacks();
         callbacks::invoke_session_remove_callback(
             callbacks.remove_callback,
@@ -207,13 +210,13 @@ impl ServerSessionStorage {
         );
     }
 
-    fn invoke_get_callback(&self, id: &[u8]) -> Option<Arc<NotThreadSafe<SslSession>>> {
+    fn invoke_get_callback(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
         callbacks::invoke_session_get_callback(self.callbacks().get_callback, id)
     }
 
-    fn build_new_session(&self, id: Vec<u8>, value: Vec<u8>) -> Arc<NotThreadSafe<SslSession>> {
+    fn build_new_session(&self, id: Vec<u8>, value: Vec<u8>) -> Arc<Shared<SslSession>> {
         let context = self.get_context();
-        Arc::new(NotThreadSafe::new(SslSession::new(
+        Arc::new(Shared::new(SslSession::new(
             id,
             value,
             context,
@@ -225,16 +228,13 @@ impl ServerSessionStorage {
     /// Return `None` if `sess` has the wrong context value.
     fn filter_session_context(
         &self,
-        sess: Arc<NotThreadSafe<SslSession>>,
-    ) -> Option<Arc<NotThreadSafe<SslSession>>> {
-        if self.get_context() == sess.get().context {
-            Some(sess)
-        } else {
-            None
-        }
+        sess: Arc<Shared<SslSession>>,
+    ) -> Option<Arc<Shared<SslSession>>> {
+        let matches = self.get_context() == sess.get().context;
+        matches.then_some(sess)
     }
 
-    fn insert(&self, new: Arc<NotThreadSafe<SslSession>>) -> bool {
+    fn insert(&self, new: Arc<Shared<SslSession>>) -> bool {
         self.tick();
 
         let max_size = self
@@ -243,8 +243,16 @@ impl ServerSessionStorage {
             .map(|inner| inner.max_size)
             .unwrap_or_default();
 
+        let id = new.get().get_id().to_vec();
+
         if let Ok(mut items) = self.items.lock() {
-            let inserted = items.insert(new);
+            let inserted = match items.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(new);
+                    true
+                }
+                Entry::Occupied(_) => false,
+            };
 
             while items.len() > max_size {
                 Self::flush_oldest(&mut items);
@@ -256,67 +264,62 @@ impl ServerSessionStorage {
         }
     }
 
-    fn take(&self, id: &[u8]) -> Option<Arc<NotThreadSafe<SslSession>>> {
+    fn take(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
         self.tick();
 
         if let Ok(mut items) = self.items.lock() {
-            items.take(&SslSessionLookup::for_id(id))
+            items.remove(id)
         } else {
             None
         }
     }
 
-    fn find_by_id(&self, id: &[u8]) -> Option<Arc<NotThreadSafe<SslSession>>> {
+    fn find_by_id(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
         self.tick();
 
         if let Ok(items) = self.items.lock() {
-            items.get(&SslSessionLookup::for_id(id)).cloned()
+            items.get(id).cloned()
         } else {
             None
         }
     }
 
-    fn flush_all(&self) {
-        if let Ok(mut items) = self.items.lock() {
-            let callbacks = self.callbacks();
-            if let Some(callback) = callbacks.remove_callback {
-                // if we have a callback to invoke, do it the slow way
-                while let Some(sess) = items.pop_first() {
-                    callbacks::invoke_session_remove_callback(
-                        Some(callback),
-                        callbacks.ssl_ctx,
-                        sess,
-                    );
-                }
-            } else {
-                // otherwise, this is quicker.
-                items.clear();
-            }
-        }
+    pub fn flush_all(&self) {
+        let removed = match self.items.lock() {
+            Ok(mut items) => mem::take(&mut *items),
+            Err(_) => return,
+        };
+        self.removed(removed);
     }
 
     fn flush_expired(&self, at_time: TimeBase) {
+        let mut removed = Sessions::new();
         if let Ok(mut items) = self.items.lock() {
-            let callbacks = self.callbacks();
-            if let Some(callback) = callbacks.remove_callback {
-                // if we have a callback to invoke, do it the slow way
-                let mut removal_list: BTreeSet<_> = items
-                    .iter()
-                    .filter(|item| item.get().expired(at_time))
-                    .cloned()
-                    .collect();
-
-                while let Some(sess) = removal_list.pop_first() {
-                    items.remove(&sess);
-                    callbacks::invoke_session_remove_callback(
-                        Some(callback),
-                        callbacks.ssl_ctx,
-                        sess,
-                    );
+            items.retain(|id, session| {
+                let expired = session.get().expired(at_time);
+                if expired {
+                    removed.insert(id.clone(), session.clone());
                 }
-            } else {
-                items.retain(|item| !item.get().expired(at_time));
-            }
+                !expired
+            });
+        }
+        self.removed(removed);
+    }
+
+    /// Tell the application about sessions we no longer have.
+    ///
+    /// It may use the cache from its callback, so nothing may be locked.
+    fn removed(&self, sessions: Sessions) {
+        let callbacks = self.callbacks();
+        if callbacks.remove_callback.is_none() {
+            return;
+        }
+        for session in sessions.into_values() {
+            callbacks::invoke_session_remove_callback(
+                callbacks.remove_callback,
+                callbacks.ssl_ctx,
+                session,
+            );
         }
     }
 
@@ -329,10 +332,13 @@ impl ServerSessionStorage {
         }
     }
 
-    fn flush_oldest(items: &mut BTreeSet<Arc<NotThreadSafe<SslSession>>>) {
-        let oldest = items.iter().min_by_key(|item| item.get().creation_time.0);
-        if let Some(oldest) = oldest.cloned() {
-            items.take(&oldest);
+    fn flush_oldest(items: &mut Sessions) {
+        let oldest = items
+            .iter()
+            .min_by_key(|(_, session)| session.get().creation_time.0)
+            .map(|(id, _)| id.clone());
+        if let Some(oldest) = oldest {
+            items.remove(&oldest);
         }
     }
 }
@@ -366,7 +372,7 @@ impl CacheParameters {
 pub struct SingleServerCache {
     parent: Arc<ServerSessionStorage>,
     verify_state: Arc<VerifyState>,
-    most_recent_session: Mutex<Option<Arc<NotThreadSafe<SslSession>>>>,
+    most_recent_session: Mutex<Option<Arc<Shared<SslSession>>>>,
 }
 
 impl SingleServerCache {
@@ -382,13 +388,13 @@ impl SingleServerCache {
         self.parent.mode() & CACHE_MODE_SERVER == CACHE_MODE_SERVER
     }
 
-    fn save_most_recent_session(&self, sess: Arc<NotThreadSafe<SslSession>>) {
+    fn save_most_recent_session(&self, sess: Arc<Shared<SslSession>>) {
         if let Ok(mut old) = self.most_recent_session.lock() {
             *old = Some(sess);
         }
     }
 
-    pub fn get_most_recent_session(&self) -> Option<Arc<NotThreadSafe<SslSession>>> {
+    pub fn get_most_recent_session(&self) -> Option<Arc<Shared<SslSession>>> {
         self.most_recent_session
             .lock()
             .ok()
@@ -594,7 +600,7 @@ mod tests {
 
         for i in 1..=5 {
             assert!(cache.insert(
-                NotThreadSafe::new(SslSession::new(
+                Shared::new(SslSession::new(
                     vec![i],
                     vec![],
                     vec![],
@@ -621,7 +627,7 @@ mod tests {
 
         for i in 1..=5 {
             assert!(cache.insert(
-                NotThreadSafe::new(SslSession::new(
+                Shared::new(SslSession::new(
                     vec![i],
                     vec![],
                     vec![],
@@ -645,7 +651,7 @@ mod tests {
 
         for i in 1..=5 {
             assert!(cache.insert(
-                NotThreadSafe::new(SslSession::new(
+                Shared::new(SslSession::new(
                     vec![i],
                     vec![],
                     vec![],
@@ -663,9 +669,8 @@ mod tests {
         assert!(cache.find_by_id(&[5]).is_some());
 
         cache.set_size(4);
-        assert!(cache.insert(
-            NotThreadSafe::new(SslSession::new(vec![6], vec![], vec![], TimeBase(6), 10)).into()
-        ));
+        assert!(cache
+            .insert(Shared::new(SslSession::new(vec![6], vec![], vec![], TimeBase(6), 10)).into()));
 
         assert!(cache.find_by_id(&[1]).is_none());
         assert!(cache.find_by_id(&[2]).is_none());
@@ -681,7 +686,7 @@ mod tests {
         cache.set_context(b"hello");
 
         assert!(cache.insert(
-            NotThreadSafe::new(SslSession::new(
+            Shared::new(SslSession::new(
                 vec![1],
                 vec![],
                 b"hello".to_vec(),
@@ -691,7 +696,7 @@ mod tests {
             .into()
         ));
         assert!(cache.insert(
-            NotThreadSafe::new(SslSession::new(
+            Shared::new(SslSession::new(
                 vec![2],
                 vec![],
                 b"goodbye".to_vec(),

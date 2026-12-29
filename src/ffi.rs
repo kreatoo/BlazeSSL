@@ -165,11 +165,11 @@ where
     drop(unsafe { Arc::from_raw(rs_typed) });
 }
 
-/// Similar to `free_arc`, but call `into_inner` on the Arc instead of just
-/// dropping it.
+/// Take over the reference that the caller gives up.
 ///
-/// This returns `Some` if this was the last reference.
-pub(crate) fn free_arc_into_inner<C>(ptr: *const C) -> Option<C::RustType>
+/// Does nothing, returning `None`, when passed a `NULL` pointer. The safety requirements are those
+/// of [`free_arc`].
+pub(crate) fn donated_arc<C>(ptr: *const C) -> Option<Arc<C::RustType>>
 where
     C: Castable<Ownership = OwnershipArc>,
 {
@@ -177,7 +177,7 @@ where
         return None;
     }
     let rs_typed = cast_const_ptr(ptr);
-    Arc::into_inner(unsafe { Arc::from_raw(rs_typed) })
+    Some(unsafe { Arc::from_raw(rs_typed) })
 }
 
 /// Convert a mutable pointer to a [`Castable`] to an optional `Box` over the underlying

@@ -22,22 +22,20 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::bio::{Bio, BIO, BIO_METHOD};
-use crate::callbacks::SslCallbackContext;
 use crate::constants::{named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid};
 use crate::error::{ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
 use crate::evp_pkey::EvpPkey;
 use crate::ex_data::ExData;
 use crate::ffi::{
-    clone_arc, cstr_from_ptr, free_arc, free_arc_into_inner, free_box, string_from_cstring,
-    to_arc_mut_ptr, to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice_int,
-    try_ref_from_ptr, try_slice, try_slice_int, try_str, Castable, OwnershipArc, OwnershipBox,
-    OwnershipRef,
+    clone_arc, cstr_from_ptr, donated_arc, free_arc, free_box, string_from_cstring, to_arc_mut_ptr,
+    to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice_int, try_ref_from_ptr,
+    try_slice, try_slice_int, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
 };
-use crate::not_thread_safe::NotThreadSafe;
+use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::sign::OpenSslCertifiedKey;
 use crate::verifier::{ssl_ex_data_index, ChainCallback};
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
-use crate::{conf, HandshakeState, ShutdownResult};
+use crate::{conf, ContextRef, HandshakeState, ShutdownResult};
 
 /// Makes a entry function definition.
 ///
@@ -171,15 +169,20 @@ pub type SSL_CTX = crate::SslContext;
 entry! {
     pub fn _SSL_CTX_new(meth: *const SSL_METHOD) -> *mut SSL_CTX {
         let method = try_ref_from_ptr!(meth);
-        let out: *mut SSL_CTX = to_arc_mut_ptr(NotThreadSafe::new(crate::SslContext::new(method)));
+        let out: *mut SSL_CTX = to_arc_mut_ptr(Shared::new(crate::SslContext::new(method)));
+        let Some(ex_data) = ExData::new_ssl_ctx(out) else {
+            _SSL_CTX_free(out);
+            return Error::bad_data("ex_data construction failed")
+                .raise()
+                .into();
+        };
+
         // safety: we just made this object, the pointer must be valid
-        match clone_arc(out).unwrap().get_mut().complete_construction(out) {
-            Err(err) => {
-                _SSL_CTX_free(out);
-                err.raise().into()
-            }
-            Ok(()) => out,
-        }
+        clone_arc(out)
+            .unwrap()
+            .get_mut()
+            .complete_construction(out, ex_data);
+        out
     }
 }
 
@@ -193,8 +196,8 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_free(ctx: *mut SSL_CTX) {
-        if let Some(inner) = free_arc_into_inner(ctx) {
-            inner.get_mut().flush_all_sessions();
+        if let Some(ctx) = donated_arc(ctx) {
+            drop(ContextRef(ctx));
         }
     }
 }
@@ -304,7 +307,8 @@ entry! {
                     }
                 };
 
-                match ctx.get_mut().stage_certificate_chain_tail(chain) {
+                let result = ctx.get_mut().stage_certificate_chain_tail(chain);
+                match result {
                     Err(e) => e.raise().into(),
                     Ok(()) => C_INT_SUCCESS as i64,
                 }
@@ -396,22 +400,19 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_set1_param(ctx: *mut SSL_CTX, param: *mut X509_VERIFY_PARAM) -> c_int {
-        let ctx = try_clone_arc!(ctx);
-        ctx.get().verify_param.copy_from(param) as c_int
+        try_clone_arc!(ctx).get().verify_param.copy_from(param) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_set_purpose(ctx: *mut SSL_CTX, purpose: c_int) -> c_int {
-        let ctx = try_clone_arc!(ctx);
-        ctx.get().verify_param.set_purpose(purpose) as c_int
+        try_clone_arc!(ctx).get().verify_param.set_purpose(purpose) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_set_trust(ctx: *mut SSL_CTX, trust: c_int) -> c_int {
-        let ctx = try_clone_arc!(ctx);
-        ctx.get().verify_param.set_trust(trust) as c_int
+        try_clone_arc!(ctx).get().verify_param.set_trust(trust) as c_int
     }
 }
 
@@ -464,25 +465,22 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_load_verify_file(ctx: *mut SSL_CTX, ca_file: *const c_char) -> c_int {
-        let ctx = try_clone_arc!(ctx);
         let ca_file = try_cstr!(ca_file);
-        ctx.get().cert_store.load_file(ca_file) as c_int
+        try_clone_arc!(ctx).get().cert_store.load_file(ca_file) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_load_verify_dir(ctx: *mut SSL_CTX, ca_dir: *const c_char) -> c_int {
-        let ctx = try_clone_arc!(ctx);
         let ca_dir = try_cstr!(ca_dir);
-        ctx.get().cert_store.load_path(ca_dir) as c_int
+        try_clone_arc!(ctx).get().cert_store.load_path(ca_dir) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_CTX_load_verify_store(ctx: *mut SSL_CTX, ca_store: *const c_char) -> c_int {
-        let ctx = try_clone_arc!(ctx);
         let ca_store = try_cstr!(ca_store);
-        ctx.get().cert_store.load_store(ca_store) as c_int
+        try_clone_arc!(ctx).get().cert_store.load_store(ca_store) as c_int
     }
 }
 
@@ -539,7 +537,8 @@ entry! {
             Err(err) => return err.raise().into(),
         };
 
-        match ctx.get_mut().stage_certificate_full_chain(chain) {
+        let result = ctx.get_mut().stage_certificate_full_chain(chain);
+        match result {
             Ok(()) => C_INT_SUCCESS,
             Err(e) => e.raise().into(),
         }
@@ -585,7 +584,8 @@ entry! {
         let x509 = OwnedX509::new_incref(x);
         let ee = CertificateDer::from(x509.der_bytes());
 
-        match ctx.get_mut().stage_certificate_end_entity(ee) {
+        let result = ctx.get_mut().stage_certificate_end_entity(ee);
+        match result {
             Ok(()) => C_INT_SUCCESS,
             Err(e) => e.raise().into(),
         }
@@ -645,7 +645,8 @@ entry! {
             }
         };
 
-        match ctx.get_mut().commit_private_key(key) {
+        let result = ctx.get_mut().commit_private_key(key);
+        match result {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -662,7 +663,8 @@ entry! {
 
         let pkey = EvpPkey::new_incref(pkey);
 
-        match ctx.get_mut().commit_private_key(pkey) {
+        let result = ctx.get_mut().commit_private_key(pkey);
+        match result {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -976,7 +978,7 @@ entry! {
 
 impl Castable for SSL_CTX {
     type Ownership = OwnershipArc;
-    type RustType = NotThreadSafe<Self>;
+    type RustType = Shared<Self>;
 }
 
 pub type SSL = crate::Ssl;
@@ -985,11 +987,7 @@ entry! {
     pub fn _SSL_new(ctx: *mut SSL_CTX) -> *mut SSL {
         let ctx = try_clone_arc!(ctx);
 
-        let Some(ssl) = crate::Ssl::new(ctx.clone(), ctx.get()).ok() else {
-            return ptr::null_mut();
-        };
-
-        let out = to_arc_mut_ptr(NotThreadSafe::new(ssl));
+        let out = to_arc_mut_ptr(NotThreadSafe::new(crate::Ssl::new(ContextRef(ctx))));
         let Some(ex_data) = ExData::new_ssl(out) else {
             _SSL_free(out);
             return ptr::null_mut();
@@ -1014,13 +1012,20 @@ entry! {
 
 entry! {
     pub fn _SSL_free(ssl: *mut SSL) {
-        free_arc(ssl);
+        let Some(ssl) = donated_arc(ssl) else {
+            return;
+        };
+        if Arc::strong_count(&ssl) == 1 {
+            // This calls the application, which may still use the object.
+            let ex_data = mem::take(&mut ssl.get_mut().ex_data);
+            drop(ex_data);
+        }
     }
 }
 
 entry! {
     pub fn _SSL_get_SSL_CTX(ssl: *const SSL) -> *mut SSL_CTX {
-        Arc::as_ptr(&try_clone_arc!(ssl).get().ctx) as *mut SSL_CTX
+        Arc::as_ptr(&try_clone_arc!(ssl).get().ctx.0) as *mut SSL_CTX
     }
 }
 
@@ -1085,7 +1090,8 @@ entry! {
                     }
                 };
 
-                match ssl.get_mut().stage_certificate_chain_tail(chain) {
+                let result = ssl.get_mut().stage_certificate_chain_tail(chain);
+                match result {
                     Ok(()) => C_INT_SUCCESS as i64,
                     Err(e) => e.raise().into(),
                 }
@@ -1264,9 +1270,8 @@ entry! {
 
 entry! {
     pub fn _SSL_set1_host(ssl: *mut SSL, hostname: *const c_char) -> c_int {
-        let ssl = try_clone_arc!(ssl);
         let hostname = cstr_from_ptr(hostname);
-        ssl.get().verify_param.set_host(hostname) as c_int
+        try_clone_arc!(ssl).get().verify_param.set_host(hostname) as c_int
     }
 }
 
@@ -1320,7 +1325,7 @@ entry! {
 
 entry! {
     pub fn _SSL_connect(ssl: *mut SSL) -> c_int {
-        match try_clone_arc!(ssl).get_mut().connect() {
+        match try_clone_arc!(ssl).connect() {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -1329,8 +1334,7 @@ entry! {
 
 entry! {
     pub fn _SSL_accept(ssl: *mut SSL) -> c_int {
-        let _callbacks = SslCallbackContext::new(ssl);
-        match try_clone_arc!(ssl).get_mut().accept() {
+        match try_clone_arc!(ssl).accept() {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -1339,10 +1343,7 @@ entry! {
 
 entry! {
     pub fn _SSL_do_handshake(ssl: *mut SSL) -> c_int {
-        let _callbacks = SslCallbackContext::new(ssl);
-        let ssl = try_clone_arc!(ssl);
-
-        match ssl.get_mut().handshake() {
+        match try_clone_arc!(ssl).handshake() {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -1359,7 +1360,7 @@ entry! {
             return ERROR;
         }
 
-        match ssl.get_mut().write(slice) {
+        match ssl.write(slice) {
             Err(e) => {
                 e.raise();
                 ERROR
@@ -1375,7 +1376,7 @@ entry! {
         let ssl = try_clone_arc!(ssl, ERROR);
         let slice = try_mut_slice_int!(buf as *mut u8, num, ERROR);
 
-        match ssl.get_mut().read(slice) {
+        match ssl.read(slice) {
             Err(e) => {
                 e.raise();
                 ERROR
@@ -1406,7 +1407,7 @@ pub const SSL_READING: i32 = 3;
 entry! {
     pub fn _SSL_shutdown(ssl: *mut SSL) -> c_int {
         const ERROR: c_int = -1;
-        match try_clone_arc!(ssl, ERROR).get_mut().try_shutdown() {
+        match try_clone_arc!(ssl, ERROR).try_shutdown() {
             Err(e) => {
                 e.raise();
                 ERROR
@@ -1439,7 +1440,7 @@ entry! {
 
 entry! {
     pub fn _SSL_pending(ssl: *const SSL) -> c_int {
-        try_clone_arc!(ssl).get_mut().get_pending_plaintext() as c_int
+        try_clone_arc!(ssl).pending_plaintext() as c_int
     }
 }
 
@@ -1451,7 +1452,7 @@ entry! {
 
 entry! {
     pub fn _SSL_get_error(ssl: *const SSL, _ret_code: c_int) -> c_int {
-        try_clone_arc!(ssl).get_mut().get_error()
+        try_clone_arc!(ssl).last_error()
     }
 }
 
@@ -1622,32 +1623,32 @@ entry! {
 entry! {
     // nb. 0 is a reasonable OSSL_HANDSHAKE_STATE, it is OSSL_HANDSHAKE_STATE_TLS_ST_BEFORE
     pub fn _SSL_get_state(ssl: *const SSL) -> c_uint {
-        try_clone_arc!(ssl).get_mut().handshake_state().into()
+        try_clone_arc!(ssl).handshake_state().into()
     }
 }
 
 entry! {
     pub fn _SSL_in_init(ssl: *const SSL) -> c_int {
-        try_clone_arc!(ssl).get_mut().handshake_state().in_init() as c_int
+        try_clone_arc!(ssl).handshake_state().in_init() as c_int
     }
 }
 
 entry! {
     pub fn _SSL_in_before(ssl: *const SSL) -> c_int {
-        (try_clone_arc!(ssl).get_mut().handshake_state() == HandshakeState::Before) as c_int
+        (try_clone_arc!(ssl).handshake_state() == HandshakeState::Before) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_is_init_finished(ssl: *const SSL) -> c_int {
-        (try_clone_arc!(ssl).get_mut().handshake_state() == HandshakeState::Finished) as c_int
+        (try_clone_arc!(ssl).handshake_state() == HandshakeState::Finished) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_set_SSL_CTX(ssl: *mut SSL, ctx_ptr: *mut SSL_CTX) -> *mut SSL_CTX {
         let ctx = try_clone_arc!(ctx_ptr);
-        try_clone_arc!(ssl).get_mut().set_ctx(ctx);
+        try_clone_arc!(ssl).get_mut().set_ctx(ContextRef(ctx));
         ctx_ptr
     }
 }
@@ -1663,7 +1664,8 @@ entry! {
         let x509 = OwnedX509::new_incref(x);
         let ee = CertificateDer::from(x509.der_bytes());
 
-        match ssl.get_mut().stage_certificate_end_entity(ee) {
+        let result = ssl.get_mut().stage_certificate_end_entity(ee);
+        match result {
             Ok(()) => C_INT_SUCCESS,
             Err(e) => e.raise().into(),
         }
@@ -1680,7 +1682,8 @@ entry! {
 
         let pkey = EvpPkey::new_incref(pkey);
 
-        match ssl.get_mut().commit_private_key(pkey) {
+        let result = ssl.get_mut().commit_private_key(pkey);
+        match result {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -1703,7 +1706,8 @@ entry! {
             }
         };
 
-        match ssl.get_mut().commit_private_key(key) {
+        let result = ssl.get_mut().commit_private_key(key);
+        match result {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
         }
@@ -1762,36 +1766,31 @@ entry! {
 
 entry! {
     pub fn _SSL_set1_param(ssl: *mut SSL, param: *mut X509_VERIFY_PARAM) -> c_int {
-        let ssl = try_clone_arc!(ssl);
-        ssl.get().verify_param.copy_from(param) as c_int
+        try_clone_arc!(ssl).get().verify_param.copy_from(param) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_set_purpose(ssl: *mut SSL, purpose: c_int) -> c_int {
-        let ssl = try_clone_arc!(ssl);
-        ssl.get().verify_param.set_purpose(purpose) as c_int
+        try_clone_arc!(ssl).get().verify_param.set_purpose(purpose) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_set_trust(ssl: *mut SSL, trust: c_int) -> c_int {
-        let ssl = try_clone_arc!(ssl);
-        ssl.get().verify_param.set_trust(trust) as c_int
+        try_clone_arc!(ssl).get().verify_param.set_trust(trust) as c_int
     }
 }
 
 entry! {
     pub fn _SSL_set_hostflags(ssl: *mut SSL, flags: c_uint) {
-        let ssl = try_clone_arc!(ssl);
-        ssl.get().verify_param.set_host_flags(flags)
+        try_clone_arc!(ssl).get().verify_param.set_host_flags(flags)
     }
 }
 
 entry! {
     pub fn _SSL_get0_peername(ssl: *mut SSL) -> *const c_char {
-        let ssl = try_clone_arc!(ssl);
-        ssl.get().verify_param.peer_name()
+        try_clone_arc!(ssl).get().verify_param.peer_name()
     }
 }
 
@@ -2048,7 +2047,8 @@ entry! {
         }
 
         let sess = try_clone_arc!(sess);
-        let id = sess.get().get_id();
+        let sess = sess.get();
+        let id = sess.get_id();
         unsafe { *len = id.len() as c_uint };
         id.as_ptr()
     }
@@ -2177,7 +2177,7 @@ entry! {
 
         // move along *pp
         unsafe { ptr::write(pp, ptr.add(consumed_bytes)) };
-        to_arc_mut_ptr(NotThreadSafe::new(sess))
+        to_arc_mut_ptr(Shared::new(sess))
     }
 }
 
@@ -2205,7 +2205,7 @@ entry! {
 
 impl Castable for SSL_SESSION {
     type Ownership = OwnershipArc;
-    type RustType = NotThreadSafe<Self>;
+    type RustType = Shared<Self>;
 }
 
 entry! {
@@ -2272,7 +2272,7 @@ entry! {
 
 entry! {
     pub fn _SSL_CONF_CTX_set_ssl(cctx: *mut SSL_CONF_CTX, ssl: *mut SSL) {
-        let cctx = try_ref_from_ptr!(cctx).get_mut();
+        let mut cctx = try_ref_from_ptr!(cctx).get_mut();
         match ssl.is_null() {
             true => cctx.validation_only(),
             false => cctx.apply_to_ssl(try_clone_arc!(ssl)),
@@ -2282,7 +2282,7 @@ entry! {
 
 entry! {
     pub fn _SSL_CONF_CTX_set_ssl_ctx(cctx: *mut SSL_CONF_CTX, ctx: *mut SSL_CTX) {
-        let cctx = try_ref_from_ptr!(cctx).get_mut();
+        let mut cctx = try_ref_from_ptr!(cctx).get_mut();
         match ctx.is_null() {
             true => cctx.validation_only(),
             false => cctx.apply_to_ctx(try_clone_arc!(ctx)),
@@ -3071,7 +3071,7 @@ mod tests {
             crate::cache::TimeBase(123),
             300,
         );
-        let sess_ptr = to_arc_mut_ptr(NotThreadSafe::new(sess));
+        let sess_ptr = to_arc_mut_ptr(Shared::new(sess));
 
         let mut buffer = [0u8; 1024];
         let mut ptr = buffer.as_mut_ptr();

@@ -1,38 +1,34 @@
-use core::cell::UnsafeCell;
-use core::cmp;
-use std::fmt;
+//! Cells for the objects applications hold pointers to.
+//!
+//! The application can call us with the same object while we are in the middle of something, because
+//! we call its callbacks. So a borrow from these cells must never be held while application code
+//! may run: when calling a callback, rustls, a `BIO`, or anything in libcrypto that calls back.
 
-/// An extremely bad and unsafe laundering of pointer-to-references.
+use core::cell::{Ref, RefCell, RefMut};
+use core::fmt;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Holds an object that only one thread uses at a time, such as an `SSL`.
 ///
-/// OpenSSL's API is specifically not thread-safe.  `SSL_CTX` and `SSL`
-/// instances must not be shared between threads.  See
-/// <https://www.openssl.org/blog/blog/2017/02/21/threads/>
-///
-/// Because the API includes callbacks (that must be called at
-/// specific times, and may have side effects) and those callbacks can
-/// re-enter the API, just having a `Mutex<T>` here is not workable:
-/// `Mutex<T>` is not recursive, and cannot be without being a font of
-/// multiple mutable references onto one object.
+/// Borrowing it in conflict with another borrow panics. That is a bug in this library, and reaches
+/// the application as an internal error.
 pub struct NotThreadSafe<T> {
-    cell: UnsafeCell<T>,
+    cell: RefCell<T>,
 }
 
 impl<T> NotThreadSafe<T> {
     pub fn new(value: T) -> Self {
         Self {
-            cell: UnsafeCell::new(value),
+            cell: RefCell::new(value),
         }
     }
 
-    pub fn get(&self) -> &T {
-        // safety: extremely not
-        unsafe { &*(self.cell.get() as *const T) }
+    pub fn get(&self) -> Ref<'_, T> {
+        self.cell.borrow()
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get_mut(&self) -> &mut T {
-        // safety: extremely not
-        unsafe { &mut *self.cell.get() }
+    pub fn get_mut(&self) -> RefMut<'_, T> {
+        self.cell.borrow_mut()
     }
 }
 
@@ -42,24 +38,43 @@ impl<T: fmt::Debug> fmt::Debug for NotThreadSafe<T> {
     }
 }
 
-impl<T: Ord + PartialOrd> Ord for NotThreadSafe<T> {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.get().cmp(other.get())
-    }
-}
-
-impl<T: PartialOrd<T> + Ord> PartialOrd for NotThreadSafe<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T: Eq> Eq for NotThreadSafe<T> {}
-
-impl<T: PartialEq> PartialEq for NotThreadSafe<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.get().eq(other.get())
-    }
-}
-
+// SAFETY: OpenSSL does not allow these objects to be used by two threads at once, see
+// <https://docs.openssl.org/master/man7/openssl-threads/>. They may move between threads.
+unsafe impl<T> Send for NotThreadSafe<T> {}
 unsafe impl<T> Sync for NotThreadSafe<T> {}
+
+/// Holds an object that threads may share, which are `SSL_CTX` and `SSL_SESSION`.
+///
+/// A thread that already holds a borrow must not take another, even to read: it can deadlock.
+pub struct Shared<T> {
+    lock: RwLock<T>,
+}
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            lock: RwLock::new(value),
+        }
+    }
+
+    pub fn get(&self) -> RwLockReadGuard<'_, T> {
+        // A panic while writing is reported to the application, which may carry on.
+        self.lock.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn get_mut(&self) -> RwLockWriteGuard<'_, T> {
+        self.lock.write().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
+        self.lock.fmt(f)
+    }
+}
+
+// SAFETY: `T` is not `Send` or `Sync` only because it contains pointers. Those are either pointers
+// to libcrypto objects, whose reference counts are atomic, or belong to the application, which
+// gives them to us knowing that we use them on any thread that uses the object.
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
