@@ -2,7 +2,7 @@
 
 BlazeSSL builds drop-in replacements for OpenSSL's `libssl.so.3` and `libssl.so.4`, so programs that are
 already compiled against OpenSSL can use [rustls](https://github.com/rustls/rustls) without being rebuilt.
-It does not replace libcrypto, which is still required.
+The system's libcrypto is still required. Replacing it too is [planned](docs/PLAN-libcrypto.md).
 
 **Status: early development. Do not use it for anything that matters yet.**
 
