@@ -28,6 +28,20 @@ part of `libssl.so.3`. Upstream history is kept so fixes can be merged in both d
 
 The function counts come from scanning 38 real programs. See `docs/research/consumer-usage-4.md`.
 
+## Phase 0 reference
+
+Upstream's own tests on x86-64, before the library was split into two builds. Later phase 0 work must not
+do worse than the last row for each system.
+
+| System | OpenSSL | Code | Unit tests | Integration tests |
+|---|---|---|---:|---:|
+| Ubuntu 24.04 | 3.0.13 | Upstream `744124a` | 28 of 28 | 20 of 20 |
+| Ubuntu 24.04 | 3.0.13 | `e0330ff` | 35 of 35 | 20 of 20 |
+| Debian 13 | 3.5.10 | Upstream `744124a` | 28 of 28 | 11 of 20 |
+| Debian 13 | 3.5.10 | `e0330ff` | 35 of 35 | 20 of 20 |
+
+Between the two, `main` gained upstream pull request #152 and the key exchange group fix.
+
 ## Design rules
 
 1. **Export every OpenSSL function.** Functions that are not written yet push an error onto the OpenSSL
