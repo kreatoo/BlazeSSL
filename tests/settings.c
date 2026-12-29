@@ -189,8 +189,12 @@ static void lists(void) {
            SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 1, (char *)"X25519"));
     printf("null context %ld\n",
            SSL_CTX_ctrl(NULL, SSL_CTRL_SET_GROUPS_LIST, 0, (char *)"X25519"));
-    printf("null context, sigalgs %d\n",
-           (int)SSL_CTX_set1_sigalgs_list(NULL, "ed25519"));
+    /* this crashes in OpenSSL 4.0.3 on ARM */
+    if (OpenSSL_version_num() < 0x40000000L ||
+        OpenSSL_version_num() >= 0x40100000L) {
+      printf("null context, sigalgs %d\n",
+             (int)SSL_CTX_set1_sigalgs_list(NULL, "ed25519"));
+    }
   }
   for (size_t i = 0; i < LEN(sigalg_lists); i++) {
     /* 3.0 has no `?`, and reads key type names case-sensitively */
