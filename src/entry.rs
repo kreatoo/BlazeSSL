@@ -249,96 +249,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_CTX_ctrl(ctx: *mut SSL_CTX, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long {
-        let ctx = try_clone_arc!(ctx);
-
-        match SslCtrl::try_from(cmd) {
-            Ok(SslCtrl::Mode) => {
-                const RUSTLS_DEFAULT_EQUIVALENTS: c_long = SSL_MODE_AUTO_RETRY
-                    | SSL_MODE_ENABLE_PARTIAL_WRITE
-                    | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
-                    | SSL_MODE_RELEASE_BUFFERS;
-                match larg & !RUSTLS_DEFAULT_EQUIVALENTS {
-                    // Application is requesting behaviour we already implement.
-                    0 => C_INT_SUCCESS as c_long,
-                    _ => {
-                        log::warn!("unhandled SSL_CTX_set_mode({larg:x})");
-                        0
-                    }
-                }
-            }
-            Ok(SslCtrl::SetMsgCallbackArg) => {
-                log::warn!("unimplemented SSL_CTX_set_msg_callback_arg()");
-                0
-            }
-            Ok(SslCtrl::SetMinProtoVersion) => {
-                if larg < 0 || larg > u16::MAX.into() {
-                    return 0;
-                }
-                ctx.get_mut().set_min_protocol_version(larg as u16);
-                C_INT_SUCCESS as c_long
-            }
-            Ok(SslCtrl::GetMinProtoVersion) => ctx.get().get_min_protocol_version().into(),
-            Ok(SslCtrl::SetMaxProtoVersion) => {
-                if larg < 0 || larg > u16::MAX.into() {
-                    return 0;
-                }
-                ctx.get_mut().set_max_protocol_version(larg as u16);
-                C_INT_SUCCESS as c_long
-            }
-            Ok(SslCtrl::GetMaxProtoVersion) => ctx.get().get_max_protocol_version().into(),
-            Ok(SslCtrl::SetTlsExtHostname)
-            | Ok(SslCtrl::SetTlsExtServerNameCallback)
-            | Ok(SslCtrl::SetTlsExtTicketKeyCallback)
-            | Ok(SslCtrl::GetNegotiatedGroup) => {
-                // not a defined operation in the OpenSSL API
-                0
-            }
-            Ok(SslCtrl::SetChain) => {
-                let chain = if parg.is_null() {
-                    // this is `SSL_CTX_clear_chain_certs`
-                    vec![]
-                } else {
-                    match larg {
-                        // this is `SSL_CTX_set1_chain` (incs ref)
-                        1 => OwnedX509Stack::new_copy(parg as *mut stack_st_X509).to_rustls(),
-                        // this is `SSL_CTX_set0_chain` (retain ref)
-                        _ => OwnedX509Stack::new(parg as *mut stack_st_X509).to_rustls(),
-                    }
-                };
-
-                let result = ctx.get_mut().stage_certificate_chain_tail(chain);
-                match result {
-                    Err(e) => e.raise().into(),
-                    Ok(()) => C_INT_SUCCESS as i64,
-                }
-            }
-            Ok(SslCtrl::SetTlsExtServerNameArg) => {
-                ctx.get_mut().set_servername_callback_context(parg);
-                C_INT_SUCCESS as c_long
-            }
-            Ok(SslCtrl::SetSessCacheSize) => {
-                if larg < 0 {
-                    return 0;
-                }
-                ctx.get_mut().set_session_cache_size(larg as usize) as c_long
-            }
-            Ok(SslCtrl::GetSessCacheSize) => ctx.get().get_session_cache_size() as c_long,
-            Ok(SslCtrl::SetSessCacheMode) => {
-                if larg < 0 {
-                    return 0;
-                }
-                ctx.get_mut().set_session_cache_mode(larg as u32) as c_long
-            }
-            Err(()) => {
-                log::warn!("unimplemented _SSL_CTX_ctrl(..., {cmd}, {larg}, ...)");
-                0
-            }
-        }
-    }
-}
-
-entry! {
     pub fn _SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, callback: SSL_verify_cb) {
         let ctx = try_clone_arc!(ctx);
         ctx.get_mut().set_verify(crate::VerifyMode::from(mode));
@@ -730,28 +640,6 @@ pub type SSL_CTX_servername_callback_func =
     Option<unsafe extern "C" fn(ssl: *mut SSL, ad: *mut c_int, arg: *mut c_void) -> c_int>;
 
 entry! {
-    pub fn _SSL_CTX_callback_ctrl(ctx: *mut SSL_CTX, cmd: c_int, fp: SSL_CTX_any_func) -> c_long {
-        let ctx = try_clone_arc!(ctx);
-
-        match SslCtrl::try_from(cmd) {
-            Ok(SslCtrl::SetTlsExtServerNameCallback) => {
-                // safety: same layout
-                let fp = unsafe {
-                    mem::transmute::<SSL_CTX_any_func, SSL_CTX_servername_callback_func>(fp)
-                };
-                ctx.get_mut().set_servername_callback(fp);
-                C_INT_SUCCESS as c_long
-            }
-            Ok(SslCtrl::SetTlsExtTicketKeyCallback) => {
-                log::warn!("ignoring tls ext ticket key callback");
-                C_INT_SUCCESS as c_long
-            }
-            _ => 0,
-        }
-    }
-}
-
-entry! {
     pub fn _SSL_CTX_set_info_callback(ctx: *mut SSL_CTX, cb: SSL_CTX_info_callback_func) {
         try_clone_arc!(ctx).get_mut().set_info_callback(cb);
     }
@@ -799,52 +687,8 @@ entry! {
     }
 }
 
-entry! {
-    pub fn _SSL_CTX_set_cipher_list(_ctx: *mut SSL_CTX, s: *const c_char) -> c_int {
-        match try_str!(s) {
-            "HIGH:!aNULL:!MD5" => C_INT_SUCCESS,
-            _ => Error::not_supported("SSL_CTX_set_cipher_list")
-                .raise()
-                .into(),
-        }
-    }
-}
-
-entry! {
-    pub fn _SSL_CTX_set_session_id_context(
-        ctx: *mut SSL_CTX,
-        sid_ctx: *const c_uchar,
-        sid_ctx_len: c_uint,
-    ) -> c_int {
-        let sid_ctx = try_slice!(sid_ctx, c_uint_into_usize(sid_ctx_len));
-        if sid_ctx.len() > SSL_MAX_SID_CTX_LENGTH {
-            return Error::not_supported("excess sid_ctx_len").raise().into();
-        }
-        try_clone_arc!(ctx)
-            .get_mut()
-            .set_session_id_context(sid_ctx);
-        C_INT_SUCCESS
-    }
-}
-
-entry! {
-    pub fn _SSL_CTX_sess_set_new_cb(ctx: *mut SSL_CTX, new_session_cb: SSL_CTX_new_session_cb) {
-        try_clone_arc!(ctx)
-            .get_mut()
-            .set_session_new_cb(new_session_cb)
-    }
-}
-
 pub type SSL_CTX_new_session_cb =
     Option<unsafe extern "C" fn(_ssl: *mut SSL, _sess: *mut SSL_SESSION) -> c_int>;
-
-entry! {
-    pub fn _SSL_CTX_sess_set_get_cb(ctx: *mut SSL_CTX, get_session_cb: SSL_CTX_sess_get_cb) {
-        try_clone_arc!(ctx)
-            .get_mut()
-            .set_session_get_cb(get_session_cb)
-    }
-}
 
 pub type SSL_CTX_sess_get_cb = Option<
     unsafe extern "C" fn(
@@ -855,32 +699,8 @@ pub type SSL_CTX_sess_get_cb = Option<
     ) -> *mut SSL_SESSION,
 >;
 
-entry! {
-    pub fn _SSL_CTX_sess_set_remove_cb(
-        ctx: *mut SSL_CTX,
-        remove_session_cb: SSL_CTX_sess_remove_cb,
-    ) {
-        try_clone_arc!(ctx)
-            .get_mut()
-            .set_session_remove_cb(remove_session_cb)
-    }
-}
-
 pub type SSL_CTX_sess_remove_cb =
     Option<unsafe extern "C" fn(ctx: *mut SSL_CTX, sess: *mut SSL_SESSION)>;
-
-entry! {
-    pub fn _SSL_CTX_get_timeout(ctx: *const SSL_CTX) -> c_long {
-        try_clone_arc!(ctx).get().get_session_timeout() as c_long
-    }
-}
-
-entry! {
-    pub fn _SSL_CTX_set_timeout(ctx: *mut SSL_CTX, t: c_long) -> c_long {
-        let t = if t < 0 { 0 } else { t as u64 };
-        try_clone_arc!(ctx).get_mut().set_session_timeout(t) as c_long
-    }
-}
 
 entry! {
     pub fn _SSL_CTX_add_server_custom_ext(
@@ -1045,78 +865,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long {
-        let ssl = try_clone_arc!(ssl);
-
-        match SslCtrl::try_from(cmd) {
-            Ok(SslCtrl::Mode) => {
-                log::warn!("unimplemented SSL_set_mode()");
-                0
-            }
-            Ok(SslCtrl::SetMsgCallbackArg) => {
-                log::warn!("unimplemented SSL_set_msg_callback_arg()");
-                0
-            }
-            Ok(SslCtrl::SetMinProtoVersion) => {
-                if larg < 0 || larg > u16::MAX.into() {
-                    return 0;
-                }
-                ssl.get_mut().set_min_protocol_version(larg as u16);
-                C_INT_SUCCESS as c_long
-            }
-            Ok(SslCtrl::GetMinProtoVersion) => ssl.get().get_min_protocol_version().into(),
-            Ok(SslCtrl::SetMaxProtoVersion) => {
-                if larg < 0 || larg > u16::MAX.into() {
-                    return 0;
-                }
-                ssl.get_mut().set_max_protocol_version(larg as u16);
-                C_INT_SUCCESS as c_long
-            }
-            Ok(SslCtrl::GetMaxProtoVersion) => ssl.get().get_max_protocol_version().into(),
-            Ok(SslCtrl::SetTlsExtHostname) => {
-                let hostname = try_str!(parg as *const c_char);
-                ssl.get_mut().set_sni_hostname(hostname) as c_long
-            }
-            Ok(SslCtrl::SetChain) => {
-                let chain = if parg.is_null() {
-                    // this is `SSL_clear_chain_certs`
-                    vec![]
-                } else {
-                    match larg {
-                        // this is `SSL_set1_chain` (incs ref)
-                        1 => OwnedX509Stack::new_copy(parg as *mut stack_st_X509).to_rustls(),
-                        // this is `SSL_set0_chain` (retain ref)
-                        _ => OwnedX509Stack::new(parg as *mut stack_st_X509).to_rustls(),
-                    }
-                };
-
-                let result = ssl.get_mut().stage_certificate_chain_tail(chain);
-                match result {
-                    Ok(()) => C_INT_SUCCESS as i64,
-                    Err(e) => e.raise().into(),
-                }
-            }
-            Ok(SslCtrl::GetNegotiatedGroup) => ssl
-                .get()
-                .get_negotiated_key_exchange_group()
-                .and_then(|group| named_group_to_nid(group.name()))
-                .unwrap_or(NID_undef) as c_long,
-            // not a defined operation in the OpenSSL API
-            Ok(SslCtrl::SetTlsExtServerNameCallback)
-            | Ok(SslCtrl::SetTlsExtTicketKeyCallback)
-            | Ok(SslCtrl::SetTlsExtServerNameArg)
-            | Ok(SslCtrl::SetSessCacheSize)
-            | Ok(SslCtrl::GetSessCacheSize)
-            | Ok(SslCtrl::SetSessCacheMode) => 0,
-            Err(()) => {
-                log::warn!("unimplemented _SSL_ctrl(..., {cmd}, {larg}, ...)");
-                0
-            }
-        }
-    }
-}
-
-entry! {
     pub fn _SSL_get_options(ssl: *const SSL) -> u64 {
         try_clone_arc!(ssl).get().get_options()
     }
@@ -1185,15 +933,6 @@ entry! {
 
         ssl.get_mut().set_alpn_offer(alpn);
         MysteriouslyOppositeReturnValue::Success
-    }
-}
-
-entry! {
-    pub fn _SSL_set_cipher_list(_ssl: *mut SSL, str: *const c_char) -> c_int {
-        match try_str!(str) {
-            "HIGH:!aNULL:!MD5" => C_INT_SUCCESS,
-            _ => Error::not_supported("SSL_set_cipher_list").raise().into(),
-        }
     }
 }
 
@@ -1535,17 +1274,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_get_current_cipher(ssl: *const SSL) -> *const SSL_CIPHER {
-        try_clone_arc!(ssl)
-            .get()
-            .get_negotiated_cipher_suite_id()
-            .and_then(crate::SslCipher::find_by_id)
-            .map(|cipher| cipher as *const SSL_CIPHER)
-            .unwrap_or_else(ptr::null)
-    }
-}
-
-entry! {
     pub fn _SSL_get_version(ssl: *const SSL) -> *const c_char {
         try_clone_arc!(ssl)
             .get()
@@ -1819,28 +1547,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_session_reused(ssl: *const SSL) -> c_int {
-        try_clone_arc!(ssl).get().was_session_reused() as c_int
-    }
-}
-
-entry! {
-    pub fn _SSL_get1_session(ssl: *mut SSL) -> *mut SSL_SESSION {
-        try_clone_arc!(ssl)
-            .get()
-            .get_current_session()
-            .map(|sess| Arc::into_raw(sess) as *mut SSL_SESSION)
-            .unwrap_or_else(ptr::null_mut)
-    }
-}
-
-entry! {
-    pub fn _SSL_get_session(ssl: *const SSL) -> *mut SSL_SESSION {
-        try_clone_arc!(ssl).get().borrow_current_session()
-    }
-}
-
-entry! {
     pub fn _SSL_renegotiate_pending(_ssl: *mut SSL) -> c_int {
         // rustls does not implement renegotiation, so it is never pending.
         0
@@ -1853,120 +1559,6 @@ impl Castable for SSL {
 }
 
 type SSL_CIPHER = crate::SslCipher;
-
-entry! {
-    pub fn _SSL_CIPHER_find(_ssl: *const SSL, ptr: *const c_uchar) -> *const SSL_CIPHER {
-        let slice = try_slice!(ptr, 2);
-        let id = ((slice[0] as u16) << 8) | (slice[1] as u16);
-        crate::SslCipher::find_by_id(rustls::CipherSuite::from(id))
-            .map(|cipher| cipher as *const SSL_CIPHER)
-            .unwrap_or_else(ptr::null)
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_bits(cipher: *const SSL_CIPHER, alg_bits: *mut c_int) -> c_int {
-        let bits = try_ref_from_ptr!(cipher).bits as c_int;
-        if !alg_bits.is_null() {
-            unsafe { ptr::write(alg_bits, bits) };
-        }
-        bits
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_is_aead(cipher: *const SSL_CIPHER) -> c_int {
-        // every cipher suite rustls has is an AEAD
-        !cipher.is_null() as c_int
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_version(cipher: *const SSL_CIPHER) -> *const c_char {
-        match try_from(cipher) {
-            Some(cipher) => cipher.version,
-            None => c"(NONE)",
-        }
-        .as_ptr()
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_name(cipher: *const SSL_CIPHER) -> *const c_char {
-        match try_from(cipher) {
-            Some(cipher) => cipher.openssl_name,
-            None => c"(NONE)",
-        }
-        .as_ptr()
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_standard_name(cipher: *const SSL_CIPHER) -> *const c_char {
-        match try_from(cipher) {
-            Some(cipher) => cipher.standard_name,
-            None => c"(NONE)",
-        }
-        .as_ptr()
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_id(cipher: *const SSL_CIPHER) -> u32 {
-        try_ref_from_ptr!(cipher).openssl_id()
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_auth_nid(cipher: *const SSL_CIPHER) -> c_int {
-        try_ref_from_ptr!(cipher).auth
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_kx_nid(cipher: *const SSL_CIPHER) -> c_int {
-        try_ref_from_ptr!(cipher).kx
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_get_protocol_id(cipher: *const SSL_CIPHER) -> u16 {
-        try_ref_from_ptr!(cipher).protocol_id()
-    }
-}
-
-entry! {
-    pub fn _SSL_CIPHER_description(
-        cipher: *const SSL_CIPHER,
-        buf: *mut c_char,
-        size: c_int,
-    ) -> *mut c_char {
-        // rebind inside `ffi_panic_boundary` closure to make `unused_assignments` lint
-        // more accurate
-        let mut buf = buf;
-        let description = try_ref_from_ptr!(cipher).description;
-        let required_len = description.to_bytes_with_nul().len();
-
-        if buf.is_null() {
-            // safety: `required_len` is a compile-time constant, and is
-            // a reasonable quantity to ask `OPENSSL_malloc` for.
-            // In C cast rules, any `*mut c_void` can be viewed as a
-            // `*mut c_char`.
-            let allocd = unsafe { OPENSSL_malloc(required_len) as *mut c_char };
-            if allocd.is_null() {
-                return allocd;
-            }
-            buf = allocd;
-        } else if size < (required_len as i32) {
-            return ptr::null_mut();
-        }
-
-        unsafe {
-            ptr::copy_nonoverlapping(description.as_ptr(), buf, required_len);
-        };
-        buf
-    }
-}
 
 impl Castable for SSL_CIPHER {
     type Ownership = OwnershipRef;
@@ -2039,169 +1631,6 @@ entry! {
 }
 
 pub type SSL_SESSION = crate::SslSession;
-
-entry! {
-    pub fn _SSL_SESSION_get_id(sess: *const SSL_SESSION, len: *mut c_uint) -> *const c_uchar {
-        if len.is_null() {
-            return ptr::null();
-        }
-
-        let sess = try_clone_arc!(sess);
-        let sess = sess.get();
-        let id = sess.get_id();
-        unsafe { *len = id.len() as c_uint };
-        id.as_ptr()
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_set1_id(
-        sess: *mut SSL_SESSION,
-        sid: *const c_uchar,
-        sid_len: c_uint,
-    ) -> c_int {
-        let slice = try_slice!(sid, c_uint_into_usize(sid_len));
-        match try_clone_arc!(sess).get_mut().set_id(slice) {
-            Ok(()) => C_INT_SUCCESS,
-            Err(err) => err.raise().into(),
-        }
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_up_ref(sess: *mut SSL_SESSION) -> c_int {
-        let sess = try_clone_arc!(sess);
-        mem::forget(sess.clone());
-        C_INT_SUCCESS
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_set_time(sess: *mut SSL_SESSION, time: c_long) -> c_long {
-        if time < 0 {
-            return 0;
-        }
-        try_clone_arc!(sess)
-            .get_mut()
-            .set_creation_time(time as u64);
-        C_INT_SUCCESS as c_long
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_get_time(sess: *const SSL_SESSION) -> c_long {
-        try_clone_arc!(sess).get().get_creation_time() as c_long
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_set_time_ex(sess: *mut SSL_SESSION, time: time_t) -> time_t {
-        if time < 0 {
-            return 0;
-        }
-        try_clone_arc!(sess, 0)
-            .get_mut()
-            .set_creation_time(time as u64);
-        time
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_get_time_ex(sess: *const SSL_SESSION) -> time_t {
-        try_clone_arc!(sess, 0).get().get_creation_time() as time_t
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_set_timeout(sess: *mut SSL_SESSION, time_out: c_long) -> c_long {
-        if time_out < 0 {
-            return 0;
-        }
-        try_clone_arc!(sess).get_mut().set_time_out(time_out as u64);
-        C_INT_SUCCESS as c_long
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_get_timeout(sess: *const SSL_SESSION) -> c_long {
-        try_clone_arc!(sess).get().get_time_out() as c_long
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_set1_id_context(
-        sess: *mut SSL_SESSION,
-        sid_ctx: *const c_uchar,
-        sid_ctx_len: c_uint,
-    ) -> c_int {
-        let slice = try_slice!(sid_ctx, c_uint_into_usize(sid_ctx_len));
-        if slice.len() > SSL_MAX_SID_CTX_LENGTH {
-            return Error::not_supported("excess sid_ctx_len").raise().into();
-        }
-        try_clone_arc!(sess).get_mut().set_context(slice);
-        C_INT_SUCCESS
-    }
-}
-
-entry! {
-    pub fn _d2i_SSL_SESSION(
-        a: *mut *mut SSL_SESSION,
-        pp: *mut *const c_uchar,
-        length: c_long,
-    ) -> *mut SSL_SESSION {
-        if !a.is_null() {
-            return Error::not_supported("d2i_SSL_SESSION with a != NULL")
-                .raise()
-                .into();
-        }
-
-        if pp.is_null() {
-            return Error::bad_data("d2i_SSL_SESSION with pp == NULL")
-                .raise()
-                .into();
-        }
-
-        let Ok(length) = usize::try_from(length) else {
-            return Error::bad_data("d2i_SSL_SESSION with negative length")
-                .raise()
-                .into();
-        };
-
-        let ptr = unsafe { ptr::read(pp) };
-        let slice = try_slice!(ptr, length);
-
-        let Some((sess, rest)) = SSL_SESSION::decode(slice) else {
-            return Error::bad_data("cannot decode SSL_SESSION").raise().into();
-        };
-        let consumed_bytes = slice.len() - rest.len();
-
-        // move along *pp
-        unsafe { ptr::write(pp, ptr.add(consumed_bytes)) };
-        to_arc_mut_ptr(Shared::new(sess))
-    }
-}
-
-entry! {
-    pub fn _i2d_SSL_SESSION(sess: *const SSL_SESSION, pp: *mut *mut c_uchar) -> c_int {
-        let sess = try_clone_arc!(sess);
-        let encoded = sess.get().encode();
-
-        if !pp.is_null() {
-            let ptr = unsafe { ptr::read(pp) };
-            unsafe {
-                ptr::copy_nonoverlapping(encoded.as_ptr(), ptr, encoded.len());
-                ptr::write(pp, ptr.add(encoded.len()));
-            }
-        }
-        encoded.len() as c_int
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_free(sess: *mut SSL_SESSION) {
-        free_arc(sess);
-    }
-}
 
 impl Castable for SSL_SESSION {
     type Ownership = OwnershipArc;
@@ -2359,27 +1788,6 @@ macro_rules! num_enum {
     }
 }
 
-// See `ssl.h` for macros starting `SSL_CTRL_`, eg. `SSL_CTRL_SET_TLSEXT_HOSTNAME`
-num_enum! {
-    enum SslCtrl {
-        Mode = 33,
-        SetMsgCallbackArg = 16,
-        SetSessCacheSize = 42,
-        GetSessCacheSize = 43,
-        SetSessCacheMode = 44,
-        SetTlsExtServerNameCallback = 53,
-        SetTlsExtServerNameArg = 54,
-        SetTlsExtHostname = 55,
-        SetTlsExtTicketKeyCallback = 72,
-        SetChain = 88,
-        SetMinProtoVersion = 123,
-        SetMaxProtoVersion = 124,
-        GetMinProtoVersion = 130,
-        GetMaxProtoVersion = 131,
-        GetNegotiatedGroup = 134,
-    }
-}
-
 // --- unimplemented stubs below here ---
 
 macro_rules! entry_stub {
@@ -2407,24 +1815,15 @@ macro_rules! entry_stub {
     };
 }
 
+// These need the macros above.
+mod ciphers;
+mod ctrl;
+mod sessions;
+
+pub use sessions::*;
+
 // things we support and should be able to implement to
 // some extent:
-
-entry_stub! {
-    pub fn _SSL_set_session(_ssl: *mut SSL, _session: *mut SSL_SESSION) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_set_session_id_context(
-        _ssl: *mut SSL,
-        _sid_ctx: *const c_uchar,
-        _sid_ctx_len: c_uint,
-    ) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_CTX_remove_session(_ssl: *const SSL, _session: *mut SSL_SESSION) -> c_int;
-}
 
 entry_stub! {
     pub fn _SSL_CTX_set_keylog_callback(_ctx: *mut SSL_CTX, _cb: SSL_CTX_keylog_cb_func);
@@ -2435,10 +1834,6 @@ pub type SSL_CTX_keylog_cb_func =
 
 entry_stub! {
     pub fn _SSL_CTX_add_client_CA(_ctx: *mut SSL_CTX, _x: *mut X509) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_CTX_set_ciphersuites(_ctx: *mut SSL_CTX, _s: *const c_char) -> c_int;
 }
 
 entry_stub! {
@@ -2477,18 +1872,6 @@ entry_stub! {
 
 entry_stub! {
     pub fn _SSL_peek(_ssl: *mut SSL, _buf: *mut c_void, _num: c_int) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_get_shared_ciphers(
-        _ssl: *const SSL,
-        _buf: *mut c_char,
-        _size: c_int,
-    ) -> *mut c_char;
-}
-
-entry_stub! {
-    pub fn _SSL_get_ciphers(_ssl: *const SSL) -> *mut stack_st_SSL_CIPHER;
 }
 
 entry_stub! {
@@ -2748,12 +2131,6 @@ entry_stub! {
     pub fn _SSL_set_quic_tls_early_data_enabled(_ssl: *mut SSL, _enabled: c_int) -> c_int;
 }
 
-// TODO: this could be implemented accurately by storing the SNI
-// of the originating connection (but only for TLS1.2) in the `SslSession`
-entry_stub! {
-    pub fn _SSL_SESSION_get0_hostname(_sess: *const SSL_SESSION) -> *const c_char;
-}
-
 // No low level protocol details.
 
 entry_stub! {
@@ -2765,15 +2142,6 @@ entry_stub! {
 }
 
 // No TLS 1.2 protocol compression.
-
-entry_stub! {
-    pub fn _SSL_SESSION_get_compress_id(_ssl: *mut SSL) -> c_int;
-}
-
-entry_stub! {
-    // nb: should return stack_st_SSL_COMP, but this isn't defined in openssl-sys
-    pub fn _SSL_COMP_get_compression_methods() -> *mut stack_st_void;
-}
 
 // No `SSL_MODE_ASYNC`
 
@@ -2791,20 +2159,8 @@ entry_stub! {
     pub fn _SSL_get_server_random(_ssl: *const SSL, _out: *mut c_uchar, _outlen: usize) -> usize;
 }
 
-entry_stub! {
-    pub fn _SSL_SESSION_get_master_key(
-        _sess: *const SSL_SESSION,
-        _out: *mut c_uchar,
-        _outlen: usize,
-    ) -> usize;
-}
-
 // This can be filled in when client SSL_SESSIONs are supported, via
 // `Tls13ClientSessionValue::max_early_data_size()`.
-
-entry_stub! {
-    pub fn _SSL_SESSION_get_max_early_data(_sess: *const SSL_SESSION) -> u32;
-}
 
 // ---------------------
 
