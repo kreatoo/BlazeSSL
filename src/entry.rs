@@ -13,7 +13,7 @@ use std::{fs, path::PathBuf};
 use libc::time_t;
 use openssl_sys::{
     stack_st_SSL_CIPHER, stack_st_X509, stack_st_X509_NAME, stack_st_void, NID_undef,
-    OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, BIGNUM, EVP_CIPHER_CTX, EVP_PKEY, HMAC_CTX,
+    OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_CIPHER_CTX, EVP_PKEY, HMAC_CTX,
     OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
     SSL_MODE_AUTO_RETRY, SSL_MODE_ENABLE_PARTIAL_WRITE, SSL_MODE_RELEASE_BUFFERS, X509, X509_STORE,
     X509_STORE_CTX,
@@ -1183,6 +1183,47 @@ entry! {
     }
 }
 
+// We only have plain TLS connections over a byte stream: no DTLS, no QUIC, no listeners.
+
+entry! {
+    pub fn _SSL_is_tls(ssl: *const SSL) -> c_int {
+        !ssl.is_null() as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_is_dtls(_ssl: *const SSL) -> c_int {
+        0
+    }
+}
+
+entry! {
+    pub fn _SSL_is_quic(_ssl: *const SSL) -> c_int {
+        0
+    }
+}
+
+entry! {
+    pub fn _SSL_is_connection(ssl: *mut SSL) -> c_int {
+        !ssl.is_null() as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_get_stream_type(_ssl: *mut SSL) -> c_int {
+        const SSL_STREAM_TYPE_BIDI: c_int = 3;
+        SSL_STREAM_TYPE_BIDI
+    }
+}
+
+entry! {
+    pub fn _SSL_get_key_update_type(_ssl: *const SSL) -> c_int {
+        // rustls sends key updates at once, so none is ever waiting.
+        const SSL_KEY_UPDATE_NONE: c_int = -1;
+        SSL_KEY_UPDATE_NONE
+    }
+}
+
 entry! {
     pub fn _SSL_set1_host(ssl: *mut SSL, hostname: *const c_char) -> c_int {
         let maybe_hostname = str_from_cstring(hostname);
@@ -1754,6 +1795,13 @@ entry! {
 }
 
 entry! {
+    pub fn _SSL_CIPHER_is_aead(cipher: *const SSL_CIPHER) -> c_int {
+        // every cipher suite rustls has is an AEAD
+        !cipher.is_null() as c_int
+    }
+}
+
+entry! {
     pub fn _SSL_CIPHER_get_version(cipher: *const SSL_CIPHER) -> *const c_char {
         match try_from(cipher) {
             Some(cipher) => cipher.version,
@@ -2282,10 +2330,6 @@ macro_rules! entry_stub {
 // some extent:
 
 entry_stub! {
-    pub fn _SSL_get_ex_data_X509_STORE_CTX_idx() -> c_int;
-}
-
-entry_stub! {
     pub fn _SSL_set_session(_ssl: *mut SSL, _session: *mut SSL_SESSION) -> c_int;
 }
 
@@ -2380,24 +2424,6 @@ entry_stub! {
 }
 
 entry_stub! {
-    pub fn _SSL_write_early_data(
-        _ssl: *mut SSL,
-        _buf: *const c_void,
-        _num: usize,
-        _written: *mut usize,
-    ) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_read_early_data(
-        _ssl: *mut SSL,
-        _buf: *mut c_void,
-        _num: usize,
-        _readbytes: *mut usize,
-    ) -> c_int;
-}
-
-entry_stub! {
     pub fn _SSL_CTX_get_client_CA_list(_ctx: *const SSL_CTX) -> *mut stack_st_X509_NAME;
 }
 
@@ -2448,14 +2474,6 @@ pub type SSL_CTX_npn_select_cb_func = Option<
         arg: *mut c_void,
     ) -> c_int,
 >;
-
-entry_stub! {
-    pub fn _SSL_get0_next_proto_negotiated(
-        _ssl: *const SSL,
-        _data: *mut *const c_uchar,
-        _len: *mut c_uint,
-    );
-}
 
 entry_stub! {
     pub fn _SSL_CTX_set_next_protos_advertised_cb(
@@ -2514,17 +2532,6 @@ pub type SSL_srp_username_cb_func =
     Option<unsafe extern "C" fn(_ssl: *mut SSL, _ad: *mut c_int, _arg: *mut c_void) -> c_int>;
 
 entry_stub! {
-    pub fn _SSL_set_srp_server_param(
-        _s: *mut SSL,
-        _n: *const BIGNUM,
-        _g: *const BIGNUM,
-        _sa: *const BIGNUM,
-        _v: *const BIGNUM,
-        _info: *const c_char,
-    ) -> c_int;
-}
-
-entry_stub! {
     pub fn _SSL_CTX_set_srp_cb_arg(_ctx: *mut SSL_CTX, _arg: *mut c_void) -> c_int;
 }
 
@@ -2571,31 +2578,8 @@ entry_stub! {
 
 // No kTLS/sendfile support
 
-entry_stub! {
-    pub fn _SSL_sendfile(
-        _ssl: *mut SSL,
-        _fd: c_int,
-        _offset: c_long,
-        _size: usize,
-        _flags: c_int,
-    ) -> c_long;
-}
-
 // No access to individual clienthello extensions and no
 // SSL_CTX_set_client_hello_cb support
-
-entry_stub! {
-    pub fn _SSL_client_hello_get0_ext(
-        _ssl: *mut SSL,
-        _type: c_uint,
-        _out: *mut *const c_uchar,
-        _outlen: *mut usize,
-    ) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_client_hello_get0_ciphers(_ssl: *mut SSL, _out: *mut *const c_uchar) -> usize;
-}
 
 // No custom extension support
 // (used by nginx to implement quic)
@@ -2707,20 +2691,6 @@ entry_stub! {
 
 entry_stub! {
     pub fn _SSL_waiting_for_async(_ssl: *mut SSL) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_get_all_async_fds(_ssl: *mut SSL, _fds: *mut c_int, _numfds: *mut usize) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_get_changed_async_fds(
-        _ssl: *mut SSL,
-        _addfd: *mut c_int,
-        _numaddfds: *mut usize,
-        _delfd: *mut c_int,
-        _numdelfds: *mut usize,
-    ) -> c_int;
 }
 
 // Unsafe low-level accessors.  OpenSSL docs say "you probably shouldn't use these functions."

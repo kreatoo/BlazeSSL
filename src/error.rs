@@ -190,6 +190,13 @@ impl From<Error> for usize {
     }
 }
 
+impl From<Error> for isize {
+    fn from(_: Error) -> Self {
+        // for generated unimplemented stubs
+        0
+    }
+}
+
 impl From<Error> for MysteriouslyOppositeReturnValue {
     fn from(_: Error) -> Self {
         // for a small subset of OpenSSL functions (return 1 on error)

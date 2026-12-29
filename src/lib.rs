@@ -50,6 +50,8 @@ mod conf;
 mod miri;
 mod not_thread_safe;
 mod sign;
+#[allow(non_snake_case, clippy::upper_case_acronyms, dead_code)]
+mod unimplemented;
 mod verifier;
 mod x509;
 
@@ -462,6 +464,7 @@ pub struct SslContext {
     auth_keys: sign::CertifiedKeySet,
     groups: Vec<&'static dyn SupportedKxGroup>,
     max_early_data: u32,
+    refused_settings: RefusedSettings,
 }
 
 impl SslContext {
@@ -495,6 +498,7 @@ impl SslContext {
             auth_keys: sign::CertifiedKeySet::default(),
             groups: default_groups(),
             max_early_data: 0,
+            refused_settings: RefusedSettings::default(),
         }
     }
 
@@ -842,6 +846,35 @@ pub fn iter_alpn(mut slice: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     })
 }
 
+/// Security settings the application made that we cannot honour yet.
+///
+/// The functions that make them return nothing, so the application cannot be told. Refusing to
+/// connect is safer than connecting with less protection than it asked for.
+#[derive(Clone, Default)]
+struct RefusedSettings(Vec<&'static str>);
+
+impl RefusedSettings {
+    fn set(&mut self, name: &'static str, in_use: bool) {
+        self.0.retain(|other| *other != name);
+        if in_use {
+            self.0.push(name);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for name in &other.0 {
+            self.set(name, true);
+        }
+    }
+
+    fn check(&self) -> Result<(), error::Error> {
+        match self.0.first() {
+            Some(name) => Err(error::Error::not_supported(name)),
+            None => Ok(()),
+        }
+    }
+}
+
 struct Ssl {
     ctx: Arc<NotThreadSafe<SslContext>>,
     ex_data: ex_data::ExData,
@@ -868,6 +901,7 @@ struct Ssl {
     shutdown_flags: ShutdownFlags,
     auth_keys: sign::CertifiedKeySet,
     max_early_data: u32,
+    refused_settings: RefusedSettings,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -911,6 +945,7 @@ impl Ssl {
             shutdown_flags: ShutdownFlags::default(),
             auth_keys: inner.auth_keys.clone(),
             max_early_data: inner.max_early_data,
+            refused_settings: inner.refused_settings.clone(),
         })
     }
 
@@ -932,6 +967,7 @@ impl Ssl {
         // (eg, based on SNI).  So only bother updating `auth_keys`
         self.ctx = ctx.clone();
         self.auth_keys = ctx.get().auth_keys.clone();
+        self.refused_settings.merge(&ctx.get().refused_settings);
     }
 
     fn get_options(&self) -> u64 {
@@ -1193,6 +1229,8 @@ impl Ssl {
     }
 
     fn init_client_conn(&mut self) -> Result<(), error::Error> {
+        self.refused_settings.check()?;
+
         // if absent, use a dummy IP address which disables SNI.
         let sni_server_name = match &self.sni_server_name {
             Some(sni_name) => sni_name.clone(),
@@ -1301,6 +1339,8 @@ impl Ssl {
     }
 
     fn init_server_conn(&mut self) -> Result<(), error::Error> {
+        self.refused_settings.check()?;
+
         let provider = self.server_crypto_provider();
         let verifier = Arc::new(
             verifier::ClientVerifier::new(

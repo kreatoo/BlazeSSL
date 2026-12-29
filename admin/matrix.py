@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 
-# from openssl 3.0.0 util/libssl.num
-lines = open("admin/libssl.num", "r").readlines()
+from pathlib import Path
+import re
+
+root = Path(__file__).resolve().parent.parent
+lines = open(root / "abi" / "openssl-3.num", "r").readlines()
 
 items = {}
 
@@ -37,29 +40,20 @@ def haproxy_p(name):
 
 
 def impl_p(name):
-    if name in impls:
-        return ":white_check_mark:" if impls[name] else ":exclamation: [^stub]"
-    return ""
+    if impls.get(name):
+        return ":white_check_mark:"
+    return ":exclamation: [^stub]"
 
 
 def read_impls():
-    next_line = False
-    stub = False
+    pattern = re.compile(
+        r"\bentry(_stub)?!\s*\{(?:\s|//[^\n]*|/\*.*?\*/)*pub\s+fn\s+_([A-Za-z0-9_]+)",
+        re.S,
+    )
     items = {}
-    for line in open("src/entry.rs"):
-        if "entry! {" in line:
-            next_line = True
-            stub = False
-            continue
-        if "entry_stub! {" in line:
-            next_line = True
-            stub = True
-            continue
-
-        if next_line and "pub fn " in line:
-            parts = line.strip().replace("(", " ").split()
-            items[parts[2][1:]] = not stub
-
+    for file in sorted((root / "src").rglob("*.rs")):
+        for match in pattern.finditer(file.read_text()):
+            items[match.group(2)] = match.group(1) is None
     return items
 
 
@@ -392,11 +386,13 @@ print("""
 [^stub]: symbol exists, but just returns an error.
 [^deprecatedin_1_1_0]: deprecated in openssl 1.1.0
 [^deprecatedin_3_0]: deprecated in openssl 3.0
+[^deprecatedin_3_4]: deprecated in openssl 3.4
 [^stdio]: depends on C stdio `FILE*`
 [^ct]: certificate transparency-specific (NYI in rustls)
 [^nextprotoneg]: next protocol negotiation (NPN) feature -- non-standard precursor to ALPN
 [^srp]: SRP-specific
 [^srtp]: SRTP-specific
+[^quic]: QUIC-specific
 [^psk]: pre-shared-key-specific
 [^sock]: specific to platforms with file descriptors
 [^unit_test]: access to openssl internals for unit testing
