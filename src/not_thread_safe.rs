@@ -48,13 +48,22 @@ unsafe impl<T> Sync for NotThreadSafe<T> {}
 /// A thread that already holds a borrow must not take another, even to read: it can deadlock.
 pub struct Shared<T> {
     lock: RwLock<T>,
+    /// Called just before the value is dropped.
+    on_drop: Option<fn(&Self)>,
 }
 
 impl<T> Shared<T> {
     pub fn new(value: T) -> Self {
         Self {
             lock: RwLock::new(value),
+            on_drop: None,
         }
+    }
+
+    pub(crate) fn with_last(value: T, on_drop: fn(&Self)) -> Self {
+        let mut shared = Self::new(value);
+        shared.on_drop = Some(on_drop);
+        shared
     }
 
     pub fn get(&self) -> RwLockReadGuard<'_, T> {
@@ -64,6 +73,14 @@ impl<T> Shared<T> {
 
     pub fn get_mut(&self) -> RwLockWriteGuard<'_, T> {
         self.lock.write().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop {
+            on_drop(self);
+        }
     }
 }
 

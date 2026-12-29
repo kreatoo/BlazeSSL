@@ -69,7 +69,7 @@
 | `SSL_CTX_add_client_custom_ext`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_add_custom_ext`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_add_server_custom_ext`  |  |  | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_add_session`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_add_session`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_callback_ctrl`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_check_private_key`  | :white_check_mark: |  | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_clear_options`  |  | :white_check_mark: |  | :white_check_mark: |
@@ -82,8 +82,8 @@
 | `SSL_CTX_dane_mtype_set`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_dane_set_flags`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_enable_ct` [^ct] |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_flush_sessions` [^deprecatedin_3_4] |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_flush_sessions_ex`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_flush_sessions` [^deprecatedin_3_4] |  |  |  | :white_check_mark: |
+| `SSL_CTX_flush_sessions_ex`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_free`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_get0_CA_list`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get0_certificate`  |  |  |  | :white_check_mark: |
@@ -124,10 +124,10 @@
 | `SSL_CTX_load_verify_store`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_new`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_new_ex`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_remove_session`  |  | :white_check_mark: |  | :exclamation: [^stub] |
-| `SSL_CTX_sess_get_get_cb`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_sess_get_new_cb`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_sess_get_remove_cb`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_remove_session`  |  | :white_check_mark: |  | :white_check_mark: |
+| `SSL_CTX_sess_get_get_cb`  |  |  |  | :white_check_mark: |
+| `SSL_CTX_sess_get_new_cb`  |  |  |  | :white_check_mark: |
+| `SSL_CTX_sess_get_remove_cb`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_sess_set_get_cb`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_sess_set_new_cb`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_sess_set_remove_cb`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
@@ -231,43 +231,43 @@
 | `SSL_CTX_use_serverinfo`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_use_serverinfo_ex`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_use_serverinfo_file`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_dup`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_dup`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_free`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_SESSION_get0_alpn_selected`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get0_cipher`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get0_hostname`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get0_id_context`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get0_peer`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_get0_alpn_selected`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_get0_cipher`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_get0_hostname`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_get0_id_context`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_get0_peer`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_get0_peer_rpk`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get0_ticket`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_get0_ticket`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_get0_ticket_appdata`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get_compress_id`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get_ex_data`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_get_compress_id`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_get_ex_data`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_get_id`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_SESSION_get_master_key`  |  |  | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_SESSION_get_max_early_data`  |  |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_SESSION_get_max_early_data`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_SESSION_get_max_fragment_length`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get_protocol_version`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_get_ticket_lifetime_hint`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_get_protocol_version`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_get_ticket_lifetime_hint`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_get_time` [^deprecatedin_3_4] |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_SESSION_get_time_ex`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_get_timeout`  |  | :white_check_mark: |  | :white_check_mark: |
-| `SSL_SESSION_has_ticket`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_is_resumable`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_new`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_has_ticket`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_is_resumable`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_new`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_print`  |  |  |  | :exclamation: [^stub] |
 | `SSL_SESSION_print_fp` [^stdio] |  |  |  | :exclamation: [^stub] |
 | `SSL_SESSION_print_keylog`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_set1_alpn_selected`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_set1_hostname`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_set1_alpn_selected`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_set1_hostname`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_set1_id`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_SESSION_set1_id_context`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_SESSION_set1_master_key`  |  |  |  | :exclamation: [^stub] |
 | `SSL_SESSION_set1_ticket_appdata`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_set_cipher`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_set_ex_data`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_set_max_early_data`  |  |  |  | :exclamation: [^stub] |
-| `SSL_SESSION_set_protocol_version`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_set_cipher`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_set_ex_data`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_set_max_early_data`  |  |  |  | :white_check_mark: |
+| `SSL_SESSION_set_protocol_version`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_set_time` [^deprecatedin_3_4] |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_SESSION_set_time_ex`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_set_timeout`  |  | :white_check_mark: |  | :white_check_mark: |
@@ -310,7 +310,7 @@
 | `SSL_compress_certs`  |  |  |  | :exclamation: [^stub] |
 | `SSL_config`  |  |  |  | :exclamation: [^stub] |
 | `SSL_connect`  | :white_check_mark: |  |  | :white_check_mark: |
-| `SSL_copy_session_id`  |  |  |  | :exclamation: [^stub] |
+| `SSL_copy_session_id`  |  |  |  | :white_check_mark: |
 | `SSL_ct_is_enabled` [^ct] |  |  |  | :exclamation: [^stub] |
 | `SSL_ctrl`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_dane_clear_flags`  |  |  |  | :exclamation: [^stub] |
@@ -540,8 +540,8 @@
 | `SSL_set_rfd` [^sock] |  |  |  | :exclamation: [^stub] |
 | `SSL_set_security_callback`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_security_level`  |  |  |  | :white_check_mark: |
-| `SSL_set_session`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_set_session_id_context`  |  |  |  | :exclamation: [^stub] |
+| `SSL_set_session`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
+| `SSL_set_session_id_context`  |  |  |  | :white_check_mark: |
 | `SSL_set_session_secret_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_session_ticket_ext`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_session_ticket_ext_cb`  |  |  |  | :exclamation: [^stub] |

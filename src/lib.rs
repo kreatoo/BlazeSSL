@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
 
-use rustls::client::Resumption;
 use rustls::crypto::{aws_lc_rs as provider, CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor};
 use rustls::{
-    CipherSuite, ClientConfig, ClientConnection, Connection, HandshakeKind, NamedGroup,
-    ProtocolVersion, ServerConfig, SupportedProtocolVersion,
+    CipherSuite, ClientConnection, Connection, HandshakeKind, NamedGroup, ProtocolVersion,
+    ServerConfig, SupportedProtocolVersion,
 };
 
 use not_thread_safe::Shared;
@@ -21,6 +20,7 @@ mod bio;
 mod cache;
 mod callbacks;
 mod cipher_list;
+mod client_session;
 #[macro_use]
 mod constants;
 #[allow(
@@ -45,6 +45,7 @@ mod ctrl_support;
 #[allow(non_camel_case_types, dead_code)]
 mod miri;
 mod not_thread_safe;
+mod session;
 mod sign;
 mod ticket;
 #[allow(non_snake_case, clippy::upper_case_acronyms, dead_code)]
@@ -328,6 +329,7 @@ pub struct SslSession {
     context: Vec<u8>,
     creation_time: cache::TimeBase,
     time_out: u64,
+    extra: session::SessionExtra,
 }
 
 impl SslSession {
@@ -335,7 +337,7 @@ impl SslSession {
     ///
     /// Aims to avoid confusion with other SSL_SESSION encodings (eg, from openssl).
     /// We are not compatible with these.
-    const MAGIC: &'static [u8] = b"rustlsv1";
+    const MAGIC: &'static [u8] = b"rustlsv2";
 
     const MAX_ID_LEN: usize = 32;
 
@@ -352,6 +354,7 @@ impl SslSession {
             context,
             creation_time,
             time_out,
+            extra: session::SessionExtra::default(),
         }
     }
 
@@ -364,6 +367,12 @@ impl SslSession {
         let context_len = self.context.len().to_le_bytes();
         let creation_time = self.creation_time.0.to_le_bytes();
         let time_out = self.time_out.to_le_bytes();
+        let version = self.extra.version.to_le_bytes();
+        let cipher = match unsafe { self.extra.cipher.as_ref() } {
+            Some(cipher) => cipher.protocol_id(),
+            None => 0,
+        }
+        .to_le_bytes();
 
         let mut ret = Vec::with_capacity(
             Self::MAGIC.len()
@@ -374,7 +383,9 @@ impl SslSession {
                 + context_len.len()
                 + self.context.len()
                 + creation_time.len()
-                + time_out.len(),
+                + time_out.len()
+                + version.len()
+                + cipher.len(),
         );
         ret.extend_from_slice(Self::MAGIC);
         ret.extend_from_slice(&id_len);
@@ -385,6 +396,40 @@ impl SslSession {
         ret.extend_from_slice(&self.context);
         ret.extend_from_slice(&creation_time);
         ret.extend_from_slice(&time_out);
+        ret.extend_from_slice(&version);
+        ret.extend_from_slice(&cipher);
+        ret.extend_from_slice(&(self.extra.verify_result as i32).to_le_bytes());
+        let mut blob = |data: &[u8]| {
+            ret.extend_from_slice(&data.len().to_le_bytes());
+            ret.extend_from_slice(data);
+        };
+        blob(
+            self.extra
+                .hostname
+                .as_ref()
+                .map_or(&[][..], |name| name.to_bytes()),
+        );
+        blob(&self.extra.alpn);
+        // The peer's certificate, then its chain. Either may be empty.
+        blob(
+            &self
+                .extra
+                .peer
+                .as_ref()
+                .map(x509::OwnedX509::der_bytes)
+                .unwrap_or_default(),
+        );
+        let chain = self
+            .extra
+            .peer_chain
+            .as_ref()
+            .map(OwnedX509Stack::to_rustls)
+            .unwrap_or_default();
+        ret.extend_from_slice(&chain.len().to_le_bytes());
+        for cert in chain {
+            ret.extend_from_slice(&cert.len().to_le_bytes());
+            ret.extend_from_slice(&cert);
+        }
         ret
     }
 
@@ -423,16 +468,52 @@ impl SslSession {
         let (context, slice) = split_at(slice, slice_to_usize(context_len))?;
         let (creation_time, slice) = split_at(slice, u64_len)?;
         let (time_out, slice) = split_at(slice, u64_len)?;
-        Some((
-            Self {
-                id: id.to_vec(),
-                value: value.to_vec(),
-                context: context.to_vec(),
-                creation_time: cache::TimeBase(slice_to_u64(creation_time)),
-                time_out: slice_to_u64(time_out),
-            },
-            slice,
-        ))
+        let (version, slice) = split_at(slice, size_of::<c_int>())?;
+        let (cipher, slice) = split_at(slice, size_of::<u16>())?;
+        if id.len() > Self::MAX_ID_LEN || context.len() > Self::MAX_ID_LEN {
+            return None;
+        }
+        let mut session = Self::new(
+            id.to_vec(),
+            value.to_vec(),
+            context.to_vec(),
+            cache::TimeBase(slice_to_u64(creation_time)),
+            slice_to_u64(time_out),
+        );
+        session.extra.version = c_int::from_le_bytes(version.try_into().ok()?);
+        let cipher = CipherSuite::from(u16::from_le_bytes(cipher.try_into().ok()?));
+        if let Some(cipher) = SslCipher::find_by_id(cipher) {
+            session.extra.cipher = cipher;
+        }
+
+        let (verify_result, slice) = split_at(slice, size_of::<i32>())?;
+        session.extra.verify_result =
+            c_long::from(i32::from_le_bytes(verify_result.try_into().ok()?));
+        let blob = |slice| {
+            let (len, slice) = split_at(slice, usize_len)?;
+            split_at(slice, slice_to_usize(len))
+        };
+        let (hostname, slice) = blob(slice)?;
+        if !hostname.is_empty() {
+            session.extra.hostname = Some(CString::new(hostname).ok()?);
+        }
+        let (alpn, slice) = blob(slice)?;
+        session.extra.alpn = alpn.to_vec();
+        let (peer, slice) = blob(slice)?;
+        if !peer.is_empty() {
+            session.extra.peer = Some(x509::OwnedX509::parse_der(peer)?);
+        }
+        let (count, mut slice) = split_at(slice, usize_len)?;
+        let mut chain = OwnedX509Stack::empty();
+        for _ in 0..slice_to_usize(count) {
+            let (cert, rest) = blob(slice)?;
+            chain.push(&x509::OwnedX509::parse_der(cert)?);
+            slice = rest;
+        }
+        if session.extra.peer.is_some() {
+            session.extra.peer_chain = Some(chain);
+        }
+        Some((session, slice))
     }
 
     pub fn get_id(&self) -> &[u8] {
@@ -467,6 +548,11 @@ impl SslSession {
 
     pub fn set_context(&mut self, new_context: &[u8]) {
         self.context = new_context.to_vec();
+    }
+
+    /// Whether there is anything to encode: OpenSSL encodes no session without a cipher.
+    fn is_encodable(&self) -> bool {
+        !self.value.is_empty() || !self.extra.cipher.is_null()
     }
 
     pub fn expired(&self, at_time: cache::TimeBase) -> bool {
@@ -963,6 +1049,9 @@ impl RefusedSettings {
 
 struct Ssl {
     ctx: ContextRef,
+    /// The context the `SSL` was made with. Its session cache, callbacks, counters and ticket
+    /// keys are used even after `SSL_set_SSL_CTX`, as in OpenSSL.
+    session_ctx: ContextRef,
     ex_data: ex_data::ExData,
     versions: EnabledVersions,
     raw_options: u64,
@@ -1027,6 +1116,7 @@ struct Ssl {
     cipher_tls13: Vec<&'static SslCipher>,
     cipher_override: Option<cipher_list::CipherConfig>,
     peer_ciphers: Option<cipher_list::CipherStack>,
+    session_state: client_session::SslSessionState,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1047,6 +1137,7 @@ impl Ssl {
         let inner = ctx.get();
         Self {
             ctx: ctx.clone(),
+            session_ctx: ctx.clone(),
             ex_data: ex_data::ExData::default(),
             versions: inner.versions.clone(),
             raw_options: inner.raw_options,
@@ -1107,6 +1198,7 @@ impl Ssl {
             cipher_tls13: inner.ciphers.tls13.clone(),
             cipher_override: None,
             peer_ciphers: None,
+            session_state: client_session::SslSessionState::new(inner.caches.context()),
         }
     }
 
@@ -1127,9 +1219,13 @@ impl Ssl {
     fn set_ctx(&mut self, ctx: ContextRef) {
         // there are no docs for `SSL_set_SSL_CTX`.  it seems the only
         // meaningful reason to use this is key/certificate switching
-        // (eg, based on SNI).  So only bother updating `auth_keys`
+        // (eg, based on SNI).  So only bother updating `auth_keys`, and the session id context
+        // if it is still the old context's.
         if Arc::ptr_eq(&self.ctx, &ctx) {
             return;
+        }
+        if self.session_state.sid_ctx == self.ctx.get().caches.context() {
+            self.session_state.sid_ctx = ctx.get().caches.context();
         }
         self.ctx = ctx.clone();
         self.auth_keys = ctx.get().auth_keys.clone();
@@ -1505,59 +1601,10 @@ impl Ssl {
     fn init_client_conn(&mut self) -> Result<(), error::Error> {
         self.refused_settings.check()?;
 
-        // if absent, use a dummy IP address which disables SNI.
-        let sni_server_name = match &self.sni_server_name {
-            Some(sni_name) => sni_name.clone(),
-            None => ServerName::try_from("0.0.0.0").unwrap(),
-        };
-
-        let provider = self.client_crypto_provider();
-        let verifier = self.verifier(provider.clone());
-
-        let versions = self
-            .versions
-            .reduce_versions(self.ctx.get().method.client_versions, self.raw_options)?;
-
-        let wants_resolver = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&versions)
-            .map_err(error::Error::from_rustls)?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier);
-
-        let extra_chain: Vec<CertificateDer<'static>> = self
-            .ctx
-            .get()
-            .extra_chain_certs
-            .as_ref()
-            .map(|s| s.to_rustls())
-            .unwrap_or_default();
-        let mut policy = sign::SigningPolicy::new(
-            self.client_sigalgs.clone().or_else(|| self.sigalgs.clone()),
-            self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
-            self.local_sig.clone(),
-        );
-        policy.version = match versions[..] {
-            [only] => Some(only.version),
-            _ => None,
-        };
-        policy.chain_store = self.auto_chain_store();
-        let mut config =
-            if let Some(resolver) = self.auth_keys.client_resolver_with(&extra_chain, policy) {
-                wants_resolver.with_client_cert_resolver(resolver)
-            } else {
-                wants_resolver.with_no_client_auth()
-            };
-
-        config.kx_selector = ctrl_support::key_share_selector(&self.group_shares);
-        config.max_fragment_size = self.record_size_limit();
-        config.alpn_protocols.clone_from(&self.alpn);
-        // OpenSSL clients resume only a session given to `SSL_set_session`, which we do not have
-        // yet. Resuming on our own would skip checking the certificate, although this connection
-        // may expect a different name or be stricter than the one that made the session.
-        config.resumption = Resumption::disabled();
-
-        let client_conn = ClientConnection::new(Arc::new(config), sni_server_name.clone())
-            .map_err(error::Error::from_rustls)?;
+        let (config, server_name, schemes) = client_session::client_config(self)?;
+        let client_conn =
+            client_session::offering(schemes, || ClientConnection::new(config, server_name))
+                .map_err(error::Error::from_rustls)?;
 
         self.conn = ConnState::Client(client_conn.into());
         Ok(())
@@ -1621,26 +1668,35 @@ impl Ssl {
         config.max_early_data_size = 0;
         config.max_fragment_size = self.record_size_limit();
 
+        let cache = self
+            .session_ctx
+            .get()
+            .caches
+            .get_server(cache::ResumeSettings {
+                verify_state: self.verify_state.clone(),
+                context: self.session_state.sid_ctx.clone(),
+                verify_peer: self.verify_mode.server_must_attempt_client_auth(),
+                require_client_cert: self.verify_mode.server_must_verify_client(),
+                has_servername_callback: self.ctx.get().servername_callback.cb.is_some(),
+            });
+
         // "Session tickets are disabled" from level 3, see `SSL_CTX_set_security_level`.
         if self.raw_options & SSL_OP_NO_TICKET == 0 && self.security_level < 3 {
-            let ctx = self.ctx.get();
+            // As in OpenSSL, the keys and the timeout are not changed by `SSL_set_SSL_CTX`.
+            let ctx = self.session_ctx.get();
             if ctx.tickets {
-                let ticketer = ticket::OpenSslTicketer::new(
+                config.ticketer = Arc::new(ticket::OpenSslTicketer::new(
                     ctx.ticket_state.clone(),
-                    ctx.caches.context(),
+                    cache.clone(),
                     ctx.get_session_timeout(),
-                );
-                config.ticketer = Arc::new(cache::VerifiedTicketer::new(
-                    Arc::new(ticketer),
-                    self.verify_state.clone(),
                 ));
             }
         }
 
         config.send_tls13_tickets = self.num_tickets;
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
-        let cache = self.ctx.get().caches.get_server(self.verify_state.clone());
         config.session_storage = cache.clone();
+        cache::SessionStats::count(&self.session_ctx.get().caches.stats().accept);
 
         match mem::replace(&mut self.conn, ConnState::Busy) {
             ConnState::Accepted(accepted) => {
@@ -1761,22 +1817,6 @@ impl Ssl {
         match self.conn() {
             Some(conn) => conn.handshake_kind() == Some(HandshakeKind::Resumed),
             None => false,
-        }
-    }
-
-    fn get_current_session(&self) -> Option<Arc<Shared<SslSession>>> {
-        match &self.conn {
-            ConnState::Server(_, cache) => cache.get_most_recent_session(),
-            // divergence: `SSL_get1_session` etc only work for server SSLs
-            _ => None,
-        }
-    }
-
-    fn borrow_current_session(&self) -> *mut entry::SSL_SESSION {
-        match &self.conn {
-            ConnState::Server(_, cache) => cache.borrow_most_recent_session(),
-            // divergence: `SSL_get_session` etc only work for server SSLs
-            _ => ptr::null_mut(),
         }
     }
 }

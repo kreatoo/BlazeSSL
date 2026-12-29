@@ -21,9 +21,10 @@ use openssl_sys::{
     SSL_MODE_ENABLE_PARTIAL_WRITE,
 };
 use rustls::server::{AcceptedAlert, Acceptor};
-use rustls::{AlertDescription, Connection, ProtocolVersion};
+use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion};
 
 use crate::bio::{self, Bio, Retry, BIO};
+use crate::cache::SingleServerCache;
 use crate::callbacks::{Info, Refusal, SslCallbackContext};
 use crate::ctrl_support;
 use crate::error::{self, Error};
@@ -232,7 +233,18 @@ impl<'a> Io<'a> {
             });
         }
 
-        match conn.process_new_packets() {
+        let processed = conn.process_new_packets();
+        let kind = conn.handshake_kind();
+        if let ConnState::Server(_, cache) = &self.conn {
+            let cache = cache.clone();
+            if let Some(reason) = settle_resumption(&cache, kind) {
+                return Err(self.abort_resumption(reason));
+            }
+        }
+        let Some(conn) = self.established() else {
+            return Ok(());
+        };
+        match processed {
             Ok(state) => {
                 if state.peer_has_closed() {
                     let is_tls13 = conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
@@ -252,6 +264,12 @@ impl<'a> Io<'a> {
                 Err(Stop::from_rustls(err))
             }
         }
+    }
+
+    /// End a handshake because of what resumption found. rustls has no way to be told.
+    fn abort_resumption(&mut self, reason: c_int) -> Stop {
+        self.refuse_client(AlertDescription::InternalError);
+        Stop::broken(Error::ssl(reason))
     }
 
     /// Read a part of a record, when the application did not ask for the handshake.
@@ -996,8 +1014,17 @@ impl NotThreadSafe<Ssl> {
 
         match result {
             Ok(conn) => {
-                self.get_mut().conn = ConnState::Server(conn.into(), cache);
-                Ok(())
+                let conn: Connection = conn.into();
+                let kind = conn.handshake_kind();
+                self.get_mut().conn = ConnState::Server(conn, cache.clone());
+                let failed = {
+                    let _callbacks = SslCallbackContext::new(self.get().pointer);
+                    settle_resumption(&cache, kind)
+                };
+                match failed {
+                    Some(reason) => Err(Io::begin(self)?.abort_resumption(reason)),
+                    None => Ok(()),
+                }
             }
             // This is what rustls says when it asked us for a certificate, and we had none to offer.
             Err((rustls::Error::General(text), _)) if text.contains("no server certificate") => {
@@ -1031,6 +1058,19 @@ impl<R: Read> Read for Tee<'_, R> {
         self.seen.extend_from_slice(&buffer[..len]);
         Ok(len)
     }
+}
+
+/// What a server's session cache and ticketer left to do after rustls ran. This calls the
+/// application. Returns the reason code of an error that must end the handshake.
+fn settle_resumption(cache: &SingleServerCache, kind: Option<HandshakeKind>) -> Option<c_int> {
+    if kind != Some(HandshakeKind::Resumed) {
+        cache.not_resumed();
+    }
+    if let Some(reason) = cache.failure() {
+        return Some(reason);
+    }
+    cache.commit();
+    None
 }
 
 fn no_bio() -> Stop {

@@ -3,8 +3,10 @@
 //! rustls hands over the serialised session; this wraps it as OpenSSL does:
 //! `key_name[16] || iv || ciphertext || hmac`.
 //!
-//! rustls checks neither the age of a ticket nor `SSL_set_session_id_context`, so both
-//! are stored in front of the session, inside the encryption, and checked here.
+//! rustls checks neither the age of a ticket nor `SSL_set_session_id_context`, so when the
+//! session was made, its timeout and the context are stored in front of it, inside the
+//! encryption, and checked here. A TLS 1.2 ticket that replaces a resumed one keeps the first
+//! time, so that a session does not live for ever. TLS 1.3 starts again, as in OpenSSL.
 
 use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use core::{fmt, ptr};
@@ -20,8 +22,11 @@ use openssl_sys::{
 };
 use rustls::server::ProducesTickets;
 
+use crate::cache::{SingleServerCache, TimeBase};
 use crate::callbacks::SslCallbackContext;
 use crate::entry::SSL;
+use crate::error;
+use crate::session::{self, wipe};
 
 /// The callback of `SSL_CTX_set_tlsext_ticket_key_cb`.
 pub type TicketKeyCb = Option<
@@ -98,22 +103,37 @@ impl TicketKeyState {
     }
 }
 
+impl Drop for TicketKeyState {
+    fn drop(&mut self) {
+        wipe(&mut self.keys);
+    }
+}
+
 /// The ticketer of one server connection.
 pub struct OpenSslTicketer {
     state: Arc<Mutex<TicketKeyState>>,
-    /// The session id context of the connection.
-    context: Vec<u8>,
+    connection: Arc<SingleServerCache>,
     /// `SSL_CTX_set_timeout`, in seconds.
     timeout: u64,
 }
 
 impl OpenSslTicketer {
-    pub fn new(state: Arc<Mutex<TicketKeyState>>, context: Vec<u8>, timeout: u64) -> Self {
+    pub fn new(
+        state: Arc<Mutex<TicketKeyState>>,
+        connection: Arc<SingleServerCache>,
+        timeout: u64,
+    ) -> Self {
         Self {
             state,
-            context,
+            connection,
             timeout,
         }
+    }
+
+    fn has_callback(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.evp_cb.is_some() || state.legacy_cb.is_some())
     }
 
     fn keys_and_callbacks(&self) -> Option<Keys> {
@@ -125,24 +145,44 @@ impl OpenSslTicketer {
         }
     }
 
-    fn wrap(&self, session: &[u8], now: u64) -> Vec<u8> {
-        let mut body = Vec::with_capacity(9 + self.context.len() + session.len());
-        body.extend_from_slice(&now.saturating_add(self.timeout).to_be_bytes());
-        body.push(self.context.len() as u8);
-        body.extend_from_slice(&self.context);
+    fn wrap(&self, session: &[u8], created: TimeBase, time_out: u64) -> Vec<u8> {
+        let context = self.connection.context();
+        let mut body = Vec::with_capacity(17 + context.len() + session.len());
+        body.extend_from_slice(&created.0.to_be_bytes());
+        body.extend_from_slice(&time_out.to_be_bytes());
+        body.push(context.len() as u8);
+        body.extend_from_slice(context);
         body.extend_from_slice(session);
         body
     }
 
     /// The session in `body`, if it is still valid and belongs to this context.
-    fn unwrap(&self, body: &[u8], now: u64) -> Option<Vec<u8>> {
-        let (expiry, rest) = body.split_first_chunk::<8>()?;
+    ///
+    /// `replace` is what a key callback says about replacing the ticket. Without one, OpenSSL
+    /// does that in TLS 1.3 only.
+    fn unwrap(&self, body: &[u8], now: u64, replace: Option<bool>) -> Option<Vec<u8>> {
+        let (created, rest) = body.split_first_chunk::<8>()?;
+        let (time_out, rest) = rest.split_first_chunk::<8>()?;
         let (&len, rest) = rest.split_first()?;
         if rest.len() < usize::from(len) {
             return None;
         }
         let (context, session) = rest.split_at(usize::from(len));
-        (now < u64::from_be_bytes(*expiry) && context == self.context).then(|| session.to_vec())
+        if context != self.connection.context()
+            || self.connection.refuses_offer()
+            || self.connection.lacks_client_certificate(session)
+        {
+            return None;
+        }
+        let (created, time_out) = (u64::from_be_bytes(*created), u64::from_be_bytes(*time_out));
+        if now >= created.saturating_add(time_out) {
+            self.connection.count_timeout();
+            return None;
+        }
+        let replace = replace.unwrap_or_else(|| !session::is_tls12_value(session));
+        self.connection
+            .renewing(TimeBase(created), time_out, !replace);
+        Some(session.to_vec())
     }
 }
 
@@ -167,15 +207,59 @@ impl ProducesTickets for OpenSslTicketer {
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        // A resumed connection would report a certificate that a callback let through as good.
+        // Without a session id context, we would only refuse the ticket later. OpenSSL before 4.1
+        // sends it all the same, and then the client's next connection fails.
+        if !self.connection.may_resume() || self.connection.lacks_context() {
+            return None;
+        }
+        self.connection.ticket_issued();
+        // rustls replaces the ticket whenever it resumes, and OpenSSL does not always. In TLS 1.2
+        // an empty one leaves the client with what it has.
+        if self.connection.keeps_ticket() {
+            return None;
+        }
+        // As OpenSSL, a TLS 1.3 session starts again with each ticket.
+        let (created, time_out) = match self.connection.renewal() {
+            Some(renewal) if session::is_tls12_value(plain) => renewal,
+            _ => (TimeBase(unix_time()?), self.timeout),
+        };
+
         // Not holding the lock while the application's callback runs.
         let keys = self.keys_and_callbacks()?;
-        unsafe { keys.seal(&self.wrap(plain, unix_time()?)) }
+        let mut body = self.wrap(plain, created, time_out);
+        let sealed = unsafe { keys.seal(&body) };
+        wipe(&mut body);
+        match sealed {
+            Ok(ticket) => Some(ticket),
+            Err(result) => {
+                if result < 0 {
+                    self.connection.fail(error::CALLBACK_FAILED);
+                }
+                None
+            }
+        }
     }
 
     fn decrypt(&self, ticket: &[u8]) -> Option<Vec<u8>> {
         let keys = self.keys_and_callbacks()?;
-        let body = unsafe { keys.open(ticket) }?;
-        self.unwrap(&body, unix_time()?)
+        let (mut body, result) = match unsafe { keys.open(ticket) } {
+            Ok(opened) => opened,
+            Err(result) => {
+                if result < 0 {
+                    self.connection.fail(error::INTERNAL_ERROR);
+                }
+                return None;
+            }
+        };
+        // A callback answers 2 to have the ticket replaced, see `unwrap`.
+        let replace = match self.has_callback() {
+            true => Some(result == 2),
+            false => None,
+        };
+        let session = self.unwrap(&body, unix_time()?, replace);
+        wipe(&mut body);
+        session
     }
 }
 
@@ -213,7 +297,8 @@ enum Keys {
 
 impl Keys {
     /// Set up the contexts to encrypt (writing `name` and `iv`) or to decrypt
-    /// (reading them). `None` if the ticket should not be issued or accepted.
+    /// (reading them), and return the callback's answer too. If the ticket should not be issued
+    /// or accepted, the error is that answer, or 0.
     ///
     /// # Safety
     /// `name` must point to 16 writable bytes and `iv` to 16 writable bytes.
@@ -223,62 +308,80 @@ impl Keys {
         iv: *mut u8,
         cipher: &CipherCtx,
         encrypt: bool,
-    ) -> Option<Mac> {
+    ) -> Result<(Mac, c_int), c_int> {
         match self {
-            Self::Fixed(keys) => {
-                let mac = Mac::hmac()?;
-                let Mac::Hmac(hctx) = mac else {
-                    return None;
-                };
-                if HMAC_Init_ex(
-                    hctx,
-                    keys[16..48].as_ptr() as *const c_void,
-                    32,
-                    EVP_sha256(),
-                    ptr::null_mut(),
-                ) != 1
-                {
-                    return None;
-                }
-                let key = keys[48..].as_ptr();
-                let ok = if encrypt {
-                    ptr::copy_nonoverlapping(keys.as_ptr(), name, KEY_NAME_LEN);
-                    RAND_bytes(iv, MAX_IV_LEN as c_int) == 1
-                        && EVP_EncryptInit_ex(cipher.0, EVP_aes_256_cbc(), ptr::null_mut(), key, iv)
-                            == 1
-                } else {
-                    core::slice::from_raw_parts(name, KEY_NAME_LEN) == &keys[..KEY_NAME_LEN]
-                        && EVP_DecryptInit_ex(cipher.0, EVP_aes_256_cbc(), ptr::null_mut(), key, iv)
-                            == 1
-                };
-                ok.then_some(mac)
-            }
-            // A result of 2 asks for a new ticket. TLS 1.3 sends new ones anyway, and
-            // rustls cannot renew a TLS 1.2 ticket.
+            Self::Fixed(keys) => Self::init_fixed(keys, name, iv, cipher, encrypt)
+                .map(|mac| (mac, 1))
+                .ok_or(0),
             Self::Legacy(cb) => {
-                let mac = Mac::hmac()?;
+                let mac = Mac::hmac().ok_or(0)?;
                 let Mac::Hmac(hctx) = mac else {
-                    return None;
+                    return Err(0);
                 };
                 let ssl = SslCallbackContext::ssl_ptr();
-                (cb(ssl, name, iv, cipher.0, hctx, c_int::from(encrypt)) > 0).then_some(mac)
+                let result = cb(ssl, name, iv, cipher.0, hctx, c_int::from(encrypt));
+                (result > 0).then_some((mac, result)).ok_or(result)
             }
             Self::Evp(cb) => {
-                let mac = Mac::evp()?;
+                let mac = Mac::evp().ok_or(0)?;
                 let Mac::Evp(hctx) = mac else {
-                    return None;
+                    return Err(0);
                 };
                 let ssl = SslCallbackContext::ssl_ptr();
-                (cb(ssl, name, iv, cipher.0, hctx, c_int::from(encrypt)) > 0).then_some(mac)
+                let result = cb(ssl, name, iv, cipher.0, hctx, c_int::from(encrypt));
+                (result > 0).then_some((mac, result)).ok_or(result)
             }
         }
     }
 
-    unsafe fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        let cipher = CipherCtx::new()?;
+    unsafe fn init_fixed(
+        keys: &[u8; TICKET_KEYS_LEN],
+        name: *mut u8,
+        iv: *mut u8,
+        cipher: &CipherCtx,
+        encrypt: bool,
+    ) -> Option<Mac> {
+        let mac = Mac::hmac()?;
+        let Mac::Hmac(hctx) = mac else {
+            return None;
+        };
+        if HMAC_Init_ex(
+            hctx,
+            keys[16..48].as_ptr() as *const c_void,
+            32,
+            EVP_sha256(),
+            ptr::null_mut(),
+        ) != 1
+        {
+            return None;
+        }
+        let key = keys[48..].as_ptr();
+        let ok = if encrypt {
+            ptr::copy_nonoverlapping(keys.as_ptr(), name, KEY_NAME_LEN);
+            RAND_bytes(iv, MAX_IV_LEN as c_int) == 1
+                && EVP_EncryptInit_ex(cipher.0, EVP_aes_256_cbc(), ptr::null_mut(), key, iv) == 1
+        } else {
+            core::slice::from_raw_parts(name, KEY_NAME_LEN) == &keys[..KEY_NAME_LEN]
+                && EVP_DecryptInit_ex(cipher.0, EVP_aes_256_cbc(), ptr::null_mut(), key, iv) == 1
+        };
+        ok.then_some(mac)
+    }
+
+    unsafe fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, c_int> {
+        let cipher = CipherCtx::new().ok_or(0)?;
         let mut name = [0u8; KEY_NAME_LEN];
         let mut iv = [0u8; MAX_IV_LEN];
-        let mut mac = self.init(name.as_mut_ptr(), iv.as_mut_ptr(), &cipher, true)?;
+        let (mac, _) = self.init(name.as_mut_ptr(), iv.as_mut_ptr(), &cipher, true)?;
+        Self::seal_with(plain, &cipher, mac, &name, &iv).ok_or(0)
+    }
+
+    unsafe fn seal_with(
+        plain: &[u8],
+        cipher: &CipherCtx,
+        mut mac: Mac,
+        name: &[u8; KEY_NAME_LEN],
+        iv: &[u8; MAX_IV_LEN],
+    ) -> Option<Vec<u8>> {
         let iv_len = cipher.iv_len()?;
 
         // room for one more block of padding
@@ -307,16 +410,22 @@ impl Keys {
         Some(ticket)
     }
 
-    unsafe fn open(&self, ticket: &[u8]) -> Option<Vec<u8>> {
+    unsafe fn open(&self, ticket: &[u8]) -> Result<(Vec<u8>, c_int), c_int> {
         // the callback may read a full key name and IV before we know the IV length
         if ticket.len() < KEY_NAME_LEN + MAX_IV_LEN {
-            return None;
+            return Err(0);
         }
-        let cipher = CipherCtx::new()?;
+        let cipher = CipherCtx::new().ok_or(0)?;
         let mut head = [0u8; KEY_NAME_LEN + MAX_IV_LEN];
         head.copy_from_slice(&ticket[..KEY_NAME_LEN + MAX_IV_LEN]);
         let (name, iv) = head.split_at_mut(KEY_NAME_LEN);
-        let mut mac = self.init(name.as_mut_ptr(), iv.as_mut_ptr(), &cipher, false)?;
+        let (mac, result) = self.init(name.as_mut_ptr(), iv.as_mut_ptr(), &cipher, false)?;
+        Self::open_with(ticket, &cipher, mac)
+            .map(|plain| (plain, result))
+            .ok_or(0)
+    }
+
+    unsafe fn open_with(ticket: &[u8], cipher: &CipherCtx, mut mac: Mac) -> Option<Vec<u8>> {
         let iv_len = cipher.iv_len()?;
 
         let mac_len = mac.len();
@@ -355,6 +464,14 @@ impl Keys {
         }
         plain.truncate(len as usize + final_len as usize);
         Some(plain)
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        if let Self::Fixed(keys) = self {
+            wipe(&mut keys[..]);
+        }
     }
 }
 
@@ -448,10 +565,19 @@ impl Drop for CipherCtx {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::cache::{ResumeSettings, SessionCaches};
+
+    fn connection(context: &[u8], verify_peer: bool) -> Arc<SingleServerCache> {
+        SessionCaches::with_size(1).get_server(ResumeSettings {
+            context: context.to_vec(),
+            verify_peer,
+            ..ResumeSettings::default()
+        })
+    }
 
     fn ticketer(context: &[u8], timeout: u64) -> OpenSslTicketer {
         let state = Arc::new(Mutex::new(TicketKeyState::new()));
-        OpenSslTicketer::new(state, context.to_vec(), timeout)
+        OpenSslTicketer::new(state, connection(context, false), timeout)
     }
 
     #[test]
@@ -476,10 +602,78 @@ mod tests {
     #[test]
     fn expiry_and_context_are_checked() {
         let t = ticketer(b"one", 300);
-        let body = t.wrap(b"a session", 1000);
-        assert_eq!(t.unwrap(&body, 1299).unwrap(), b"a session");
-        assert_eq!(t.unwrap(&body, 1300), None);
-        let other = OpenSslTicketer::new(t.state.clone(), b"two".to_vec(), 300);
+        let body = t.wrap(b"a session", TimeBase(1000), 300);
+        assert_eq!(t.unwrap(&body, 1299, None).unwrap(), b"a session");
+        assert_eq!(t.unwrap(&body, 1300, None), None);
+        let other = OpenSslTicketer::new(t.state.clone(), connection(b"two", false), 300);
         assert_eq!(other.decrypt(&t.encrypt(b"a session").unwrap()), None);
+        assert_eq!(other.connection.failure(), None);
+    }
+
+    #[test]
+    fn a_new_ticket_keeps_the_time_of_the_old_one() {
+        let first = ticketer(b"ctx", 300);
+        let now = unix_time().unwrap();
+        let body = first.wrap(b"a session", TimeBase(now - 200), 300);
+        let old = unsafe { first.keys_and_callbacks().unwrap().seal(&body) }.unwrap();
+
+        // This connection has a longer timeout, which must not apply to the old session.
+        let second = OpenSslTicketer::new(first.state.clone(), connection(b"ctx", false), 9000);
+        // the start of a TLS 1.2 session
+        let session = [0, 3, 3];
+        let body = first.wrap(&session, TimeBase(now - 200), 300);
+        let old_12 = unsafe { first.keys_and_callbacks().unwrap().seal(&body) }.unwrap();
+        assert_eq!(second.decrypt(&old_12).unwrap(), session);
+        // A TLS 1.2 ticket is only replaced if the key callback asks for that.
+        assert_eq!(second.encrypt(&session), None);
+        second.connection.renewing(TimeBase(now - 200), 300, false);
+        let new = second.encrypt(&session).unwrap();
+        let body = unsafe { second.keys_and_callbacks().unwrap().open(&new) }
+            .unwrap()
+            .0;
+        assert_eq!(body[..8], (now - 200).to_be_bytes());
+        assert_eq!(body[8..16], 300u64.to_be_bytes());
+        assert_eq!(second.unwrap(&body, now + 100, None), None);
+
+        // TLS 1.3 starts again.
+        assert_eq!(second.decrypt(&old).unwrap(), b"a session");
+        let new = second.encrypt(b"a session").unwrap();
+        let body = unsafe { second.keys_and_callbacks().unwrap().open(&new) }
+            .unwrap()
+            .0;
+        assert_ne!(body[..8], (now - 200).to_be_bytes());
+        assert_eq!(body[8..16], 9000u64.to_be_bytes());
+    }
+
+    #[test]
+    fn a_ticket_without_a_certificate_is_not_one_with() {
+        // the start of a TLS 1.2 session without, and with, a client certificate
+        let without = [0, 3, 3, 0, 0, 0, 0, 0];
+        let with = [0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 1, 9];
+        let issuing = ticketer(b"ctx", 300);
+        let strict = SessionCaches::with_size(1).get_server(ResumeSettings {
+            context: b"ctx".to_vec(),
+            verify_peer: true,
+            require_client_cert: true,
+            ..ResumeSettings::default()
+        });
+        let strict = OpenSslTicketer::new(issuing.state.clone(), strict, 300);
+        for (session, accepted) in [(&without[..], false), (&with[..], true)] {
+            let ticket = issuing.encrypt(session).unwrap();
+            assert_eq!(strict.decrypt(&ticket).is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn a_verifying_server_without_context_refuses() {
+        let issuing = ticketer(b"", 300);
+        let ticket = issuing.encrypt(b"a session").unwrap();
+        let strict = OpenSslTicketer::new(issuing.state.clone(), connection(b"", true), 300);
+        assert_eq!(strict.decrypt(&ticket), None);
+        assert_eq!(strict.connection.failure(), Some(277));
+        // nor does it send one
+        let strict = OpenSslTicketer::new(issuing.state.clone(), connection(b"", true), 300);
+        assert_eq!(strict.encrypt(b"a session"), None);
+        assert_eq!(strict.connection.failure(), None);
     }
 }

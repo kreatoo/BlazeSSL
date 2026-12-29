@@ -50,12 +50,50 @@ fn cipher_strings() {
     compare("cipher_strings");
 }
 
+#[test]
+#[ignore]
+fn client_session() {
+    compare("client_session");
+}
+
+#[test]
+#[ignore]
+fn server_session() {
+    compare("server_session");
+}
+
+/// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
+/// made for, and a late ticket stays with the connection that received it.
+#[test]
+#[ignore]
+fn client_session_names() {
+    // Its own name, so that the two tests do not build the same file.
+    let program = build("client_session", "client_session_names");
+    let expected = ["1.2", "1.3"].map(|version| {
+        // TLS 1.2 sends the certificate in its first flight, before the change of names, and has
+        // its ticket before the application gets to replace the session.
+        format!(
+            "names ({version})\n  host other.localhost: 0\n  host (none): 0\n  \
+             host localhost: 1\n  another expected name: 0, verify result 0\n  \
+             set during the handshake, not expected: 0\n  expected: 1\n  \
+             other flags: 0\n  an email: 0\n  after a late ticket: host {}\n",
+            if version == "1.2" {
+                "other.localhost"
+            } else {
+                "localhost"
+            }
+        )
+    });
+    let ours = library_path();
+    assert_eq!(output(&program, &["names"], &ours), expected.concat());
+}
+
 /// What ours deliberately answers differently, so there is nothing to compare with.
 #[test]
 #[ignore]
 fn extended_master_secret_is_not_claimed() {
     let program = build("selection", "selection-alone");
-    let ours = env::var("LD_LIBRARY_PATH").expect("set LD_LIBRARY_PATH to the built library");
+    let ours = library_path();
     let output = Command::new(program)
         .arg("ours")
         .env("LD_LIBRARY_PATH", ours)
@@ -88,14 +126,18 @@ fn build(name: &str, output_name: &str) -> String {
 /// Build `tests/{name}.c`, and run it with each library.
 fn compare(name: &str) {
     let program = build(name, name);
+    let ours = library_path();
+    assert_eq!(output(&program, &[], ""), output(&program, &[], &ours));
+}
 
-    let ours = env::var("LD_LIBRARY_PATH").expect("set LD_LIBRARY_PATH to the built library");
-    assert_eq!(output(&program, ""), output(&program, &ours));
+fn library_path() -> String {
+    env::var("LD_LIBRARY_PATH").expect("set LD_LIBRARY_PATH to the built library")
 }
 
 /// Run `program` with the given library directory first in the search path.
-fn output(program: &str, library_path: &str) -> String {
+fn output(program: &str, args: &[&str], library_path: &str) -> String {
     let output = Command::new(program)
+        .args(args)
         .env("LD_LIBRARY_PATH", library_path)
         .output()
         .unwrap();

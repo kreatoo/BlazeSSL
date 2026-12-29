@@ -34,12 +34,12 @@ Phase 0 is finished. Every row below is the output of `ci/test.sh` on x86-64.
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 57 of 57 | 28 of 28 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, openssl |
 
-Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Eight
+Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Eleven
 tests, in `tests/compare.rs`, are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
@@ -51,7 +51,7 @@ Phase 1:
 - [x] Group lists and signature algorithm lists
 - [x] The `SSL_ctrl` commands that programs use
 - [x] Protocol versions switched off through `SSL_set_options`
-- [ ] Client sessions: `SSL_get1_session` and `SSL_set_session`
+- [x] Client sessions: `SSL_get1_session` and `SSL_set_session`
 - [ ] First benchmark, and the choice of crypto library
 
 ## Design rules
@@ -76,6 +76,27 @@ These fail cleanly instead of working:
 - OpenSSL's own QUIC connection API
 
 Saved sessions and session tickets are not interchangeable with real OpenSSL.
+
+Smaller differences in sessions:
+
+- A client's session works only inside the process that made it, because rustls 0.23 cannot serialise it.
+  `i2d_SSL_SESSION` writes a name for a copy kept in memory, which `d2i_SSL_SESSION` accepts in the same process until
+  the session expires, or until 20480 later ones were encoded. `PEM_read_bio_SSL_SESSION` and its relatives are
+  refused, as is `SSL_SESSION_get_master_key`.
+- A server's encoded session has our own format, not OpenSSL's.
+- A client offers a session only for the host names, address, email and host flags that its certificate was checked
+  for. A ticket that arrives after `SSL_set_session` still belongs to the connection that received it.
+- A TLS 1.3 session can be used once. A second use makes a full handshake.
+- A server does not resume a session without a client certificate where one is now required. OpenSSL does, within one
+  session id context.
+- A TLS 1.2 ticket with the built-in keys or a key callback keeps its first lifetime, as in OpenSSL. A server's TLS 1.3
+  resumption with a key callback that answers 1 sends no new ticket, also as in OpenSSL; otherwise it sends as many as
+  after a full handshake, where OpenSSL sends one.
+- A server that verifies clients but has no session id context sends no tickets, as OpenSSL 4.1. Older releases send
+  them, and refuse them later.
+- The server's session cache holds as many sessions as its size says. OpenSSL holds one fewer.
+- There is no early data, no session callback for external pre-shared keys, and `SSL_CTX_sessions`,
+  `SSL_SESSION_print` and ticket application data are refused.
 
 Smaller differences in settings:
 

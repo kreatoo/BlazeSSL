@@ -89,7 +89,7 @@ mod tests {
     fn outputs_are_cleared() {
         let mut ticket = callback();
         let mut len = usize::MAX;
-        _SSL_SESSION_get0_ticket(
+        _SSL_SESSION_get0_ticket_appdata(
             ptr::null_mut(),
             ptr::addr_of_mut!(ticket).cast(),
             ptr::addr_of_mut!(len).cast(),
@@ -101,13 +101,13 @@ mod tests {
     #[test]
     fn four_byte_outputs_do_not_write_further() {
         let mut fields = [u32::MAX; 2];
-        _SSL_SESSION_get0_id_context(ptr::null_mut(), fields.as_mut_ptr().cast());
+        _SSL_get_async_status(ptr::null_mut(), fields.as_mut_ptr().cast());
         assert_eq!(fields, [0, u32::MAX]);
     }
 
     #[test]
     fn null_outputs_are_ignored() {
-        _SSL_SESSION_get0_ticket(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        _SSL_SESSION_get0_ticket_appdata(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
     }
 
     #[test]

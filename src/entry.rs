@@ -837,6 +837,7 @@ entry! {
             // This calls the application, which may still use the object.
             let ex_data = mem::take(&mut ssl.get_mut().ex_data);
             drop(ex_data);
+            crate::client_session::clear_bad_session(&ssl);
         }
     }
 }
@@ -2164,6 +2165,14 @@ entry_stub! {
 }
 
 entry_stub! {
+    pub fn _SSL_SESSION_get_master_key(
+        _sess: *const SSL_SESSION,
+        _out: *mut c_uchar,
+        _outlen: usize,
+    ) -> usize;
+}
+
+entry_stub! {
     pub fn _SSL_get_server_random(_ssl: *const SSL, _out: *mut c_uchar, _outlen: usize) -> usize;
 }
 
@@ -2427,11 +2436,23 @@ mod tests {
     }
 
     #[test]
+    fn test_SSL_SESSION_long_context_is_refused() {
+        for (len, accepted) in [(32, true), (33, false)] {
+            let time = crate::cache::TimeBase(123);
+            let sess = crate::SslSession::new(vec![1; 32], vec![2; 32], vec![3; len], time, 300);
+            assert_eq!(
+                crate::SslSession::decode(&sess.encode()).is_some(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
     fn test_SSL_SESSION_roundtrip() {
         let sess = crate::SslSession::new(
             vec![1; 32],
             vec![2; 32],
-            vec![3; 128],
+            vec![3; 32],
             crate::cache::TimeBase(123),
             300,
         );

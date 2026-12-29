@@ -50,6 +50,10 @@ impl SslCallbackContext {
 
 impl Drop for SslCallbackContext {
     fn drop(&mut self) {
+        // The connection has been put back, so sessions it received can be handed out.
+        if !std::thread::panicking() {
+            crate::client_session::deliver(Self::ssl_ptr());
+        }
         SSL_CALLBACK_CONTEXT.set(self.outer);
     }
 }
@@ -233,7 +237,9 @@ pub fn invoke_session_get_callback(
 
     let maybe_sess = ffi::clone_arc(sess_ptr);
 
-    if copy > 0 {
+    // With `copy` the application keeps its reference, and `maybe_sess` holds our own. Without
+    // it, the application gave us its reference.
+    if copy == 0 {
         _SSL_SESSION_free(sess_ptr);
     }
 

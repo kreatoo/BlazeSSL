@@ -1,0 +1,917 @@
+//! Sessions of a connection: what a client offers and receives, and the `SSL_SESSION` each side
+//! can ask for.
+//!
+//! # Resuming with rustls 0.23
+//!
+//! rustls hands the secrets for resumption to a `ClientSessionStore` as opaque values, and takes
+//! them back from it when it starts a connection. Each connection has its own store, which holds
+//! only the session the application gave to `SSL_set_session`, after `offerable` has checked that
+//! OpenSSL would offer it, and for the same names.
+//!
+//! rustls also refuses to resume unless the certificate verifier and client certificate resolver
+//! are the very objects that made the session. So all client connections share one of each, which
+//! look up the current connection and use its settings. That is safe because the store, not this
+//! check, decides what may be resumed.
+//!
+//! # Callbacks
+//!
+//! rustls calls the store from inside its processing, so the store only remembers what arrives.
+//! `deliver` turns it into sessions, and calls the application, when the connection has been put
+//! back and nothing is borrowed.
+//!
+//! # TLS 1.3 tickets
+//!
+//! rustls can use a ticket once. OpenSSL lets an application offer one several times, although
+//! it forgets it after a successful resumption if the client cache is on. Here the second use
+//! of a session makes a full handshake.
+
+use core::cell::RefCell;
+use core::ffi::{c_char, c_int, c_long, c_uint};
+use core::ptr;
+use std::ffi::{CStr, CString};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use openssl_sys::{OPENSSL_free, X509_VERIFY_PARAM};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{
+    ClientSessionStore, ResolvesClientCert, Resumption, Tls12ClientSessionValue, Tls12Resumption,
+    Tls13ClientSessionValue,
+};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, NamedGroup, SignatureScheme};
+
+use crate::cache::{self, SessionStats, TimeBase};
+use crate::callbacks::{self, SslCallbackContext};
+use crate::entry::{SSL, SSL_SESSION};
+use crate::error::Error;
+use crate::ffi::clone_arc;
+use crate::not_thread_safe::{NotThreadSafe, Shared};
+use crate::session::{self, ClientValue, Names, ValueFields, TLS1_2, TLS1_3};
+use crate::sign::SigningPolicy;
+use crate::verifier::Verifier;
+use crate::{
+    ctrl_support, ConnState, ContextRef, Ssl, SslCipher, SslSession,
+    SSL_OP_CIPHER_SERVER_PREFERENCE, SSL_OP_NO_TICKET,
+};
+
+type Session = Arc<Shared<SslSession>>;
+
+/// The session fields of an `SSL`.
+#[derive(Default)]
+pub struct SslSessionState {
+    /// `SSL_set_session_id_context`.
+    pub sid_ctx: Vec<u8>,
+    /// What `SSL_get_session` returns.
+    pub current: Option<Session>,
+    /// Replaced sessions that are waiting to be dropped where that may call the application.
+    retired: Vec<Session>,
+    client: Option<ClientState>,
+    /// Whether the completion of the handshake has been dealt with.
+    completed: bool,
+}
+
+impl SslSessionState {
+    pub fn new(sid_ctx: Vec<u8>) -> Self {
+        Self {
+            sid_ctx,
+            ..Self::default()
+        }
+    }
+
+    fn set_current(&mut self, session: Option<Session>) {
+        if let Some(old) = std::mem::replace(&mut self.current, session) {
+            self.retired.push(old);
+        }
+    }
+}
+
+struct ClientState {
+    /// What the store received.
+    received: Arc<Received>,
+    /// The session that was offered.
+    offered: Option<Session>,
+    /// This connection's own session, once the handshake has finished. New tickets belong to it,
+    /// whatever the application has given to `SSL_set_session` since.
+    own: Option<Session>,
+    /// The names at the time of the `ClientHello`.
+    names: Names,
+}
+
+#[derive(Default)]
+struct Received {
+    tls12: Mutex<Option<Tls12ClientSessionValue>>,
+    tls13: Mutex<Vec<Tls13ClientSessionValue>>,
+    /// The names the certificate was checked for, which may have changed since the `ClientHello`.
+    verified: Mutex<Option<Names>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// The session store of one connection.
+struct Store {
+    offer: Mutex<Option<ClientValue>>,
+    received: Arc<Received>,
+}
+
+impl core::fmt::Debug for Store {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Store")
+    }
+}
+
+impl ClientSessionStore for Store {
+    fn set_kx_hint(&self, _: ServerName<'static>, _: NamedGroup) {}
+
+    fn kx_hint(&self, _: &ServerName<'_>) -> Option<NamedGroup> {
+        None
+    }
+
+    fn set_tls12_session(&self, _: ServerName<'static>, value: Tls12ClientSessionValue) {
+        *lock(&self.received.tls12) = Some(value);
+    }
+
+    fn tls12_session(&self, _: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        match &*lock(&self.offer) {
+            Some(ClientValue::Tls12(value)) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn remove_tls12_session(&self, _: &ServerName<'static>) {
+        let mut offer = lock(&self.offer);
+        if matches!(*offer, Some(ClientValue::Tls12(_))) {
+            *offer = None;
+        }
+    }
+
+    fn insert_tls13_ticket(&self, _: ServerName<'static>, value: Tls13ClientSessionValue) {
+        lock(&self.received.tls13).push(value);
+    }
+
+    fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
+        match &*lock(&self.offer) {
+            Some(ClientValue::Tls13(slot)) => lock(slot).take(),
+            _ => None,
+        }
+    }
+}
+
+/// The `SSL` whose connection rustls is working on.
+fn working_ssl() -> Result<Arc<NotThreadSafe<Ssl>>, rustls::Error> {
+    clone_arc::<SSL>(SslCallbackContext::ssl_ptr())
+        .ok_or_else(|| rustls::Error::General("no SSL to verify for".to_string()))
+}
+
+thread_local! {
+    static NEW_CONNECTION_SCHEMES: RefCell<Option<Vec<SignatureScheme>>> = const { RefCell::new(None) };
+}
+
+/// Make a connection that offers these signature schemes, see `CurrentVerifier`.
+pub(crate) fn offering<T>(schemes: Vec<SignatureScheme>, make: impl FnOnce() -> T) -> T {
+    let outer = NEW_CONNECTION_SCHEMES.with(|cell| cell.replace(Some(schemes)));
+    let made = make();
+    NEW_CONNECTION_SCHEMES.with(|cell| cell.replace(outer));
+    made
+}
+
+/// Checks a server certificate with the settings of the current connection.
+#[derive(Debug)]
+struct CurrentVerifier;
+
+impl CurrentVerifier {
+    fn get() -> Result<Arc<Verifier>, rustls::Error> {
+        let ssl = working_ssl()?;
+        let inner = ssl.get();
+        Ok(inner.verifier(inner.client_crypto_provider()))
+    }
+}
+
+impl ServerCertVerifier for CurrentVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        record_verified_names()?;
+        Self::get()?.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ServerCertVerifier::verify_tls12_signature(&*Self::get()?, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        ServerCertVerifier::verify_tls13_signature(&*Self::get()?, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        // The first `ClientHello` is made while the `SSL` is borrowed.
+        if let Some(schemes) = NEW_CONNECTION_SCHEMES.with(|cell| cell.borrow().clone()) {
+            return schemes;
+        }
+        match Self::get() {
+            Ok(verifier) => ServerCertVerifier::supported_verify_schemes(&*verifier),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Remember what the certificate of the current connection is about to be checked for.
+fn record_verified_names() -> Result<(), rustls::Error> {
+    let ssl = working_ssl()?;
+    let inner = ssl.get();
+    if let Some(client) = &inner.session_state.client {
+        let names = expected_names(inner.verify_param.pointer(), client.names.sni.clone());
+        *lock(&client.received.verified) = Some(names);
+    }
+    Ok(())
+}
+
+/// Picks the client certificate of the current connection.
+#[derive(Debug)]
+struct CurrentResolver;
+
+impl ResolvesClientCert for CurrentResolver {
+    fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let ssl = working_ssl().ok()?;
+        let resolver = {
+            let inner = ssl.get();
+            let extra_chain = inner
+                .ctx
+                .get()
+                .extra_chain_certs
+                .as_ref()
+                .map(|certs| certs.to_rustls())
+                .unwrap_or_default();
+            let mut policy = SigningPolicy::new(
+                inner
+                    .client_sigalgs
+                    .clone()
+                    .or_else(|| inner.sigalgs.clone()),
+                inner.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
+                inner.local_sig.clone(),
+            );
+            let method_versions = inner.ctx.get().method.client_versions;
+            policy.version = inner
+                .versions
+                .reduce_versions(method_versions, inner.raw_options)
+                .ok()
+                .and_then(|versions| match versions[..] {
+                    [only] => Some(only.version),
+                    _ => None,
+                });
+            policy.chain_store = inner.auto_chain_store();
+            inner.auth_keys.client_resolver_with(&extra_chain, policy)?
+        };
+        resolver.resolve(root_hint_subjects, sigschemes)
+    }
+
+    /// Asked for while the `SSL` is borrowed. Saying yes only makes rustls keep the handshake
+    /// messages in case it has to sign them.
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+fn identity() -> (Arc<dyn ServerCertVerifier>, Arc<dyn ResolvesClientCert>) {
+    type Identity = (Arc<dyn ServerCertVerifier>, Arc<dyn ResolvesClientCert>);
+    static IDENTITY: OnceLock<Identity> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| (Arc::new(CurrentVerifier), Arc::new(CurrentResolver)))
+        .clone()
+}
+
+/// The names that `param` checks certificates for.
+fn expected_names(param: *mut X509_VERIFY_PARAM, sni: Option<String>) -> Names {
+    let mut names = Names {
+        sni,
+        ..Names::default()
+    };
+    unsafe {
+        // Asking for what is not there can raise an error.
+        ERR_set_mark();
+        for index in 0.. {
+            let host = X509_VERIFY_PARAM_get0_host(param, index);
+            if host.is_null() {
+                break;
+            }
+            names
+                .expected
+                .push(CStr::from_ptr(host).to_bytes().to_vec());
+        }
+        let ip = X509_VERIFY_PARAM_get1_ip_asc(param);
+        if !ip.is_null() {
+            names.expected.push(CStr::from_ptr(ip).to_bytes().to_vec());
+            OPENSSL_free(ip.cast());
+        }
+        let email = X509_VERIFY_PARAM_get0_email(param);
+        if !email.is_null() {
+            names.email = Some(CStr::from_ptr(email).to_bytes().to_vec());
+        }
+        names.host_flags = X509_VERIFY_PARAM_get_hostflags(param);
+        ERR_pop_to_mark();
+    }
+    names
+}
+
+extern "C" {
+    fn ERR_set_mark() -> c_int;
+    fn ERR_pop_to_mark() -> c_int;
+    fn X509_VERIFY_PARAM_get0_host(param: *mut X509_VERIFY_PARAM, index: c_int) -> *mut c_char;
+    fn X509_VERIFY_PARAM_get1_ip_asc(param: *mut X509_VERIFY_PARAM) -> *mut c_char;
+    fn X509_VERIFY_PARAM_get0_email(param: *mut X509_VERIFY_PARAM) -> *mut c_char;
+    fn X509_VERIFY_PARAM_get_hostflags(param: *const X509_VERIFY_PARAM) -> c_uint;
+}
+
+/// What to offer of `session` on a connection, if anything.
+///
+/// This is what `tls_construct_client_hello` checks, and two things it leaves to later or to the
+/// server: the session id context, and that the names are the ones the session was made for,
+/// because a resumed connection does not check the certificate again.
+fn offerable(
+    session: &SslSession,
+    context: &[u8],
+    names: &Names,
+    versions: &[c_int],
+) -> Option<ClientValue> {
+    let value = session.extra.client.as_ref()?;
+    let ok = session.is_resumable()
+        && session.context == context
+        && session.extra.names == *names
+        && session.extra.version == value.version()
+        && versions.contains(&value.version());
+    ok.then(|| value.clone())
+}
+
+/// The rustls configuration of a new client connection, with its session store.
+///
+/// This runs while the `SSL` is borrowed, so it must not call the application.
+pub(crate) fn client_config(
+    ssl: &mut Ssl,
+) -> Result<(Arc<ClientConfig>, ServerName<'static>, Vec<SignatureScheme>), Error> {
+    // if absent, use a dummy IP address which disables SNI.
+    let server_name = match &ssl.sni_server_name {
+        Some(name) => name.clone(),
+        None => ServerName::try_from("0.0.0.0").unwrap(),
+    };
+
+    let (method_versions, timeout, stats) = {
+        let ctx = ssl.session_ctx.get();
+        (
+            ssl.ctx.get().method.client_versions,
+            ctx.caches.get_timeout(),
+            ctx.caches.stats(),
+        )
+    };
+    let versions = ssl
+        .versions
+        .reduce_versions(method_versions, ssl.raw_options)?;
+    let provider = ssl.client_crypto_provider();
+    let schemes = ServerCertVerifier::supported_verify_schemes(&*ssl.verifier(provider.clone()));
+    let (verifier, resolver) = identity();
+
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .map_err(Error::from_rustls)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_cert_resolver(resolver);
+    config.kx_selector = ctrl_support::key_share_selector(&ssl.group_shares);
+    config.max_fragment_size = ssl.record_size_limit();
+    config.alpn_protocols.clone_from(&ssl.alpn);
+
+    let names = expected_names(
+        ssl.verify_param.pointer(),
+        match &ssl.sni_server_name {
+            Some(ServerName::DnsName(name)) => Some(name.as_ref().to_string()),
+            _ => None,
+        },
+    );
+    let version_numbers: Vec<c_int> = versions
+        .iter()
+        .map(|v| u16::from(v.version).into())
+        .collect();
+    let offer = ssl.session_state.current.as_ref().and_then(|session| {
+        offerable(
+            &session.get(),
+            &ssl.session_state.sid_ctx,
+            &names,
+            &version_numbers,
+        )
+    });
+
+    let offered = match offer {
+        Some(_) => ssl.session_state.current.clone(),
+        None => {
+            let fresh = fresh_session(ssl.session_state.sid_ctx.clone(), timeout, &names);
+            ssl.session_state.set_current(Some(fresh));
+            None
+        }
+    };
+
+    let received = Arc::<Received>::default();
+    let store = Store {
+        offer: Mutex::new(offer),
+        received: received.clone(),
+    };
+    config.resumption = Resumption::store(Arc::new(store));
+    if ssl.raw_options & SSL_OP_NO_TICKET != 0 {
+        config.resumption = config
+            .resumption
+            .tls12_resumption(Tls12Resumption::SessionIdOnly);
+    }
+
+    let previous = ssl.session_state.client.replace(ClientState {
+        received,
+        offered,
+        own: None,
+        names,
+    });
+    if let Some(previous) = previous {
+        let sessions = previous.offered.into_iter().chain(previous.own);
+        ssl.session_state.retired.extend(sessions);
+    }
+    ssl.session_state.completed = false;
+    SessionStats::count(&stats.connect);
+
+    Ok((Arc::new(config), server_name, schemes))
+}
+
+fn timeout_or_default(timeout: u64) -> u64 {
+    match timeout {
+        0 => cache::DEFAULT_TIMEOUT,
+        timeout => timeout,
+    }
+}
+
+/// The session of a handshake that is under way, which cannot be resumed yet.
+fn fresh_session(context: Vec<u8>, timeout: u64, names: &Names) -> Session {
+    let mut session = SslSession::empty(context, timeout_or_default(timeout));
+    session.extra.is_client = true;
+    session.extra.fresh = true;
+    session.extra.names = names.clone();
+    session::shared(session)
+}
+
+/// What is known about a connection whose handshake has finished.
+struct Facts {
+    version: c_int,
+    cipher: *const SslCipher,
+    alpn: Vec<u8>,
+    certificates: Vec<Vec<u8>>,
+    verify_result: c_long,
+}
+
+impl Facts {
+    fn describe(&self, session: &mut SslSession, peer_is_client: bool) {
+        let extra = &mut session.extra;
+        extra.version = self.version;
+        extra.cipher = self.cipher;
+        extra.alpn.clone_from(&self.alpn);
+        extra.verify_result = self.verify_result;
+        session.set_peer(&self.certificates, peer_is_client);
+    }
+}
+
+/// Something the connection has for `deliver` to do.
+struct News {
+    ctx: ContextRef,
+    /// Set the first time the handshake is seen to have finished.
+    completed: bool,
+    resumed: bool,
+    facts: Facts,
+    side: Side,
+}
+
+// It only lives until `deliver` has read it.
+#[allow(clippy::large_enum_variant)]
+enum Side {
+    Client {
+        tls12: Option<Tls12ClientSessionValue>,
+        tickets: Vec<Tls13ClientSessionValue>,
+        offered: Option<Session>,
+        names: Names,
+    },
+    Server {
+        cached: Option<Session>,
+        /// Creation time and timeout of a TLS 1.2 session resumed from a ticket.
+        renewal: Option<(TimeBase, u64)>,
+        server_name: Option<CString>,
+    },
+}
+
+impl Ssl {
+    fn take_session_news(&mut self) -> Option<News> {
+        let (conn, cache) = match &self.conn {
+            ConnState::Client(conn) => (conn, None),
+            ConnState::Server(conn, cache) => (conn, Some(cache)),
+            _ => return None,
+        };
+        let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
+        let completed = !conn.is_handshaking() && !self.session_state.completed;
+
+        let side = match (&self.session_state.client, self.is_server()) {
+            (_, true) if completed => Side::Server {
+                cached: cache.and_then(|cache| cache.session(resumed)),
+                renewal: cache.and_then(|cache| cache.renewal()),
+                server_name: self.server_name.clone(),
+            },
+            (Some(client), false) => {
+                // A TLS 1.2 value arrives just before the handshake finishes.
+                let tls12 = match conn.is_handshaking() {
+                    true => None,
+                    false => lock(&client.received.tls12).take(),
+                };
+                let tickets = std::mem::take(&mut *lock(&client.received.tls13));
+                // A resumed connection keeps the names of the session it resumed.
+                let names = lock(&client.received.verified)
+                    .clone()
+                    .unwrap_or_else(|| client.names.clone());
+                if !completed && tls12.is_none() && tickets.is_empty() {
+                    return None;
+                }
+                Side::Client {
+                    tls12,
+                    tickets,
+                    offered: client.offered.clone(),
+                    names,
+                }
+            }
+            _ => return None,
+        };
+
+        let facts = Facts {
+            version: conn
+                .protocol_version()
+                .map(|v| u16::from(v).into())
+                .unwrap_or_default(),
+            cipher: conn
+                .negotiated_cipher_suite()
+                .and_then(|suite| SslCipher::find_by_id(suite.suite()))
+                .map(|cipher| cipher as *const SslCipher)
+                .unwrap_or_else(ptr::null),
+            alpn: conn.alpn_protocol().map(<[u8]>::to_vec).unwrap_or_default(),
+            certificates: conn
+                .peer_certificates()
+                .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
+                .unwrap_or_default(),
+            verify_result: self.verify_state.result(),
+        };
+        self.session_state.completed |= completed;
+
+        Some(News {
+            ctx: self.session_ctx.clone(),
+            completed,
+            resumed,
+            facts,
+            side,
+        })
+    }
+}
+
+/// Make sessions of what the connection has received, and tell the application.
+///
+/// This is called after anything that may have run rustls, when nothing is borrowed.
+pub(crate) fn deliver(ssl_ptr: *mut SSL) {
+    let Some(ssl) = clone_arc::<SSL>(ssl_ptr) else {
+        return;
+    };
+    let (retired, news) = {
+        let mut inner = ssl.get_mut();
+        let news = inner.take_session_news();
+        (std::mem::take(&mut inner.session_state.retired), news)
+    };
+    drop(retired);
+
+    match news {
+        Some(
+            news @ News {
+                side: Side::Client { .. },
+                ..
+            },
+        ) => client_news(&ssl, news),
+        Some(news) => server_news(&ssl, news),
+        None => {}
+    }
+}
+
+fn set_current(ssl: &NotThreadSafe<Ssl>, session: Session) {
+    let retired = {
+        let mut inner = ssl.get_mut();
+        inner.session_state.set_current(Some(session));
+        std::mem::take(&mut inner.session_state.retired)
+    };
+    drop(retired);
+}
+
+fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
+    let Side::Client {
+        tls12,
+        tickets,
+        offered,
+        names,
+    } = news.side
+    else {
+        return;
+    };
+    let (mode, storage, new_callback, stats, timeout) = {
+        let ctx = news.ctx.get();
+        (
+            ctx.caches.mode(),
+            ctx.caches.server_storage(),
+            ctx.caches.new_callback(),
+            ctx.caches.stats(),
+            ctx.caches.get_timeout(),
+        )
+    };
+    let client_cache = mode & cache::CACHE_MODE_CLIENT != 0;
+    // `ssl_update_cache`
+    let publish = |session: Session| {
+        {
+            let inner = session.get();
+            if !client_cache || inner.id.is_empty() || inner.extra.not_resumable {
+                return;
+            }
+        }
+        if mode & cache::CACHE_MODE_NO_INTERNAL_STORE == 0 {
+            storage.add(session.clone());
+        }
+        if new_callback.is_some() && session::ensure_ex_data(&session) {
+            callbacks::invoke_session_new_callback(new_callback, session);
+        }
+    };
+    let own = || {
+        let inner = ssl.get();
+        inner.session_state.client.as_ref()?.own.clone()
+    };
+    let set_own = |session: &Session| {
+        let previous = {
+            let mut inner = ssl.get_mut();
+            let client = inner.session_state.client.as_mut();
+            client.and_then(|client| client.own.replace(session.clone()))
+        };
+        drop(previous);
+    };
+    let current = || ssl.get().session_state.current.clone();
+
+    if news.completed {
+        SessionStats::count(&stats.connect_good);
+        if news.resumed {
+            SessionStats::count(&stats.hits);
+            if let Some(offered) = &offered {
+                set_own(offered);
+            }
+            match offered {
+                // OpenSSL encourages using a ticket once.
+                Some(offered) if news.facts.version == TLS1_3 && client_cache => {
+                    storage.remove(&offered);
+                }
+                // The server may have sent a new ticket.
+                Some(offered) if news.facts.version == TLS1_2 => {
+                    if let Some(value) = tls12 {
+                        let fields = ValueFields::read(&value);
+                        let renewed = fields.ticket != offered.get().extra.ticket;
+                        if renewed && !fields.ticket.is_empty() {
+                            if let Some(copy) = session::duplicate(&offered) {
+                                {
+                                    let mut inner = copy.get_mut();
+                                    fill_tls12(&mut inner, value, fields);
+                                }
+                                set_own(&copy);
+                                set_current(ssl, copy);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            if offered.is_some_and(|session| !session.get().id.is_empty()) {
+                SessionStats::count(&stats.misses);
+            }
+            // Keep the object the application may have seen during the handshake, unless that
+            // is the one we offered and the server declined.
+            let session = match current().filter(|session| session.get().extra.fresh) {
+                Some(session) => session,
+                None => {
+                    let context = ssl.get().session_state.sid_ctx.clone();
+                    let session = fresh_session(context, timeout, &names);
+                    set_current(ssl, session.clone());
+                    session
+                }
+            };
+            {
+                let mut inner = session.get_mut();
+                news.facts.describe(&mut inner, false);
+                inner.extra.fresh = false;
+                inner.extra.names.clone_from(&names);
+                inner.extra.hostname = names
+                    .sni
+                    .as_ref()
+                    .and_then(|name| CString::new(name.as_str()).ok());
+                if let Some(value) = tls12 {
+                    let fields = ValueFields::read(&value);
+                    fill_tls12(&mut inner, value, fields);
+                }
+            }
+            set_own(&session);
+            if news.facts.version == TLS1_2 {
+                publish(session);
+            }
+        }
+    }
+
+    for value in tickets {
+        let Some(session) = own().and_then(|session| session::duplicate(&session)) else {
+            return;
+        };
+        let fields = ValueFields::read(&value);
+        {
+            let mut inner = session.get_mut();
+            inner.id = session::sha256(&fields.ticket);
+            inner.creation_time = TimeBase::now();
+            let extra = &mut inner.extra;
+            extra.not_resumable = false;
+            extra.fresh = false;
+            extra.ticket = fields.ticket;
+            extra.ticket_lifetime_hint = fields.lifetime_secs.into();
+            extra.max_early_data = value.max_early_data_size();
+            extra.client = Some(ClientValue::Tls13(Arc::new(Mutex::new(Some(value)))));
+        }
+        set_own(&session);
+        set_current(ssl, session.clone());
+        publish(session);
+    }
+}
+
+fn fill_tls12(session: &mut SslSession, value: Tls12ClientSessionValue, fields: ValueFields) {
+    // OpenSSL names a session with a ticket after the ticket.
+    session.id = match fields.ticket.is_empty() {
+        true => fields.session_id,
+        false => session::sha256(&fields.ticket),
+    };
+    session.extra.ticket_lifetime_hint = match fields.ticket.is_empty() {
+        true => 0,
+        false => fields.lifetime_secs.into(),
+    };
+    session.extra.ticket = fields.ticket;
+    session.extra.client = Some(ClientValue::Tls12(value));
+}
+
+fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
+    let Side::Server {
+        cached,
+        renewal,
+        server_name,
+    } = news.side
+    else {
+        return;
+    };
+    let (stats, timeout, has_servername_callback) = {
+        let ctx = news.ctx.get();
+        (
+            ctx.caches.stats(),
+            ctx.caches.get_timeout(),
+            ctx.servername_callback.cb.is_some(),
+        )
+    };
+    SessionStats::count(&stats.accept_good);
+    if news.resumed {
+        SessionStats::count(&stats.hits);
+    }
+
+    let session = cached.unwrap_or_else(|| {
+        // A ticket, or a cache that is switched off: the session is only this connection's.
+        let context = ssl.get().session_state.sid_ctx.clone();
+        let mut session = SslSession::empty(context, timeout_or_default(timeout));
+        if let Some((created, time_out)) = renewal.filter(|_| news.facts.version == TLS1_2) {
+            session.creation_time = created;
+            session.time_out = time_out;
+        }
+        // As OpenSSL, which gives TLS 1.3 sessions an id but not TLS 1.2 ones with a ticket.
+        if news.facts.version == TLS1_3 {
+            let mut id = vec![0; 32];
+            if unsafe { openssl_sys::RAND_bytes(id.as_mut_ptr(), 32) } == 1 {
+                session.id = id;
+            }
+        }
+        session::shared(session)
+    });
+    {
+        let mut inner = session.get_mut();
+        // A resumed session keeps what it was made with.
+        if inner.extra.version == 0 {
+            news.facts.describe(&mut inner, true);
+            // OpenSSL keeps the name if the application accepted it.
+            if has_servername_callback {
+                inner.extra.hostname = server_name;
+            }
+        }
+    }
+    set_current(ssl, session);
+}
+
+/// `SSL_get_session`.
+pub(crate) fn current_session(ssl: &NotThreadSafe<Ssl>) -> Option<Session> {
+    let session = ssl.get().session_state.current.clone()?;
+    session::ensure_ex_data(&session);
+    Some(session)
+}
+
+/// `ssl_clear_bad_session`: OpenSSL gives up a session whose connection was dropped without
+/// being shut down.
+pub(crate) fn clear_bad_session(ssl: &NotThreadSafe<Ssl>) {
+    let (session, storage) = {
+        let inner = ssl.get();
+        let finished = inner.conn().is_some_and(|conn| !conn.is_handshaking());
+        if !finished || inner.shutdown_flags.is_sent() {
+            return;
+        }
+        let Some(session) = inner.session_state.current.clone() else {
+            return;
+        };
+        let storage = inner.ctx.get().caches.server_storage();
+        (session, storage)
+    };
+    storage.remove(&session);
+}
+
+/// `SSL_set_session`.
+pub(crate) fn set_session(ssl: &NotThreadSafe<Ssl>, session: Option<Session>) {
+    clear_bad_session(ssl);
+    let retired = {
+        let mut inner = ssl.get_mut();
+        if let Some(session) = &session {
+            let result = session.get().extra.verify_result;
+            inner.verify_state.set_result(result);
+        }
+        inner.session_state.set_current(session);
+        std::mem::take(&mut inner.session_state.retired)
+    };
+    drop(retired);
+}
+
+/// Returns the pointer of `session` without giving up a reference.
+pub(crate) fn borrow(session: &Option<Session>) -> *mut SSL_SESSION {
+    session
+        .as_ref()
+        .map(|session| Arc::as_ptr(session) as *mut SSL_SESSION)
+        .unwrap_or_else(ptr::null_mut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(sni: &str) -> Names {
+        Names {
+            sni: Some(sni.to_string()),
+            ..Names::default()
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_value_is_not_offered() {
+        let mut session = SslSession::empty(vec![], 300);
+        session.id = vec![1; 32];
+        assert!(session.is_resumable());
+        assert!(offerable(&session, &[], &names("a"), &[TLS1_2, TLS1_3]).is_none());
+    }
+
+    #[test]
+    fn a_spent_ticket_is_not_resumable() {
+        let mut session = SslSession::empty(vec![], 300);
+        session.id = vec![1; 32];
+        session.extra.version = TLS1_3;
+        session.extra.names = names("a");
+        session.extra.client = Some(ClientValue::Tls13(Arc::default()));
+        assert!(!session.is_resumable());
+        assert!(offerable(&session, &[], &names("a"), &[TLS1_3]).is_none());
+    }
+
+    #[test]
+    fn identity_is_shared() {
+        let (first, second) = (identity(), identity());
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        assert!(Arc::ptr_eq(&first.1, &second.1));
+    }
+}

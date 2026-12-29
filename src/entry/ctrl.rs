@@ -1,5 +1,7 @@
 //! `SSL_ctrl` and its relatives, which many macros in `ssl.h` and `tls1.h` expand to.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::ctrl_support::{self, ParsedGroups};
 use crate::ticket::{TicketKeyCb, TICKET_KEYS_LEN};
@@ -374,15 +376,29 @@ entry! {
             SSL_CTRL_SESS_NUMBER => ctx.get().caches.number() as c_long,
             SSL_CTRL_SESS_CONNECT
             | SSL_CTRL_SESS_CONNECT_GOOD
-            | SSL_CTRL_SESS_CONNECT_RENEGOTIATE
             | SSL_CTRL_SESS_ACCEPT
             | SSL_CTRL_SESS_ACCEPT_GOOD
-            | SSL_CTRL_SESS_ACCEPT_RENEGOTIATE
             | SSL_CTRL_SESS_HIT
             | SSL_CTRL_SESS_CB_HIT
             | SSL_CTRL_SESS_MISSES
             | SSL_CTRL_SESS_TIMEOUTS
-            | SSL_CTRL_SESS_CACHE_FULL => 0,
+            | SSL_CTRL_SESS_CACHE_FULL => {
+                let stats = ctx.get().caches.stats();
+                let counter = match cmd {
+                    SSL_CTRL_SESS_CONNECT => &stats.connect,
+                    SSL_CTRL_SESS_CONNECT_GOOD => &stats.connect_good,
+                    SSL_CTRL_SESS_ACCEPT => &stats.accept,
+                    SSL_CTRL_SESS_ACCEPT_GOOD => &stats.accept_good,
+                    SSL_CTRL_SESS_HIT => &stats.hits,
+                    SSL_CTRL_SESS_CB_HIT => &stats.cb_hits,
+                    SSL_CTRL_SESS_MISSES => &stats.misses,
+                    SSL_CTRL_SESS_TIMEOUTS => &stats.timeouts,
+                    _ => &stats.cache_full,
+                };
+                counter.load(Ordering::Relaxed) as c_long
+            }
+            // rustls does not renegotiate.
+            SSL_CTRL_SESS_CONNECT_RENEGOTIATE | SSL_CTRL_SESS_ACCEPT_RENEGOTIATE => 0,
             SSL_CTRL_MODE => {
                 let mut c = ctx.get_mut();
                 mode_set(&mut c.modes, larg)
