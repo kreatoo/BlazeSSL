@@ -1,0 +1,104 @@
+# What an unimplemented libssl function does when it is called.
+#
+# NAME VALUE [out=ARGS] [refuse=ctx|ssl[:i]]  # reason
+#
+# Every unimplemented function pushes a "not supported" error and returns 0 or NULL unless it is
+# listed here. Covers the names exported by OpenSSL 3.6.5 and 4.1.1 (647 in total).
+#
+# VALUE   what the caller sees as failure, when that is not 0 or NULL
+# out     arguments (counted from 1) that callers may read even after a failure; they are set to
+#         zero. p is 8 bytes (pointer, size_t, uint64_t), i is 4 bytes (int, unsigned int).
+# refuse  a security setting whose function returns void, so ignoring it would leave the program
+#         less protected than it believes. While argument 2 is not NULL (or not 0, for a 4 byte
+#         integer marked :i), every handshake on the SSL_CTX or SSL in argument 1 fails.
+
+# Failure values
+DTLSv1_listen -1  # doc/man3/DTLSv1_listen.pod: 0 is non-fatal retry, <0 fatal error; ssl/d1_lib.c returns -1 on failure
+SSL_COMP_add_compression_method 1  # doc/man3/SSL_COMP_add_compression_method.pod: returns 0 on success, 1 on failure
+SSL_COMP_get_id -1  # doc/man3/SSL_COMP_add_compression_method.pod: returns -1 on error; ssl/ssl_ciph.c returns -1 without COMP
+SSL_CONF_cmd_argv -1  # doc/man3/SSL_CONF_cmd_argv.pod: 0/1/2 args processed on success, negative on error; ssl/ssl_conf.c returns -1 for fatal error
+SSL_CTX_set_tlsext_use_srtp 1  # doc/man3/SSL_CTX_set_tlsext_use_srtp.pod: returns 0 on success or 1 on error
+SSL_dane_tlsa_add -1  # doc/man3/SSL_CTX_dane_enable.pod: 0 means this TLSA record is unusable, which callers may skip; negative is a library failure
+SSL_ech_get1_status -103 out=2p,3p  # include/openssl/ech.h: SSL_ECH_STATUS_NOT_CONFIGURED; 0 would report a failed ECH attempt
+SSL_get0_dane_authority -1 out=2p,3p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
+SSL_get0_dane_tlsa -1 out=5p,6p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
+SSL_get_blocking_mode -1  # doc/man3/SSL_set_blocking_mode.pod: returns -1 on unsupported SSL object; ssl/ssl_lib.c returns -1 for non-QUIC
+SSL_get_ex_data_X509_STORE_CTX_idx -1  # ssl/ssl_cert.c returns -1 if RUN_ONCE fails; 0 is not a safe failure sentinel
+SSL_get_fd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
+SSL_get_handshake_rtt -1 out=2p  # doc/man3/SSL_get_handshake_rtt.pod: 0 means not available yet, -1 on error; ssl/ssl_lib.c returns -1, the honest failure
+SSL_get_rfd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
+SSL_get_stream_id -1  # doc/man3/SSL_get_stream_id.pod: UINT64_MAX (all bits set) for non-QUIC; valid stream IDs are below 2**62
+SSL_get_stream_read_error_code -1 out=2p  # doc/man3/SSL_get_stream_read_state.pod: -1 on error/non-QUIC; ssl/ssl_lib.c returns -1 for non-QUIC; 0 means normal termination
+SSL_get_stream_write_error_code -1 out=2p  # doc/man3/SSL_get_stream_read_state.pod: -1 on error/non-QUIC; ssl/ssl_lib.c returns -1 for non-QUIC; 0 means normal termination
+SSL_get_wfd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
+SSL_is_stream_local -1  # doc/man3/SSL_get_stream_id.pod and ssl/ssl_lib.c: returns -1 for non-QUIC; 0 means a peer-initiated stream
+SSL_listen_ex -1  # doc/man3/SSL_new_listener.pod: 0 means no connection available, -1 on error; ssl/ssl_lib.c returns -1 on error
+SSL_sendfile -1  # doc/man3/SSL_write.pod: SSL_sendfile returns >=0 on success, <0 on failure; ssl/ssl_lib.c returns -1 if uninitialized or kTLS unavailable
+SSL_set_srp_server_param -1  # doc/man3/SSL_CTX_set_srp_password.pod: returns 1 on success and -1 on failure; ssl/tls_srp.c
+SSL_set_srp_server_param_pw -1  # ssl/tls_srp.c returns -1 on failure and 1 on success (doc/man3/SSL_CTX_set_srp_password.pod names it but omits its failure value)
+SSL_set_tlsext_use_srtp 1  # doc/man3/SSL_CTX_set_tlsext_use_srtp.pod: returns 0 on success or 1 on error
+SSL_srp_server_param_with_username 2  # ssl/tls_srp.c returns SSL3_AL_FATAL (2) on error; 0 is SSL_ERROR_NONE success
+SSL_stateless -1  # doc/man3/DTLSv1_listen.pod: 0 means a HelloRetryRequest was sent, -1 any other error; ssl/ssl_lib.c returns 1/0/-1
+
+# Outputs that must be cleared
+OSSL_ECHSTORE_get1_info 0 out=3p,4p,5p,6i  # outputs only: callers may read them after a failure
+OSSL_ECHSTORE_num_entries 0 out=2i  # outputs only: callers may read them after a failure
+OSSL_ECHSTORE_num_keys 0 out=2i  # outputs only: callers may read them after a failure
+SSL_CTX_get0_alpn_protos 0 out=2p,3i  # outputs only: callers may read them after a failure
+SSL_CTX_get0_client_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_CTX_get0_server_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_CTX_get1_compressed_cert 0 out=3p,4p  # outputs only: callers may read them after a failure
+SSL_CTX_get_domain_flags 0 out=2p  # outputs only: callers may read them after a failure
+SSL_SESSION_get0_alpn_selected 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_SESSION_get0_id_context 0 out=2i  # outputs only: callers may read them after a failure
+SSL_SESSION_get0_ticket 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_SESSION_get0_ticket_appdata 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_client_hello_get0_ciphers 0 out=2p  # outputs only: callers may read them after a failure
+SSL_client_hello_get0_compression_methods 0 out=2p  # outputs only: callers may read them after a failure
+SSL_client_hello_get0_ext 0 out=3p,4p  # outputs only: callers may read them after a failure
+SSL_client_hello_get0_random 0 out=2p  # outputs only: callers may read them after a failure
+SSL_client_hello_get0_session_id 0 out=2p  # outputs only: callers may read them after a failure
+SSL_client_hello_get1_extensions_present 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_client_hello_get_extension_order 0 out=3p  # outputs only: callers may read them after a failure
+SSL_ech_get1_retry_config 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_get0_alpn_protos 0 out=2p,3i  # outputs only: callers may read them after a failure
+SSL_get0_client_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_get0_next_proto_negotiated 0 out=2p,3i  # outputs only: callers may read them after a failure
+SSL_get0_server_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
+SSL_get0_shared_sigalg 0 out=3i,4p  # outputs only: callers may read them after a failure
+SSL_get0_sigalg 0 out=3i,4p  # outputs only: callers may read them after a failure
+SSL_get1_compressed_cert 0 out=3p,4p  # outputs only: callers may read them after a failure
+SSL_get_all_async_fds 0 out=3p  # outputs only: callers may read them after a failure
+SSL_get_async_status 0 out=2i  # outputs only: callers may read them after a failure
+SSL_get_changed_async_fds 0 out=3p,5p  # outputs only: callers may read them after a failure
+SSL_get_domain_flags 0 out=2p  # outputs only: callers may read them after a failure
+SSL_get_event_timeout 0 out=3i  # outputs only: callers may read them after a failure
+SSL_get_signature_type_nid 0 out=2i  # outputs only: callers may read them after a failure
+SSL_get_value_uint 0 out=4p  # outputs only: callers may read them after a failure
+SSL_peek_ex 0 out=4p  # outputs only: callers may read them after a failure
+SSL_poll 0 out=6p  # outputs only: callers may read them after a failure
+SSL_read_early_data 0 out=4p  # outputs only: callers may read them after a failure
+SSL_read_ex 0 out=4p  # outputs only: callers may read them after a failure
+SSL_write_early_data 0 out=4p  # outputs only: callers may read them after a failure
+SSL_write_ex 0 out=4p  # outputs only: callers may read them after a failure
+SSL_write_ex2 0 out=5p  # outputs only: callers may read them after a failure
+
+# Security settings that must not be ignored
+SSL_CTX_set_allow_early_data_cb 0 refuse=ctx  # returns void, so failure cannot be reported; decides whether replayable data is accepted
+SSL_CTX_set_cert_verify_callback 0 refuse=ctx  # returns void, so failure cannot be reported; replaces certificate verification
+SSL_CTX_set_not_resumable_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; forbids resuming some sessions
+SSL_CTX_set_psk_client_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_CTX_set_psk_find_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_CTX_set_psk_server_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_CTX_set_psk_use_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_CTX_set_record_padding_callback 0 refuse=ctx  # returns void, so failure cannot be reported; hides message lengths
+SSL_CTX_set_security_callback 0 refuse=ctx  # returns void, so failure cannot be reported; adds the application's own security policy
+SSL_set_allow_early_data_cb 0 refuse=ssl  # returns void, so failure cannot be reported; decides whether replayable data is accepted
+SSL_set_cert_cb 0 refuse=ssl  # returns void, so failure cannot be reported; may reject the connection
+SSL_set_hostflags 0 refuse=ssl:i  # returns void, so failure cannot be reported; tightens host name matching
+SSL_set_not_resumable_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; forbids resuming some sessions
+SSL_set_psk_client_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_set_psk_find_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_set_psk_server_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_set_psk_use_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
+SSL_set_security_callback 0 refuse=ssl  # returns void, so failure cannot be reported; adds the application's own security policy
