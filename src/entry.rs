@@ -2665,17 +2665,28 @@ entry_stub! {
     pub fn _SSL_CTX_has_client_custom_ext(_ctx: *const SSL_CTX, _ext_type: c_uint) -> c_int;
 }
 
-entry_stub! {
+entry! {
     pub fn _SSL_CTX_add_custom_ext(
-        _ctx: *mut SSL_CTX,
-        _ext_type: c_uint,
+        ctx: *mut SSL_CTX,
+        ext_type: c_uint,
         _context: c_uint,
         _add_cb: SSL_custom_ext_add_cb_ex,
         _free_cb: SSL_custom_ext_free_cb_ex,
         _add_arg: *mut c_void,
         _parse_cb: SSL_custom_ext_parse_cb_ex,
         _parse_arg: *mut c_void,
-    ) -> c_int;
+    ) -> c_int {
+        let _null_check = try_ref_from_ptr!(ctx);
+
+        match ext_type {
+            // haproxy 3.5 always registers this one, as earlier versions do with
+            // `SSL_CTX_add_server_custom_ext`, which explains why we accept and ignore it.
+            EXTENSION_TYPE_SCT => C_INT_SUCCESS,
+            _ => Error::not_supported("SSL_CTX_add_custom_ext")
+                .raise()
+                .into(),
+        }
+    }
 }
 
 type SSL_custom_ext_add_cb_ex = Option<
