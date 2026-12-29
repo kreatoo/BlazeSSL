@@ -34,20 +34,21 @@ Phase 0 is finished. Every row below is the output of `ci/test.sh` on x86-64.
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 49 of 49 | 25 of 25 | nginx, haproxy, curl, openssl |
 
-Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Four
-tests, `verify`, `reentrant`, `errors` and `random`, are new. Python on Arch still uses OpenSSL 3.
+Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Five
+tests, `verify`, `reentrant`, `errors`, `random` and `cipher_strings`, are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
 - [x] Certificate checks through libcrypto, with callbacks
 - [x] No Rust reference held while application code runs
 - [x] `SSL_get_error`, return values and the error queue
-- [ ] Cipher strings, group lists and signature algorithm lists
+- [x] Cipher strings
+- [ ] Group lists and signature algorithm lists
 - [ ] The `SSL_ctrl` commands that programs use
 - [ ] Protocol versions switched off through `SSL_set_options`
 - [ ] Client sessions: `SSL_get1_session` and `SSL_set_session`
@@ -75,6 +76,17 @@ These fail cleanly instead of working:
 - OpenSSL's own QUIC connection API
 
 Saved sessions and session tickets are not interchangeable with real OpenSSL.
+
+Smaller differences in cipher suites:
+
+- There are nine suites, so the lists of suites are shorter. A cipher string that matches only others, such as
+  `MEDIUM` or `SHA`, fails with "no cipher match". Suite B strings are refused.
+- With an empty list for TLS 1.3, connections use TLS 1.2 if both sides allow it. In OpenSSL they fail.
+- At security levels 4 and 5 every connection is refused.
+- `SSL_OP_PRIORITIZE_CHACHA` has no effect.
+- Cipher strings also accept standard names such as `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, as in OpenSSL 3.2 and
+  later, but not 3.0.
+- Cipher settings in the system's `openssl.cnf` are not applied.
 
 Smaller differences in errors:
 

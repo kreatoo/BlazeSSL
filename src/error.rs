@@ -57,6 +57,8 @@ pub const UNEXPECTED_EOF_WHILE_READING: c_int = 294;
 pub const RECORD_LAYER_FAILURE: c_int = 313;
 pub const WRONG_SIGNATURE_TYPE: c_int = 370;
 pub const CERT_CB_ERROR: c_int = 377;
+pub const BAD_VALUE: c_int = 384;
+pub const UNKNOWN_CMD_NAME: c_int = 386;
 pub const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
 pub const TOO_MANY_WARN_ALERTS: c_int = 409;
 /// This one is not specific to TLS, see `Reason`.
@@ -136,6 +138,13 @@ impl Error {
             lib: Lib::Ssl,
             reason: Reason::Ssl(reason),
             string: None,
+        }
+    }
+
+    pub fn ssl_with_text(reason: c_int, text: String) -> Self {
+        Self {
+            string: Some(text),
+            ..Self::ssl(reason)
         }
     }
 

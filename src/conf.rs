@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rustls::ProtocolVersion;
 
-use crate::entry::{use_cert_chain_file, use_private_key_file, FILETYPE_PEM};
-use crate::error::Error;
+use crate::entry::{ciphers, use_cert_chain_file, use_private_key_file, FILETYPE_PEM};
+use crate::error::{Error, BAD_VALUE, UNKNOWN_CMD_NAME};
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::{Ssl, SslContext, VerifyMode};
 
@@ -32,19 +32,26 @@ impl SslConfigCtx {
 
     pub(super) fn cmd(&mut self, cmd: &str, value: Option<&str>) -> c_int {
         let Some(command) = self.supported_command(cmd) else {
+            if self.flags.is_show_errors() {
+                Error::ssl_with_text(UNKNOWN_CMD_NAME, format!("cmd={cmd}")).raise();
+            }
             return -2; // "A return value of -2 means option is not recognised."
         };
 
-        match (command.action)(self, value) {
-            Err(mut e) => {
-                if self.flags.is_show_errors() {
-                    e = Error::bad_data(&format!("cmd={cmd} value={}", value.unwrap_or("none")))
-                        .raise()
-                }
-                e.into()
+        let result = match (value, command.value_type) {
+            (None, value_type) if value_type != ValueType::None => {
+                ActionResult::ValueRequired.into()
             }
-            Ok(action_result) => action_result.into(),
+            _ => match (command.action)(self, value) {
+                Err(err) => err.into(),
+                Ok(action_result) => action_result.into(),
+            },
+        };
+        if result <= 0 && self.flags.is_show_errors() {
+            let value = value.unwrap_or("<EMPTY>");
+            Error::ssl_with_text(BAD_VALUE, format!("cmd={cmd}, value={value}")).raise();
         }
+        result
     }
 
     pub(super) fn cmd_value_type(&self, cmd: &str) -> ValueType {
@@ -122,6 +129,34 @@ impl SslConfigCtx {
                 ActionResult::Applied
             }
         })
+    }
+
+    fn cipher_string(&mut self, list: Option<&str>) -> Result<ActionResult, Error> {
+        let list = list.unwrap_or_default().as_bytes();
+        match &self.state {
+            State::Validating => {}
+            State::ApplyingToCtx(ctx) => {
+                ciphers::set_ctx_cipher_list(ctx, list).map_err(Error::raise)?
+            }
+            State::ApplyingToSsl(ssl) => {
+                ciphers::set_ssl_cipher_list(ssl, list).map_err(Error::raise)?
+            }
+        }
+        Ok(ActionResult::Applied)
+    }
+
+    fn ciphersuites(&mut self, list: Option<&str>) -> Result<ActionResult, Error> {
+        let list = list.unwrap_or_default().as_bytes();
+        match &self.state {
+            State::Validating => {}
+            State::ApplyingToCtx(ctx) => {
+                ciphers::set_ctx_ciphersuites(ctx, list).map_err(Error::raise)?
+            }
+            State::ApplyingToSsl(ssl) => {
+                ciphers::set_ssl_ciphersuites(ssl, list).map_err(Error::raise)?
+            }
+        }
+        Ok(ActionResult::Applied)
     }
 
     fn verify_mode(&mut self, raw_mode: Option<&str>) -> Result<ActionResult, Error> {
@@ -586,6 +621,20 @@ const SUPPORTED_COMMANDS: &[Command] = &[
         action: SslConfigCtx::no_tickets,
     },
     Command {
+        name_file: Some("CipherString"),
+        name_cmdline: Some("cipher"),
+        flags: Flags(Flags::ANY),
+        value_type: ValueType::String,
+        action: SslConfigCtx::cipher_string,
+    },
+    Command {
+        name_file: Some("Ciphersuites"),
+        name_cmdline: Some("ciphersuites"),
+        flags: Flags(Flags::ANY),
+        value_type: ValueType::String,
+        action: SslConfigCtx::ciphersuites,
+    },
+    Command {
         name_file: Some("Options"),
         name_cmdline: None,
         flags: Flags(Flags::ANY),
@@ -599,5 +648,4 @@ const SUPPORTED_COMMANDS: &[Command] = &[
     //  - Groups/-groups
     //  - SignatureAlgorithms/-sigalgs
     //  - RequestCAFile
-    //  - Ciphersuites/-ciphersuites
 ];

@@ -20,6 +20,7 @@ use x509::{OwnedVerifyParam, OwnedX509Store};
 mod bio;
 mod cache;
 mod callbacks;
+mod cipher_list;
 #[macro_use]
 mod constants;
 #[allow(
@@ -97,7 +98,8 @@ pub struct SslCipher {
     pub standard_name: &'static CStr,
     pub version: &'static CStr,
     pub description: &'static CStr,
-    rustls: &'static rustls::SupportedCipherSuite,
+    protocol_id: u16,
+    rustls: Option<&'static rustls::SupportedCipherSuite>,
 }
 
 impl SslCipher {
@@ -124,21 +126,45 @@ impl SslCipher {
             CipherSuite::TLS13_AES_128_GCM_SHA256 => Some(&TLS13_AES_128_GCM_SHA256),
             CipherSuite::TLS13_AES_256_GCM_SHA384 => Some(&TLS13_AES_256_GCM_SHA384),
             CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => Some(&TLS13_CHACHA20_POLY1305_SHA256),
+            CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV => {
+                Some(&TLS_EMPTY_RENEGOTIATION_INFO_SCSV)
+            }
             _ => None,
         }
     }
 
+    pub fn find_by_protocol_id(id: u16) -> Option<&'static Self> {
+        match id {
+            0x00ff => Some(&TLS_EMPTY_RENEGOTIATION_INFO_SCSV),
+            0x5600 => Some(&TLS_FALLBACK_SCSV),
+            _ => Self::find_by_id(CipherSuite::from(id)),
+        }
+    }
+
     pub fn protocol_id(&self) -> u16 {
-        u16::from(self.rustls.suite())
+        self.protocol_id
     }
 
     pub fn openssl_id(&self) -> u32 {
-        0x03000000u32 | (self.protocol_id() as u32)
+        0x03000000u32 | (self.protocol_id as u32)
+    }
+
+    pub fn rustls_suite(&self) -> Option<&'static rustls::SupportedCipherSuite> {
+        self.rustls
+    }
+
+    pub fn is_tls13(&self) -> bool {
+        (self.protocol_id >> 8) == 0x13
+    }
+
+    pub fn is_scsv(&self) -> bool {
+        self.protocol_id == 0x00ff || self.protocol_id == 0x5600
     }
 }
 
 static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    protocol_id: 0xc02b,
+    rustls: Some(&provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
     auth: constants::NID_AUTH_ECDSA,
     kx: constants::NID_KX_ECDHE,
     bits: 128,
@@ -149,7 +175,8 @@ static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
 };
 
 static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    protocol_id: 0xc02c,
+    rustls: Some(&provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
     auth: constants::NID_AUTH_ECDSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -160,7 +187,8 @@ static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
 };
 
 static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    protocol_id: 0xcca9,
+    rustls: Some(&provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
     auth: constants::NID_AUTH_ECDSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -171,7 +199,8 @@ static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
 };
 
 static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    protocol_id: 0xc02f,
+    rustls: Some(&provider::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256),
     auth: constants::NID_AUTH_RSA,
     kx: constants::NID_KX_ECDHE,
     bits: 128,
@@ -182,7 +211,8 @@ static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
 };
 
 static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    protocol_id: 0xc030,
+    rustls: Some(&provider::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384),
     auth: constants::NID_AUTH_RSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -193,7 +223,8 @@ static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
 };
 
 static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    protocol_id: 0xcca8,
+    rustls: Some(&provider::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
     auth: constants::NID_AUTH_RSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -204,7 +235,8 @@ static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
 };
 
 static TLS13_AES_128_GCM_SHA256: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    protocol_id: 0x1301,
+    rustls: Some(&provider::cipher_suite::TLS13_AES_128_GCM_SHA256),
     auth: constants::NID_AUTH_ANY,
     kx: constants::NID_KX_ANY,
     bits: 128,
@@ -215,7 +247,8 @@ static TLS13_AES_128_GCM_SHA256: SslCipher = SslCipher {
 };
 
 static TLS13_AES_256_GCM_SHA384: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS13_AES_256_GCM_SHA384,
+    protocol_id: 0x1302,
+    rustls: Some(&provider::cipher_suite::TLS13_AES_256_GCM_SHA384),
     auth: constants::NID_AUTH_ANY,
     kx: constants::NID_KX_ANY,
     bits: 256,
@@ -226,7 +259,8 @@ static TLS13_AES_256_GCM_SHA384: SslCipher = SslCipher {
 };
 
 static TLS13_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
-    rustls: &provider::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    protocol_id: 0x1303,
+    rustls: Some(&provider::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256),
     auth: constants::NID_AUTH_ANY,
     kx: constants::NID_KX_ANY,
     bits: 256,
@@ -235,6 +269,55 @@ static TLS13_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
     version: c"TLSv1.3",
     description: c"TLS_CHACHA20_POLY1305_SHA256   TLSv1.3 Kx=any      Au=any   Enc=CHACHA20/POLY1305(256) Mac=AEAD\n",
 };
+
+static TLS_EMPTY_RENEGOTIATION_INFO_SCSV: SslCipher = SslCipher {
+    bits: 0,
+    auth: constants::NID_AUTH_ANY,
+    kx: constants::NID_KX_ANY,
+    openssl_name: c"TLS_EMPTY_RENEGOTIATION_INFO_SCSV",
+    standard_name: c"TLS_EMPTY_RENEGOTIATION_INFO_SCSV",
+    version: c"unknown",
+    description: c"TLS_EMPTY_RENEGOTIATION_INFO_SCSV unknown Kx=any      Au=any   Enc=unknown                Mac=unknown\n",
+    protocol_id: 0x00ff,
+    rustls: None,
+};
+
+static TLS_FALLBACK_SCSV: SslCipher = SslCipher {
+    bits: 0,
+    auth: constants::NID_AUTH_ANY,
+    kx: constants::NID_KX_ANY,
+    openssl_name: c"TLS_FALLBACK_SCSV",
+    standard_name: c"TLS_FALLBACK_SCSV",
+    version: c"unknown",
+    description: c"TLS_FALLBACK_SCSV              unknown Kx=any      Au=any   Enc=unknown                Mac=unknown\n",
+    protocol_id: 0x5600,
+    rustls: None,
+};
+
+/// All supported cipher suites, for name lookups.
+pub(crate) static ALL_CIPHERS: &[&SslCipher] = &[
+    &TLS13_AES_128_GCM_SHA256,
+    &TLS13_AES_256_GCM_SHA384,
+    &TLS13_CHACHA20_POLY1305_SHA256,
+    &TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    &TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    &TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    &TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS_EMPTY_RENEGOTIATION_INFO_SCSV,
+    &TLS_FALLBACK_SCSV,
+];
+
+/// The TLS 1.2 suites in OpenSSL's preference order.
+pub(crate) static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
+    &TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    &TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    &TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    &TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+];
 
 /// Backs a server-side SSL_SESSION object
 pub struct SslSession {
@@ -427,6 +510,7 @@ pub struct SslContext {
     groups: Vec<&'static dyn SupportedKxGroup>,
     max_early_data: u32,
     refused_settings: RefusedSettings,
+    ciphers: cipher_list::CipherConfig,
 }
 
 impl SslContext {
@@ -464,6 +548,7 @@ impl SslContext {
             groups: default_groups(),
             max_early_data: 0,
             refused_settings: RefusedSettings::default(),
+            ciphers: cipher_list::CipherConfig::default_config(),
         }
     }
 
@@ -735,11 +820,14 @@ fn groups_for_client(
     chosen
 }
 
-fn crypto_provider(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        kx_groups,
-        ..provider::default_provider()
-    })
+fn crypto_provider(
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    cipher_suites: Vec<rustls::SupportedCipherSuite>,
+) -> Arc<CryptoProvider> {
+    let mut provider = provider::default_provider();
+    provider.kx_groups = kx_groups;
+    provider.cipher_suites = cipher_suites;
+    Arc::new(provider)
 }
 
 /// Parse the ALPN wire format (which is used in the openssl API)
@@ -878,6 +966,9 @@ struct Ssl {
     auth_keys: sign::CertifiedKeySet,
     max_early_data: u32,
     refused_settings: RefusedSettings,
+    cipher_tls13: Vec<&'static SslCipher>,
+    cipher_override: Option<cipher_list::CipherConfig>,
+    peer_ciphers: Option<cipher_list::CipherStack>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -928,6 +1019,9 @@ impl Ssl {
             auth_keys: inner.auth_keys.clone(),
             max_early_data: inner.max_early_data,
             refused_settings: inner.refused_settings.clone(),
+            cipher_tls13: inner.ciphers.tls13.clone(),
+            cipher_override: None,
+            peer_ciphers: None,
         }
     }
 
@@ -967,9 +1061,20 @@ impl Ssl {
         self.ctx.get().get_groups().to_vec()
     }
 
+    /// Cipher suites in the order the connection should prefer them.
+    fn cipher_suites(&self) -> Vec<rustls::SupportedCipherSuite> {
+        match &self.cipher_override {
+            Some(ciphers) => ciphers.rustls_suites(),
+            None => self.ctx.get().ciphers.rustls_suites(),
+        }
+    }
+
     /// The rustls crypto provider for a new client connection, with its configured groups.
     fn client_crypto_provider(&self) -> Arc<CryptoProvider> {
-        crypto_provider(self.get_groups())
+        let mut suites = self.cipher_suites();
+        // rustls offers every suite it is given, also those for versions that are switched off.
+        suites.retain(|suite| self.versions.satisfies(suite.version().version));
+        crypto_provider(self.get_groups(), suites)
     }
 
     /// The rustls crypto provider for answering the client hello we just accepted.
@@ -978,11 +1083,48 @@ impl Ssl {
             ConnState::Accepted(accepted) => accepted.client_hello().named_groups(),
             _ => None,
         };
-        crypto_provider(groups_for_client(
-            &self.get_groups(),
-            client_groups.unwrap_or_default(),
-            self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
-        ))
+        let suites = self.cipher_suites();
+        crypto_provider(
+            groups_for_client(
+                &self.get_groups(),
+                client_groups.unwrap_or_default(),
+                self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
+            ),
+            suites,
+        )
+    }
+
+    /// Remember what the client offered, for `SSL_get_client_ciphers`. Suites that rustls does not
+    /// know are left out.
+    fn record_peer_ciphers(&mut self, accepted: &Accepted) {
+        if self.peer_ciphers.is_none() {
+            let offered: Vec<&'static SslCipher> = accepted
+                .client_hello()
+                .cipher_suites()
+                .iter()
+                .filter_map(|&id| SslCipher::find_by_id(id))
+                .filter(|cipher| !cipher.is_scsv())
+                .collect();
+            self.peer_ciphers = Some(cipher_list::CipherStack::from_ciphers(&offered));
+        }
+    }
+
+    /// The client's offer, which the application may ask for from the callbacks that run before
+    /// we answer it.
+    fn client_ciphers(&mut self) -> Option<&cipher_list::CipherStack> {
+        if let ConnState::Accepted(_) = self.conn {
+            if let ConnState::Accepted(accepted) = mem::replace(&mut self.conn, ConnState::Busy) {
+                self.record_peer_ciphers(&accepted);
+                self.conn = ConnState::Accepted(accepted);
+            }
+        }
+        self.peer_ciphers.as_ref()
+    }
+
+    /// OpenSSL treats a method that supports accepting connections as a server,
+    /// even before its role is made explicit.
+    fn is_server_like(&self) -> bool {
+        self.mode != ConnMode::Client
     }
 
     fn get_num_tickets(&self) -> usize {
@@ -1273,11 +1415,15 @@ impl Ssl {
         }
 
         config.send_tls13_tickets = self.num_tickets;
+        config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
         let cache = self.ctx.get().caches.get_server(self.verify_state.clone());
         config.session_storage = cache.clone();
 
         match mem::replace(&mut self.conn, ConnState::Busy) {
-            ConnState::Accepted(accepted) => Ok((accepted, config, cache)),
+            ConnState::Accepted(accepted) => {
+                self.record_peer_ciphers(&accepted);
+                Ok((accepted, config, cache))
+            }
             other => {
                 self.conn = other;
                 Err(error::Error::bad_data("no client hello to answer"))

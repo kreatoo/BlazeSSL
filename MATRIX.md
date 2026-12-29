@@ -19,13 +19,13 @@
 | `DTLSv1_method` [^deprecatedin_1_1_0] [^dtls1_method] |  |  |  | :exclamation: [^stub] |
 | `DTLSv1_server_method` [^deprecatedin_1_1_0] [^dtls1_method] |  |  |  | :exclamation: [^stub] |
 | `ERR_load_SSL_strings` [^deprecatedin_3_0] |  |  |  | :white_check_mark: |
-| `OPENSSL_cipher_name`  |  |  |  | :exclamation: [^stub] |
+| `OPENSSL_cipher_name`  |  |  |  | :white_check_mark: |
 | `OPENSSL_init_ssl`  | :white_check_mark: | :white_check_mark: |  | :white_check_mark: |
 | `OSSL_QUIC_client_method` [^quic] |  |  |  | :exclamation: [^stub] |
 | `OSSL_QUIC_client_thread_method` [^quic] |  |  |  | :exclamation: [^stub] |
 | `OSSL_QUIC_server_method` [^quic] |  |  |  | :exclamation: [^stub] |
-| `OSSL_default_cipher_list`  |  |  |  | :exclamation: [^stub] |
-| `OSSL_default_ciphersuites`  |  |  |  | :exclamation: [^stub] |
+| `OSSL_default_cipher_list`  |  |  |  | :white_check_mark: |
+| `OSSL_default_ciphersuites`  |  |  |  | :white_check_mark: |
 | `PEM_read_SSL_SESSION` [^stdio] |  |  |  | :exclamation: [^stub] |
 | `PEM_read_bio_SSL_SESSION`  |  |  |  | :exclamation: [^stub] |
 | `PEM_write_SSL_SESSION` [^stdio] |  |  |  | :exclamation: [^stub] |
@@ -35,9 +35,9 @@
 | `SSL_CIPHER_find`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CIPHER_get_auth_nid`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_CIPHER_get_bits`  |  |  | :white_check_mark: | :white_check_mark: |
-| `SSL_CIPHER_get_cipher_nid`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CIPHER_get_digest_nid`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CIPHER_get_handshake_digest`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CIPHER_get_cipher_nid`  |  |  |  | :white_check_mark: |
+| `SSL_CIPHER_get_digest_nid`  |  |  |  | :white_check_mark: |
+| `SSL_CIPHER_get_handshake_digest`  |  |  |  | :white_check_mark: |
 | `SSL_CIPHER_get_id`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CIPHER_get_kx_nid`  |  |  |  | :white_check_mark: |
 | `SSL_CIPHER_get_name`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
@@ -95,7 +95,7 @@
 | `SSL_CTX_get0_server_cert_type`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get1_compressed_cert`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get_cert_store`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_get_ciphers`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_get_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_CTX_get_client_cert_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get_default_passwd_cb`  |  |  |  | :exclamation: [^stub] |
@@ -153,7 +153,7 @@
 | `SSL_CTX_set_cert_store`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_CTX_set_cert_verify_callback`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_cipher_list`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_set_ciphersuites`  | :white_check_mark: |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_CTX_set_ciphersuites`  | :white_check_mark: |  | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_CTX_set_client_cert_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_client_cert_engine` [^engine] |  |  |  | :exclamation: [^stub] |
@@ -290,7 +290,7 @@
 | `SSL_alert_type_string`  |  |  |  | :white_check_mark: |
 | `SSL_alert_type_string_long`  |  |  |  | :white_check_mark: |
 | `SSL_alloc_buffers`  |  |  |  | :exclamation: [^stub] |
-| `SSL_bytes_to_cipher_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_bytes_to_cipher_list`  |  |  |  | :white_check_mark: |
 | `SSL_callback_ctrl`  |  |  |  | :exclamation: [^stub] |
 | `SSL_certs_clear`  |  |  |  | :exclamation: [^stub] |
 | `SSL_check_chain`  |  |  |  | :exclamation: [^stub] |
@@ -350,7 +350,7 @@
 | `SSL_get1_compressed_cert`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get1_peer_certificate`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get1_session`  |  | :white_check_mark: |  | :white_check_mark: |
-| `SSL_get1_supported_ciphers`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get1_supported_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_get_SSL_CTX`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_accept_connection_queue_len`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_accept_stream_queue_len`  |  |  |  | :exclamation: [^stub] |
@@ -359,10 +359,10 @@
 | `SSL_get_blocking_mode`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_certificate`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_changed_async_fds`  |  |  | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_get_cipher_list`  |  |  |  | :exclamation: [^stub] |
-| `SSL_get_ciphers`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_cipher_list`  |  |  |  | :white_check_mark: |
+| `SSL_get_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_get_client_CA_list`  |  |  |  | :exclamation: [^stub] |
-| `SSL_get_client_ciphers`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_client_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_get_client_random`  |  |  | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_get_conn_close_info`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_current_cipher`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
@@ -390,7 +390,7 @@
 | `SSL_get_peer_cert_chain`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_peer_finished`  |  |  | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_get_peer_signature_type_nid`  | :white_check_mark: |  |  | :white_check_mark: |
-| `SSL_get_pending_cipher`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_pending_cipher`  |  |  |  | :white_check_mark: |
 | `SSL_get_privatekey`  | :white_check_mark: |  | :white_check_mark: | :white_check_mark: |
 | `SSL_get_psk_identity` [^psk] |  |  |  | :exclamation: [^stub] |
 | `SSL_get_psk_identity_hint` [^psk] |  |  |  | :exclamation: [^stub] |
@@ -408,7 +408,7 @@
 | `SSL_get_servername`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_servername_type`  |  |  |  | :white_check_mark: |
 | `SSL_get_session`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_get_shared_ciphers`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_shared_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_get_shared_sigalgs`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_shutdown`  | :white_check_mark: | :white_check_mark: |  | :white_check_mark: |
 | `SSL_get_sigalgs`  |  |  |  | :exclamation: [^stub] |
@@ -503,7 +503,7 @@
 | `SSL_set_blocking_mode`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_cert_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_cipher_list`  |  |  |  | :white_check_mark: |
-| `SSL_set_ciphersuites`  |  |  |  | :exclamation: [^stub] |
+| `SSL_set_ciphersuites`  |  |  |  | :white_check_mark: |
 | `SSL_set_client_CA_list`  |  |  | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_set_connect_state`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_set_ct_validation_callback` [^ct] |  |  |  | :exclamation: [^stub] |

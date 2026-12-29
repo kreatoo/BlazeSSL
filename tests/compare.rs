@@ -32,6 +32,12 @@ fn random() {
     compare("random");
 }
 
+#[test]
+#[ignore]
+fn cipher_strings() {
+    compare("cipher_strings");
+}
+
 /// Build `tests/{name}.c`, and run it with each library.
 fn compare(name: &str) {
     let program = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));

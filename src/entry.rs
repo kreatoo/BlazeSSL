@@ -1878,7 +1878,7 @@ macro_rules! entry_stub {
 }
 
 // These need the macros above.
-mod ciphers;
+pub mod ciphers;
 mod ctrl;
 mod sessions;
 

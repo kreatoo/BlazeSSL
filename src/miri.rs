@@ -72,3 +72,25 @@ pub extern "C" fn CRYPTO_free_ex_data(ty: c_int, owner: *mut c_void, ed: *mut [*
     assert!(marker[0] == owner);
     assert!(marker[1] == owner);
 }
+
+pub struct OPENSSL_STACK(Vec<*const c_void>);
+
+#[no_mangle]
+pub extern "C" fn OPENSSL_sk_new_null() -> *mut OPENSSL_STACK {
+    Box::into_raw(Box::new(OPENSSL_STACK(Vec::new())))
+}
+
+#[no_mangle]
+pub extern "C" fn OPENSSL_sk_push(st: *mut OPENSSL_STACK, data: *const c_void) -> c_int {
+    let stack = unsafe { &mut *st };
+    stack.0.push(data);
+    stack.0.len() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn OPENSSL_sk_free(ptr: *mut OPENSSL_STACK) {
+    if ptr.is_null() {
+        return;
+    }
+    drop(unsafe { Box::from_raw(ptr) });
+}
