@@ -13,12 +13,12 @@ use openssl_sys::{
 };
 
 use rustls::client::Resumption;
-use rustls::crypto::{aws_lc_rs as provider, SupportedKxGroup};
+use rustls::crypto::{aws_lc_rs as provider, CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor, ProducesTickets};
 use rustls::{
     AlertDescription, CipherSuite, ClientConfig, ClientConnection, Connection, HandshakeKind,
-    ProtocolVersion, ServerConfig, SignatureScheme, SupportedProtocolVersion,
+    NamedGroup, ProtocolVersion, ServerConfig, SignatureScheme, SupportedProtocolVersion,
 };
 
 use not_thread_safe::NotThreadSafe;
@@ -493,7 +493,7 @@ impl SslContext {
             info_callback: callbacks::InfoCallbackConfig::default(),
             client_hello_callback: callbacks::ClientHelloCallbackConfig::default(),
             auth_keys: sign::CertifiedKeySet::default(),
-            groups: provider::default_provider().kx_groups.clone(),
+            groups: default_groups(),
             max_early_data: 0,
         }
     }
@@ -744,6 +744,62 @@ impl SslContext {
     }
 }
 
+/// Key exchange groups in OpenSSL's default order of preference.
+///
+/// This differs from the rustls default, which puts secp384r1 ahead of x25519.
+fn default_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    use provider::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
+}
+
+/// Narrow `ours` to the group OpenSSL would choose for a client offering `theirs`.
+///
+/// rustls servers ignore the order of their group list and use a fixed ranking, so the
+/// choice has to be made here. The client's order decides, unless the application set
+/// `SSL_OP_CIPHER_SERVER_PREFERENCE`. The protocol version is not known yet, so this
+/// returns the choice for TLS1.3 and, where that group cannot be used there, for TLS1.2.
+///
+/// With nothing in common it returns `ours`, leaving rustls to reject the handshake.
+fn groups_for_client(
+    ours: &[&'static dyn SupportedKxGroup],
+    theirs: &[NamedGroup],
+    prefer_ours: bool,
+) -> Vec<&'static dyn SupportedKxGroup> {
+    let mut shared: Vec<_> = ours
+        .iter()
+        .copied()
+        .filter(|group| theirs.contains(&group.name()))
+        .collect();
+    if !prefer_ours {
+        shared.sort_by_key(|group| theirs.iter().position(|name| *name == group.name()));
+    }
+
+    let mut chosen: Vec<&'static dyn SupportedKxGroup> = Vec::new();
+    for version in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
+        let choice = shared
+            .iter()
+            .copied()
+            .find(|group| group.usable_for_version(version));
+        if let Some(group) = choice {
+            if chosen.iter().all(|other| other.name() != group.name()) {
+                chosen.push(group);
+            }
+        }
+    }
+
+    if chosen.is_empty() {
+        return ours.to_vec();
+    }
+    chosen
+}
+
+fn crypto_provider(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups,
+        ..provider::default_provider()
+    })
+}
+
 /// Parse the ALPN wire format (which is used in the openssl API)
 /// to rustls's internal representation.
 ///
@@ -889,6 +945,24 @@ impl Ssl {
 
     fn get_groups(&self) -> &[&'static dyn SupportedKxGroup] {
         self.ctx.get().get_groups()
+    }
+
+    /// The rustls crypto provider for a new client connection, with its configured groups.
+    fn client_crypto_provider(&self) -> Arc<CryptoProvider> {
+        crypto_provider(self.get_groups().to_vec())
+    }
+
+    /// The rustls crypto provider for answering the client hello we just accepted.
+    fn server_crypto_provider(&self) -> Arc<CryptoProvider> {
+        let client_groups = match &self.conn {
+            ConnState::Accepted(accepted) => accepted.client_hello().named_groups(),
+            _ => None,
+        };
+        crypto_provider(groups_for_client(
+            self.get_groups(),
+            client_groups.unwrap_or_default(),
+            self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
+        ))
     }
 
     fn get_num_tickets(&self) -> usize {
@@ -1125,7 +1199,7 @@ impl Ssl {
             None => ServerName::try_from("0.0.0.0").unwrap(),
         };
 
-        let provider = Arc::new(provider::default_provider());
+        let provider = self.client_crypto_provider();
         let verifier = Arc::new(verifier::ServerVerifier::new(
             self.verify_x509_store.clone(),
             provider.clone(),
@@ -1227,7 +1301,7 @@ impl Ssl {
     }
 
     fn init_server_conn(&mut self) -> Result<(), error::Error> {
-        let provider = Arc::new(provider::default_provider());
+        let provider = self.server_crypto_provider();
         let verifier = Arc::new(
             verifier::ClientVerifier::new(
                 &self.verify_x509_store,
@@ -1867,10 +1941,63 @@ impl From<EarlyDataStatus> for c_int {
 }
 
 pub(crate) const SSL_OP_NO_TICKET: u64 = 1 << 14; // See ssl.h
+pub(crate) const SSL_OP_CIPHER_SERVER_PREFERENCE: u64 = 1 << 22;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(groups: &[&'static dyn SupportedKxGroup]) -> Vec<NamedGroup> {
+        groups.iter().map(|group| group.name()).collect()
+    }
+
+    #[test]
+    fn default_groups_follow_openssl_order() {
+        assert_eq!(
+            names(&default_groups()),
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
+
+    #[test]
+    fn server_follows_the_clients_group_order() {
+        let theirs = [NamedGroup::secp384r1, NamedGroup::X25519];
+        let chosen = groups_for_client(&default_groups(), &theirs, false);
+        assert_eq!(names(&chosen), [NamedGroup::secp384r1]);
+    }
+
+    #[test]
+    fn server_preference_overrides_the_clients_group_order() {
+        let theirs = [NamedGroup::secp384r1, NamedGroup::X25519];
+        let chosen = groups_for_client(&default_groups(), &theirs, true);
+        assert_eq!(names(&chosen), [NamedGroup::X25519]);
+    }
+
+    #[test]
+    fn server_keeps_a_tls12_choice_beside_a_tls13_only_group() {
+        let theirs = [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp384r1,
+        ];
+        let chosen = groups_for_client(&default_groups(), &theirs, false);
+        assert_eq!(
+            names(&chosen),
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
+    }
+
+    #[test]
+    fn server_offers_everything_when_no_group_is_shared() {
+        let chosen = groups_for_client(&default_groups(), &[NamedGroup::X448], false);
+        assert_eq!(names(&chosen), names(&default_groups()));
+    }
+
     #[test]
     fn test_parse_alpn() {
         assert_eq!(Some(vec![]), parse_alpn(&[]));
