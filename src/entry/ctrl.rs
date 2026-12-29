@@ -8,18 +8,14 @@ entry! {
 
         match SslCtrl::try_from(cmd) {
             Ok(SslCtrl::Mode) => {
-                const RUSTLS_DEFAULT_EQUIVALENTS: c_long = SSL_MODE_AUTO_RETRY
-                    | SSL_MODE_ENABLE_PARTIAL_WRITE
-                    | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
-                    | SSL_MODE_RELEASE_BUFFERS;
-                match larg & !RUSTLS_DEFAULT_EQUIVALENTS {
-                    // Application is requesting behaviour we already implement.
-                    0 => C_INT_SUCCESS as c_long,
-                    _ => {
-                        log::warn!("unhandled SSL_CTX_set_mode({larg:x})");
-                        0
-                    }
-                }
+                let mut ctx = ctx.get_mut();
+                ctx.modes |= larg;
+                ctx.modes
+            }
+            Ok(SslCtrl::ClearMode) => {
+                let mut ctx = ctx.get_mut();
+                ctx.modes &= !larg;
+                ctx.modes
             }
             Ok(SslCtrl::SetMsgCallbackArg) => {
                 log::warn!("unimplemented SSL_CTX_set_msg_callback_arg()");
@@ -120,8 +116,14 @@ entry! {
 
         match SslCtrl::try_from(cmd) {
             Ok(SslCtrl::Mode) => {
-                log::warn!("unimplemented SSL_set_mode()");
-                0
+                let mut ssl = ssl.get_mut();
+                ssl.modes |= larg;
+                ssl.modes
+            }
+            Ok(SslCtrl::ClearMode) => {
+                let mut ssl = ssl.get_mut();
+                ssl.modes &= !larg;
+                ssl.modes
             }
             Ok(SslCtrl::SetMsgCallbackArg) => {
                 log::warn!("unimplemented SSL_set_msg_callback_arg()");
@@ -190,6 +192,7 @@ entry! {
 num_enum! {
     enum SslCtrl {
         Mode = 33,
+        ClearMode = 78,
         SetMsgCallbackArg = 16,
         SetSessCacheSize = 42,
         GetSessCacheSize = 43,

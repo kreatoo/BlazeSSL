@@ -3,7 +3,7 @@
 # NAME VALUE [out=ARGS] [refuse=ctx|ssl]  # reason
 #
 # Every unimplemented function pushes a "not supported" error and returns 0 or NULL unless it is
-# listed here. Covers the names exported by OpenSSL 3.6.5 and 4.1.1 (647 in total).
+# listed here. Those that only look something up ("_get" in the name) push no error. Covers the names exported by OpenSSL 3.6.5 and 4.1.1 (647 in total).
 #
 # VALUE   what the caller sees as failure, when that is not 0 or NULL
 # out     arguments (counted from 1) that callers may read even after a failure; they are set to
@@ -62,7 +62,6 @@ SSL_client_hello_get_extension_order 0 out=3p  # outputs only: callers may read 
 SSL_ech_get1_retry_config 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_get0_alpn_protos 0 out=2p,3i  # outputs only: callers may read them after a failure
 SSL_get0_client_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
-SSL_get0_next_proto_negotiated 0 out=2p,3i  # outputs only: callers may read them after a failure
 SSL_get0_server_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_get0_shared_sigalg 0 out=3i,4p  # outputs only: callers may read them after a failure
 SSL_get0_sigalg 0 out=3i,4p  # outputs only: callers may read them after a failure
@@ -74,12 +73,9 @@ SSL_get_domain_flags 0 out=2p  # outputs only: callers may read them after a fai
 SSL_get_event_timeout 0 out=3i  # outputs only: callers may read them after a failure
 SSL_get_signature_type_nid 0 out=2i  # outputs only: callers may read them after a failure
 SSL_get_value_uint 0 out=4p  # outputs only: callers may read them after a failure
-SSL_peek_ex 0 out=4p  # outputs only: callers may read them after a failure
 SSL_poll 0 out=6p  # outputs only: callers may read them after a failure
 SSL_read_early_data 0 out=4p  # outputs only: callers may read them after a failure
-SSL_read_ex 0 out=4p  # outputs only: callers may read them after a failure
 SSL_write_early_data 0 out=4p  # outputs only: callers may read them after a failure
-SSL_write_ex 0 out=4p  # outputs only: callers may read them after a failure
 SSL_write_ex2 0 out=5p  # outputs only: callers may read them after a failure
 
 # Security settings that must not be ignored

@@ -14,8 +14,7 @@ use libc::time_t;
 use openssl_sys::{
     stack_st_SSL_CIPHER, stack_st_X509, stack_st_X509_NAME, stack_st_void, NID_undef,
     OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_CIPHER_CTX, EVP_PKEY, HMAC_CTX,
-    OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
-    SSL_MODE_AUTO_RETRY, SSL_MODE_ENABLE_PARTIAL_WRITE, SSL_MODE_RELEASE_BUFFERS, X509, X509_STORE,
+    OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP, SSL_ERROR_SSL, X509, X509_STORE,
     X509_STORE_CTX, X509_VERIFY_PARAM,
 };
 use rustls::pki_types::pem::PemObject;
@@ -28,14 +27,14 @@ use crate::evp_pkey::EvpPkey;
 use crate::ex_data::ExData;
 use crate::ffi::{
     clone_arc, cstr_from_ptr, donated_arc, free_arc, free_box, string_from_cstring, to_arc_mut_ptr,
-    to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice_int, try_ref_from_ptr,
-    try_slice, try_slice_int, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
+    to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice, try_output,
+    try_ref_from_ptr, try_slice, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
 };
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::sign::OpenSslCertifiedKey;
 use crate::verifier::{ssl_ex_data_index, ChainCallback};
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
-use crate::{conf, ContextRef, HandshakeState, ShutdownResult};
+use crate::{conf, ContextRef, HandshakeState};
 
 /// Makes a entry function definition.
 ///
@@ -1017,16 +1016,14 @@ entry! {
 entry! {
     pub fn _SSL_set_fd(ssl: *mut SSL, fd: c_int) -> c_int {
         let bio = Bio::new_fd_no_close(fd);
-        try_clone_arc!(ssl).get_mut().set_bio(bio);
+        try_clone_arc!(ssl).set_bio(bio);
         C_INT_SUCCESS
     }
 }
 
 entry! {
     pub fn _SSL_set_bio(ssl: *mut SSL, rbio: *mut BIO, wbio: *mut BIO) {
-        try_clone_arc!(ssl)
-            .get_mut()
-            .set_bio_pair(Some(rbio), Some(wbio));
+        try_clone_arc!(ssl).set_bio_pair(Some(rbio), Some(wbio));
     }
 }
 
@@ -1036,7 +1033,7 @@ entry! {
         if rbio.is_null() {
             return;
         }
-        ssl.get_mut().set_bio_pair(Some(rbio), None);
+        ssl.set_bio_pair(Some(rbio), None);
     }
 }
 
@@ -1046,7 +1043,7 @@ entry! {
         if wbio.is_null() {
             return;
         }
-        ssl.get_mut().set_bio_pair(None, Some(wbio));
+        ssl.set_bio_pair(None, Some(wbio));
     }
 }
 
@@ -1064,97 +1061,148 @@ entry! {
 
 entry! {
     pub fn _SSL_connect(ssl: *mut SSL) -> c_int {
-        match try_clone_arc!(ssl).connect() {
-            Err(e) => e.raise().into(),
+        match try_clone_arc!(ssl, -1).connect() {
             Ok(()) => C_INT_SUCCESS,
+            Err(ret) => ret,
         }
     }
 }
 
 entry! {
     pub fn _SSL_accept(ssl: *mut SSL) -> c_int {
-        match try_clone_arc!(ssl).accept() {
-            Err(e) => e.raise().into(),
+        match try_clone_arc!(ssl, -1).accept() {
             Ok(()) => C_INT_SUCCESS,
+            Err(ret) => ret,
         }
     }
 }
 
 entry! {
     pub fn _SSL_do_handshake(ssl: *mut SSL) -> c_int {
-        match try_clone_arc!(ssl).handshake() {
-            Err(e) => e.raise().into(),
+        match try_clone_arc!(ssl, -1).handshake() {
             Ok(()) => C_INT_SUCCESS,
+            Err(ret) => ret,
         }
     }
 }
 
 entry! {
     pub fn _SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int {
-        const ERROR: c_int = -1;
-        let ssl = try_clone_arc!(ssl, ERROR);
-        let slice = try_slice_int!(buf as *const u8, num, ERROR);
+        let ssl = try_clone_arc!(ssl, -1);
+        let Ok(num) = usize::try_from(num) else {
+            return ssl.bad_length();
+        };
+        let data = match num {
+            0 => &[],
+            _ => try_slice!(buf as *const u8, num, -1),
+        };
+        ssl.write(data).map_or_else(|ret| ret, |len| len as c_int)
+    }
+}
 
-        if slice.is_empty() {
-            return ERROR;
-        }
-
-        match ssl.write(slice) {
-            Err(e) => {
-                e.raise();
-                ERROR
-            }
-            Ok(written) => written as c_int,
-        }
+entry! {
+    pub fn _SSL_write_ex(
+        ssl: *mut SSL,
+        buf: *const c_void,
+        num: usize,
+        written: *mut usize,
+    ) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        let written = try_output!(written);
+        let data = match num {
+            0 => &[],
+            _ => try_slice!(buf as *const u8, num, 0),
+        };
+        ex_result(ssl.write(data), written)
     }
 }
 
 entry! {
     pub fn _SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int {
-        const ERROR: c_int = 0;
-        let ssl = try_clone_arc!(ssl, ERROR);
-        let slice = try_mut_slice_int!(buf as *mut u8, num, ERROR);
+        let ssl = try_clone_arc!(ssl, -1);
+        let Ok(num) = usize::try_from(num) else {
+            return ssl.bad_length();
+        };
+        let buffer = match num {
+            0 => &mut [],
+            _ => try_mut_slice!(buf as *mut u8, num, -1),
+        };
+        ssl.read(buffer).map_or_else(|ret| ret, |len| len as c_int)
+    }
+}
 
-        match ssl.read(slice) {
-            Err(e) => {
-                e.raise();
-                ERROR
-            }
-            Ok(read) => read as c_int,
+entry! {
+    pub fn _SSL_read_ex(
+        ssl: *mut SSL,
+        buf: *mut c_void,
+        num: usize,
+        readbytes: *mut usize,
+    ) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        let readbytes = try_output!(readbytes);
+        let buffer = match num {
+            0 => &mut [],
+            _ => try_mut_slice!(buf as *mut u8, num, 0),
+        };
+        ex_result(ssl.read(buffer), readbytes)
+    }
+}
+
+entry! {
+    pub fn _SSL_peek(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int {
+        let ssl = try_clone_arc!(ssl, -1);
+        let Ok(num) = usize::try_from(num) else {
+            return ssl.bad_length();
+        };
+        let buffer = match num {
+            0 => &mut [],
+            _ => try_mut_slice!(buf as *mut u8, num, -1),
+        };
+        ssl.peek(buffer).map_or_else(|ret| ret, |len| len as c_int)
+    }
+}
+
+entry! {
+    pub fn _SSL_peek_ex(
+        ssl: *mut SSL,
+        buf: *mut c_void,
+        num: usize,
+        readbytes: *mut usize,
+    ) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        let readbytes = try_output!(readbytes);
+        let buffer = match num {
+            0 => &mut [],
+            _ => try_mut_slice!(buf as *mut u8, num, 0),
+        };
+        ex_result(ssl.peek(buffer), readbytes)
+    }
+}
+
+/// The result of functions such as `SSL_read_ex`, which return the length separately.
+fn ex_result(result: Result<usize, c_int>, len: &mut usize) -> c_int {
+    match result {
+        Ok(done) => {
+            *len = done;
+            C_INT_SUCCESS
         }
+        Err(_) => 0,
     }
 }
 
 entry! {
     pub fn _SSL_want(ssl: *const SSL) -> c_int {
-        let want = try_clone_arc!(ssl).get().want();
-
-        if want.read {
-            SSL_READING
-        } else if want.write {
-            SSL_WRITING
-        } else {
-            SSL_NOTHING
-        }
+        try_clone_arc!(ssl, SSL_NOTHING).get().status.want as c_int
     }
 }
 
-pub const SSL_NOTHING: i32 = 1;
-pub const SSL_WRITING: i32 = 2;
-pub const SSL_READING: i32 = 3;
+const SSL_NOTHING: c_int = 1;
 
 entry! {
     pub fn _SSL_shutdown(ssl: *mut SSL) -> c_int {
-        const ERROR: c_int = -1;
-        match try_clone_arc!(ssl, ERROR).try_shutdown() {
-            Err(e) => {
-                e.raise();
-                ERROR
-            }
-            Ok(result) => match result {
-                ShutdownResult::Sent => 0,
-                ShutdownResult::Received => 1,
-            },
+        match try_clone_arc!(ssl, -1).try_shutdown() {
+            Ok(both_sides) => both_sides as c_int,
+            Err(ret) => ret,
         }
     }
 }
@@ -1185,13 +1233,13 @@ entry! {
 
 entry! {
     pub fn _SSL_has_pending(ssl: *const SSL) -> c_int {
-        (_SSL_pending(ssl) > 0) as c_int
+        try_clone_arc!(ssl).has_pending() as c_int
     }
 }
 
 entry! {
-    pub fn _SSL_get_error(ssl: *const SSL, _ret_code: c_int) -> c_int {
-        try_clone_arc!(ssl).last_error()
+    pub fn _SSL_get_error(ssl: *const SSL, ret_code: c_int) -> c_int {
+        try_clone_arc!(ssl, SSL_ERROR_SSL).last_error(ret_code)
     }
 }
 
@@ -1364,6 +1412,18 @@ entry! {
 entry! {
     pub fn _SSL_in_before(ssl: *const SSL) -> c_int {
         (try_clone_arc!(ssl).handshake_state() == HandshakeState::Before) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_get0_next_proto_negotiated(
+        _ssl: *const SSL,
+        data: *mut *const c_uchar,
+        len: *mut c_uint,
+    ) {
+        // NPN came before ALPN, and rustls does not have it, so it never negotiates anything.
+        *try_output!(data) = ptr::null();
+        *try_output!(len) = 0;
     }
 }
 
@@ -1791,6 +1851,7 @@ macro_rules! num_enum {
 // --- unimplemented stubs below here ---
 
 macro_rules! entry_stub {
+    // The caller cannot know that this failed, so it must not find an error later either.
     (pub fn $name:ident($($aname:ident: $aty:ty),*$(,)?);) => {
         #[no_mangle]
         pub extern "C" fn $name($($aname: $aty),*) {
@@ -1798,7 +1859,7 @@ macro_rules! entry_stub {
                 one_time_init();
                 #[cfg(debug_assertions)]
                 log::trace!("!! {}{:?}", &stringify!($name)[1..], &($($aname,)*));
-                Error::not_supported(stringify!($name)).raise().into()
+                log::warn!("{} is not supported", &stringify!($name)[1..])
             }
         }
     };
@@ -1809,7 +1870,8 @@ macro_rules! entry_stub {
                 one_time_init();
                 #[cfg(debug_assertions)]
                 log::trace!("!! {}{:?}", &stringify!($name)[1..], &($($aname,)*));
-                Error::not_supported(stringify!($name)).raise().into()
+                crate::unimplemented::unsupported(&stringify!($name)[1..]);
+                Error::not_supported(stringify!($name)).into()
             }
         }
     };
@@ -1868,10 +1930,6 @@ entry_stub! {
 
 entry_stub! {
     pub fn _SSL_state_string_long(_ssl: *const SSL) -> *const c_char;
-}
-
-entry_stub! {
-    pub fn _SSL_peek(_ssl: *mut SSL, _buf: *mut c_void, _num: c_int) -> c_int;
 }
 
 entry_stub! {

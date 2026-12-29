@@ -1,10 +1,9 @@
-use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::{fmt, mem, ptr};
 use std::ffi::CString;
-use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
-use openssl_sys::{EVP_PKEY, X509, X509_STORE};
+use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
 
 use rustls::client::Resumption;
 use rustls::crypto::{aws_lc_rs as provider, CryptoProvider, SupportedKxGroup};
@@ -408,6 +407,7 @@ pub struct SslContext {
     ticketer: Option<Arc<dyn ProducesTickets>>,
     num_tickets: usize,
     raw_options: u64,
+    modes: c_long,
     verify_mode: VerifyMode,
     verify_callback: entry::SSL_verify_cb,
     chain_callback: verifier::ChainCallback,
@@ -446,6 +446,7 @@ impl SslContext {
             ticketer,
             num_tickets: 2, // match OpenSSL default: see `man SSL_CTX_set_num_tickets`
             raw_options: 0,
+            modes: SSL_MODE_AUTO_RETRY,
             verify_mode: VerifyMode::default(),
             verify_callback: None,
             chain_callback: verifier::ChainCallback::default(),
@@ -848,6 +849,7 @@ struct Ssl {
     ex_data: ex_data::ExData,
     versions: EnabledVersions,
     raw_options: u64,
+    modes: c_long,
     num_tickets: usize,
     mode: ConnMode,
     /// The pointer the application has for this object.
@@ -872,6 +874,7 @@ struct Ssl {
     peer_cert: Option<x509::OwnedX509>,
     peer_cert_chain: Option<x509::OwnedX509Stack>,
     shutdown_flags: ShutdownFlags,
+    status: connection::Status,
     auth_keys: sign::CertifiedKeySet,
     max_early_data: u32,
     refused_settings: RefusedSettings,
@@ -888,22 +891,6 @@ enum ConnState {
     Server(Connection, Arc<cache::SingleServerCache>),
 }
 
-impl ConnState {
-    fn want(&self) -> Want {
-        match self {
-            Self::Client(conn) | Self::Server(conn, _) => Want {
-                read: conn.wants_read(),
-                write: conn.wants_write(),
-            },
-            Self::Accepting(_) => Want {
-                read: true,
-                write: false,
-            },
-            _ => Want::default(),
-        }
-    }
-}
-
 const SSL_IN_USE: &str = "SSL is already in use, further up the call stack";
 
 impl Ssl {
@@ -914,6 +901,7 @@ impl Ssl {
             ex_data: ex_data::ExData::default(),
             versions: inner.versions.clone(),
             raw_options: inner.raw_options,
+            modes: inner.modes,
             num_tickets: inner.num_tickets,
             mode: inner.method.mode(),
             pointer: ptr::null_mut(),
@@ -936,6 +924,7 @@ impl Ssl {
             peer_cert: None,
             peer_cert_chain: None,
             shutdown_flags: ShutdownFlags::default(),
+            status: connection::Status::default(),
             auth_keys: inner.auth_keys.clone(),
             max_early_data: inner.max_early_data,
             refused_settings: inner.refused_settings.clone(),
@@ -1076,11 +1065,17 @@ impl Ssl {
         // nb. don't fill in `conn` until the last minute.
         // SSL_set_connect_state() .. SSL_set1_host() .. SSL_connect() is a valid
         // sequence of calls.
-        self.mode = ConnMode::Client;
+        self.set_role(ConnMode::Client);
     }
 
     fn set_server_mode(&mut self) {
-        self.mode = ConnMode::Server;
+        self.set_role(ConnMode::Server);
+    }
+
+    fn set_role(&mut self, mode: ConnMode) {
+        self.mode = mode;
+        self.status.role_chosen = true;
+        self.shutdown_flags.set(0);
     }
 
     fn is_server(&self) -> bool {
@@ -1183,18 +1178,6 @@ impl Ssl {
         .unwrap_or_else(ptr::null)
     }
 
-    fn set_bio(&mut self, bio: bio::Bio) {
-        self.bio = Some(bio);
-    }
-
-    fn set_bio_pair(&mut self, rbio: Option<*mut bio::BIO>, wbio: Option<*mut bio::BIO>) {
-        if let Some(bio) = &mut self.bio {
-            bio.update(rbio, wbio);
-        } else {
-            self.bio = Some(bio::Bio::new_pair(rbio, wbio));
-        }
-    }
-
     fn get_rbio(&self) -> *mut bio::BIO {
         match &self.bio {
             Some(bio) => bio.borrow_read(),
@@ -1250,22 +1233,6 @@ impl Ssl {
         Ok(())
     }
 
-    /// Return an error if handshake is still in-progress.
-    ///
-    /// `SSL_accept`, `SSL_connect` and `SSL_do_handshake` must not report
-    /// success in that case, so report `WouldBlock` instead.  That is quiet
-    /// (it never reaches the error stack) and leaves `SSL_get_error` to
-    /// report `SSL_ERROR_WANT_READ`/`_WRITE` from the `BIO`'s retry flags,
-    /// which record whichever direction actually blocked.
-    fn check_handshake_complete(&self) -> Result<(), error::Error> {
-        match self.conn() {
-            Some(conn) if !conn.is_handshaking() => Ok(()),
-            _ => Err(error::Error::from_io(io::Error::from(
-                ErrorKind::WouldBlock,
-            ))),
-        }
-    }
-
     /// Take out the accepted client hello, with what is needed to answer it.
     fn prepare_server_conn(
         &mut self,
@@ -1278,7 +1245,7 @@ impl Ssl {
         let resolver = self
             .auth_keys
             .server_resolver()
-            .ok_or_else(|| error::Error::bad_data("missing server keys"))?;
+            .ok_or_else(|| error::Error::ssl(error::NO_SHARED_CIPHER))?;
 
         let versions = self
             .versions
@@ -1291,7 +1258,9 @@ impl Ssl {
             .with_cert_resolver(resolver);
 
         config.alpn_protocols = mem::take(&mut self.alpn);
-        config.max_early_data_size = self.max_early_data;
+        // Until there is `SSL_read_early_data`, the application would never see this data, although
+        // the client was told that it arrived. OpenSSL refuses it too, unless that is in use.
+        config.max_early_data_size = 0;
 
         if let Some(ticketer) = &self.ctx.get().ticketer {
             // "Session tickets are disabled" from level 3, see `SSL_CTX_set_security_level`.
@@ -1328,10 +1297,6 @@ impl Ssl {
             ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
             _ => None,
         }
-    }
-
-    fn want(&self) -> Want {
-        self.conn.want()
     }
 
     fn get_shutdown(&self) -> i32 {
@@ -1496,23 +1461,11 @@ impl From<HandshakeState> for c_uint {
     }
 }
 
-#[derive(Default)]
-struct Want {
-    read: bool,
-    write: bool,
-}
-
 #[derive(PartialEq, Debug, Clone, Copy)]
 enum ConnMode {
     Unknown,
     Client,
     Server,
-}
-
-#[repr(i32)]
-enum ShutdownResult {
-    Sent = 0,
-    Received = 1,
 }
 
 #[derive(Default)]
@@ -1542,7 +1495,7 @@ impl ShutdownFlags {
     }
 
     fn set(&mut self, flags: i32) {
-        self.0 |= flags & Self::PUBLIC;
+        self.0 = (self.0 & !Self::PUBLIC) | (flags & Self::PUBLIC);
     }
 
     fn get(&self) -> i32 {
@@ -1615,9 +1568,7 @@ impl EnabledVersions {
             .collect();
 
         if acceptable.is_empty() {
-            Err(error::Error::bad_data(&format!(
-                "no versions usable: method enabled {method_versions:?}, filter {self:?}"
-            )))
+            Err(error::Error::ssl(error::NO_PROTOCOLS_AVAILABLE))
         } else {
             Ok(acceptable)
         }

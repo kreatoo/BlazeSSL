@@ -3,16 +3,17 @@ use core::ffi::{c_int, c_uchar, c_void};
 use core::{ptr, slice};
 use std::sync::Arc;
 
-use openssl_sys::{SSL_TLSEXT_ERR_NOACK, SSL_TLSEXT_ERR_OK};
+use openssl_sys::{SSL_TLSEXT_ERR_ALERT_WARNING, SSL_TLSEXT_ERR_NOACK, SSL_TLSEXT_ERR_OK};
 use rustls::AlertDescription;
 
+use crate::connection::Want;
 use crate::entry::{
     _SSL_SESSION_free, SSL_CTX_alpn_select_cb_func, SSL_CTX_cert_cb_func,
     SSL_CTX_info_callback_func, SSL_CTX_new_session_cb, SSL_CTX_servername_callback_func,
     SSL_CTX_sess_get_cb, SSL_CTX_sess_remove_cb, SSL_client_hello_cb_func, SSL, SSL_CTX,
     SSL_SESSION,
 };
-use crate::error::Error;
+use crate::error::{self, Error};
 use crate::ffi;
 use crate::not_thread_safe::Shared;
 
@@ -68,7 +69,7 @@ impl AlpnCallbackConfig {
     /// Call a `SSL_CTX_alpn_select_cb_func` callback
     ///
     /// Returns the selected ALPN, or None, or an error.
-    pub fn invoke(&self, offer: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub fn invoke(&self, offer: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
         let Some(callback) = self.cb else {
             return Ok(None);
         };
@@ -94,7 +95,10 @@ impl AlpnCallbackConfig {
         } else if result == SSL_TLSEXT_ERR_NOACK {
             Ok(None)
         } else {
-            Err(Error::bad_data("alpn not chosen"))
+            Err(Refusal::Fatal(
+                Error::ssl(error::NO_APPLICATION_PROTOCOL),
+                AlertDescription::NoApplicationProtocol,
+            ))
         }
     }
 }
@@ -116,7 +120,7 @@ pub struct CertCallbackConfig {
 }
 
 impl CertCallbackConfig {
-    pub fn invoke(&self) -> Result<(), Error> {
+    pub fn invoke(&self) -> Result<(), Refusal> {
         let Some(callback) = self.cb else {
             return Ok(());
         };
@@ -125,8 +129,12 @@ impl CertCallbackConfig {
         let result = unsafe { callback(ssl, self.context) };
 
         match result {
-            1 => Ok(()),
-            _ => Err(Error::not_supported("SSL_CTX_cert_cb_func returned != 1")),
+            0 => Err(Refusal::Fatal(
+                Error::ssl(error::CERT_CB_ERROR),
+                AlertDescription::InternalError,
+            )),
+            i if i < 0 => Err(Refusal::AskAgain(Want::X509Lookup)),
+            _ => Ok(()),
         }
     }
 }
@@ -148,7 +156,7 @@ pub struct ServerNameCallbackConfig {
 }
 
 impl ServerNameCallbackConfig {
-    pub fn invoke(&self) -> Result<(), Error> {
+    pub fn invoke(&self) -> Result<(), Refusal> {
         let Some(callback) = self.cb else {
             return Ok(());
         };
@@ -159,10 +167,6 @@ impl ServerNameCallbackConfig {
         let mut alert = unrecognised_name;
         let result = unsafe { callback(ssl, &mut alert as *mut c_int, self.context) };
 
-        if alert != unrecognised_name {
-            log::trace!("NYI: customised alert during servername callback");
-        }
-
         match result {
             SSL_TLSEXT_ERR_OK => Ok(()),
             // in practice no client does anything if SNI is not acked, and rustls
@@ -171,8 +175,11 @@ impl ServerNameCallbackConfig {
                 log::trace!("NYI: SSL_TLSEXT_ERR_NOACK returned from SSL_CTX_servername_callback_func (acking the extension anyway)");
                 Ok(())
             }
-            _ => Err(Error::not_supported(
-                "SSL_CTX_servername_callback_func return error",
+            // TLS 1.3 has no warnings, and few clients look at them in TLS 1.2
+            SSL_TLSEXT_ERR_ALERT_WARNING => Ok(()),
+            _ => Err(Refusal::Fatal(
+                Error::ssl(error::CALLBACK_FAILED),
+                AlertDescription::from(alert as u8),
             )),
         }
     }
@@ -284,7 +291,15 @@ impl Info {
 
     fn val(&self) -> c_int {
         match self {
-            Self::AlertReceived(a) | Self::AlertSent(a) => u8::from(*a) as c_int,
+            Self::AlertReceived(a) | Self::AlertSent(a) => {
+                const WARNING: c_int = 1;
+                const FATAL: c_int = 2;
+                let level = match a {
+                    AlertDescription::CloseNotify => WARNING,
+                    _ => FATAL,
+                };
+                level << 8 | u8::from(*a) as c_int
+            }
         }
     }
 }
@@ -301,7 +316,7 @@ pub struct ClientHelloCallbackConfig {
 }
 
 impl ClientHelloCallbackConfig {
-    pub fn invoke(&self) -> Result<(), Error> {
+    pub fn invoke(&self) -> Result<(), Refusal> {
         let Some(callback) = self.cb else {
             return Ok(());
         };
@@ -312,18 +327,22 @@ impl ClientHelloCallbackConfig {
         let mut alert = internal_error;
         let result = unsafe { callback(ssl, &mut alert as *mut c_int, self.context) };
 
-        if alert != internal_error {
-            log::trace!("NYI: customised alert during client hello callback");
-        }
-
         match result {
-            i if i < 0 => Err(Error::not_supported(
-                "SSL_client_hello_cb_func requesting suspension",
-            )),
-            0 => Err(Error::not_supported(
-                "SSL_client_hello_cb_func returning error",
+            i if i < 0 => Err(Refusal::AskAgain(Want::ClientHelloCallback)),
+            0 => Err(Refusal::Fatal(
+                Error::ssl(error::CALLBACK_FAILED),
+                AlertDescription::from(alert as u8),
             )),
             _ => Ok(()),
         }
     }
+}
+
+/// How a callback can answer a client hello, other than by accepting it.
+#[derive(Debug)]
+pub enum Refusal {
+    /// Call it again when the application continues the handshake.
+    AskAgain(Want),
+    /// Report the error to the application, and send the alert to the client.
+    Fatal(Error, AlertDescription),
 }

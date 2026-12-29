@@ -938,8 +938,7 @@ fn haproxy() {
     let stderr =
         String::from_utf8(output.stderr.clone()).expect("haproxy stderr is not valid utf8");
 
-    // eventually we will want there to be zero of these.
-    assert!(stderr.matches("OpenSSL error").count() > 0);
+    assert_eq!(stderr.matches("OpenSSL error").count(), 0);
 }
 
 fn openssl_abi() -> &'static str {

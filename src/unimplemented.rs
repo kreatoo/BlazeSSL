@@ -12,8 +12,17 @@ use crate::ffi::clone_arc;
 
 include!(concat!(env!("OUT_DIR"), "/unimplemented.rs"));
 
-fn unsupported(name: &'static str) {
-    let _ = Error::not_supported(name).raise();
+/// Report that `name` does nothing.
+///
+/// Functions that only look something up put no error on the queue. OpenSSL's do not either, so
+/// callers take the result for "there is none" and go on. With OpenSSL 3, an error left behind
+/// would then make `SSL_get_error` report that the next operation on the connection failed.
+pub fn unsupported(name: &'static str) {
+    if name.contains("_get") {
+        log::warn!("{name} is not supported");
+    } else {
+        let _ = Error::not_supported(name).raise();
+    }
 }
 
 /// Zero an output argument, because callers may read it even though the call failed.
@@ -63,6 +72,17 @@ mod tests {
             .refused_settings
             .check()
             .is_err()
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn only_lookups_leave_no_error() {
+        use openssl_sys::{ERR_clear_error, ERR_get_error};
+        unsafe { ERR_clear_error() };
+        unsupported("SSL_get0_something");
+        assert_eq!(unsafe { ERR_get_error() }, 0);
+        unsupported("SSL_do_something");
+        assert_ne!(unsafe { ERR_get_error() }, 0);
     }
 
     #[test]

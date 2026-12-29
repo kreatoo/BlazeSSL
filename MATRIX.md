@@ -336,7 +336,7 @@
 | `SSL_get0_domain`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_group_name`  |  |  |  | :white_check_mark: |
 | `SSL_get0_listener`  |  |  |  | :exclamation: [^stub] |
-| `SSL_get0_next_proto_negotiated` [^nextprotoneg] |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_get0_next_proto_negotiated` [^nextprotoneg] |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get0_param`  |  |  |  | :white_check_mark: |
 | `SSL_get0_peer_CA_list`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_peer_certificate`  |  |  |  | :white_check_mark: |
@@ -464,13 +464,13 @@
 | `SSL_new_listener_from`  |  |  |  | :exclamation: [^stub] |
 | `SSL_new_session_ticket`  |  |  |  | :exclamation: [^stub] |
 | `SSL_new_stream`  |  |  |  | :exclamation: [^stub] |
-| `SSL_peek`  |  |  | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_peek_ex`  |  |  |  | :exclamation: [^stub] |
+| `SSL_peek`  |  |  | :white_check_mark: | :white_check_mark: |
+| `SSL_peek_ex`  |  |  |  | :white_check_mark: |
 | `SSL_pending`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_poll`  |  |  |  | :exclamation: [^stub] |
 | `SSL_read`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_read_early_data`  |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_read_ex`  |  |  |  | :exclamation: [^stub] |
+| `SSL_read_ex`  |  |  |  | :white_check_mark: |
 | `SSL_renegotiate`  |  |  |  | :exclamation: [^stub] |
 | `SSL_renegotiate_abbreviated`  |  |  |  | :exclamation: [^stub] |
 | `SSL_renegotiate_pending`  |  |  | :white_check_mark: | :white_check_mark: |
@@ -587,7 +587,7 @@
 | `SSL_want`  |  |  |  | :white_check_mark: |
 | `SSL_write`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_write_early_data`  |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_write_ex`  |  |  |  | :exclamation: [^stub] |
+| `SSL_write_ex`  |  |  |  | :white_check_mark: |
 | `SSL_write_ex2`  |  |  |  | :exclamation: [^stub] |
 | `SSLv3_client_method` [^deprecatedin_1_1_0] [^ssl3_method] |  |  |  | :exclamation: [^stub] |
 | `SSLv3_method` [^deprecatedin_1_1_0] [^ssl3_method] |  |  |  | :exclamation: [^stub] |

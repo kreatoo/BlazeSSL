@@ -1,10 +1,12 @@
-use core::ffi::{c_int, c_long};
+use core::ffi::{c_int, c_long, c_ulong};
 use core::ptr;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 
+#[cfg(not(miri))]
+use openssl_sys::OpenSSL_version_num;
 use openssl_sys::{ERR_new, ERR_set_error, ERR_RFLAGS_OFFSET, ERR_RFLAG_FATAL};
 use rustls::pki_types::pem;
-use rustls::AlertDescription;
+use rustls::{AlertDescription, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 
 // See openssl/err.h for the source of these magic numbers.
 
@@ -18,6 +20,48 @@ enum Lib {
     User = 128,
 }
 
+// The reason codes of `sslerr.h` that we report.
+pub const NO_SUITABLE_KEY_SHARE: c_int = 101;
+pub const INCONSISTENT_EXTMS: c_int = 104;
+pub const BAD_KEY_SHARE: c_int = 108;
+pub const BAD_EXTENSION: c_int = 110;
+pub const MISSING_SIGALGS_EXTENSION: c_int = 112;
+pub const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
+pub const TOO_MANY_KEY_UPDATES: c_int = 132;
+pub const CERTIFICATE_VERIFY_FAILED: c_int = 134;
+pub const CONNECTION_TYPE_NOT_SET: c_int = 144;
+pub const ENCRYPTED_LENGTH_TOO_LONG: c_int = 150;
+pub const EXCESSIVE_MESSAGE_SIZE: c_int = 152;
+pub const HTTPS_PROXY_REQUEST: c_int = 155;
+pub const HTTP_REQUEST: c_int = 156;
+pub const LENGTH_MISMATCH: c_int = 159;
+pub const NO_PROTOCOLS_AVAILABLE: c_int = 191;
+pub const NO_SHARED_CIPHER: c_int = 193;
+pub const PEER_DID_NOT_RETURN_A_CERTIFICATE: c_int = 199;
+pub const PROTOCOL_IS_SHUTDOWN: c_int = 207;
+pub const READ_BIO_NOT_SET: c_int = 211;
+pub const CALLBACK_FAILED: c_int = 234;
+pub const NO_APPLICATION_PROTOCOL: c_int = 235;
+pub const UNEXPECTED_MESSAGE: c_int = 244;
+pub const UNEXPECTED_RECORD: c_int = 245;
+pub const BINDER_DOES_NOT_VERIFY: c_int = 253;
+pub const UNSUPPORTED_PROTOCOL: c_int = 258;
+pub const WRONG_CIPHER_RETURNED: c_int = 261;
+pub const WRONG_VERSION_NUMBER: c_int = 267;
+pub const BAD_LENGTH: c_int = 271;
+pub const UNINITIALIZED: c_int = 276;
+pub const DECRYPTION_FAILED_OR_BAD_RECORD_MAC: c_int = 281;
+pub const APPLICATION_DATA_AFTER_CLOSE_NOTIFY: c_int = 291;
+pub const UNEXPECTED_EOF_WHILE_READING: c_int = 294;
+#[cfg(not(miri))]
+pub const RECORD_LAYER_FAILURE: c_int = 313;
+pub const WRONG_SIGNATURE_TYPE: c_int = 370;
+pub const CERT_CB_ERROR: c_int = 377;
+pub const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
+pub const TOO_MANY_WARN_ALERTS: c_int = 409;
+/// This one is not specific to TLS, see `Reason`.
+pub const INTERNAL_ERROR: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 259;
+
 const ERR_RFLAG_COMMON: i32 = 0x2i32 << ERR_RFLAGS_OFFSET;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -26,8 +70,8 @@ enum Reason {
     InternalError,
     OperationFailed,
     Unsupported,
-    WouldBlock,
-    CertificateVerifyFailed,
+    /// One of the reason codes above.
+    Ssl(c_int),
     Alert(AlertDescription),
 }
 
@@ -40,9 +84,7 @@ impl From<Reason> for c_int {
             InternalError => (ERR_RFLAG_FATAL as Self) | ERR_RFLAG_COMMON | 259,
             OperationFailed => (ERR_RFLAG_FATAL as Self) | ERR_RFLAG_COMMON | 263,
             Unsupported => ERR_RFLAG_COMMON | 268,
-            WouldBlock => 0,
-            // `sslerr.h`
-            CertificateVerifyFailed => 134,
+            Ssl(reason) => reason,
             Alert(alert) => 1000 + u8::from(alert) as Self,
         }
     }
@@ -88,23 +130,40 @@ impl Error {
         }
     }
 
+    /// An error that has a reason code of its own.
+    pub fn ssl(reason: c_int) -> Self {
+        Self {
+            lib: Lib::Ssl,
+            reason: Reason::Ssl(reason),
+            string: None,
+        }
+    }
+
+    pub fn from_alert(alert: AlertDescription) -> Self {
+        Self {
+            lib: Lib::Ssl,
+            reason: Reason::Alert(alert),
+            string: Some(format!("SSL alert number {}", u8::from(alert))),
+        }
+    }
+
     pub fn from_rustls(err: rustls::Error) -> Self {
         match err {
-            rustls::Error::AlertReceived(alert) => Self {
-                lib: Lib::Ssl,
-                reason: Reason::Alert(alert),
-                string: Some(format!("SSL alert number {}", u8::from(alert))),
-            },
-            rustls::Error::InvalidCertificate(_) => Self {
-                lib: Lib::Ssl,
-                reason: Reason::CertificateVerifyFailed,
-                string: Some(err.to_string()),
-            },
+            rustls::Error::AlertReceived(alert) => Self::from_alert(alert),
             _ => Self {
-                lib: Lib::User,
-                reason: Reason::OperationFailed,
+                lib: Lib::Ssl,
+                reason: Reason::Ssl(reason_for(&err)),
                 string: Some(err.to_string()),
             },
+        }
+    }
+
+    /// The alert to send when we refuse a client because of this error.
+    pub fn alert(&self) -> AlertDescription {
+        match self.reason {
+            Reason::Ssl(NO_SHARED_CIPHER) => AlertDescription::HandshakeFailure,
+            Reason::Ssl(NO_PROTOCOLS_AVAILABLE) => AlertDescription::ProtocolVersion,
+            _ => AlertDescription::InternalError,
         }
     }
 
@@ -116,56 +175,123 @@ impl Error {
         }
     }
 
+    /// For files that cannot be read.
     pub fn from_io(err: std::io::Error) -> Self {
-        match err.kind() {
-            std::io::ErrorKind::WouldBlock => Self {
-                lib: Lib::User,
-                reason: Reason::WouldBlock,
-                string: None,
-            },
-            _ => Self {
-                lib: Lib::User,
-                reason: Reason::OperationFailed,
-                string: Some(err.to_string()),
-            },
+        Self {
+            lib: Lib::User,
+            reason: Reason::OperationFailed,
+            string: Some(err.to_string()),
         }
     }
 
     /// Add this error to the openssl error stack.
     pub fn raise(self) -> Self {
-        if self.quiet() {
-            return self;
-        }
-
         log::error!("raising {self:?}");
-        let cstr = CString::new(
-            self.string
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", self.reason)),
-        )
-        .unwrap();
-        unsafe {
-            ERR_new();
-            // nb. miri cannot do variadic functions, so we define a miri-only equivalent
-            #[cfg(not(miri))]
-            ERR_set_error(
-                self.lib as c_int,
-                self.reason.into(),
-                c"%s".as_ptr(),
-                cstr.as_ptr(),
-            );
-            #[cfg(miri)]
-            crate::miri::ERR_set_error(self.lib as c_int, self.reason.into(), cstr.as_ptr());
+        let text = match (&self.string, self.reason) {
+            (Some(text), _) => Some(text.clone()),
+            // these have a text of their own
+            (None, Reason::Ssl(_)) => None,
+            (None, reason) => Some(format!("{reason:?}")),
+        };
+        let text = text.and_then(|text| CString::new(text).ok());
+        add_to_queue(self.lib, self.reason.into(), text.as_deref());
+
+        // OpenSSL 3.2 has these
+        #[cfg(not(miri))]
+        if unsafe { OpenSSL_version_num() } >= 0x3020_0000 {
+            for reason in self.followed_by() {
+                add_to_queue(Lib::Ssl, *reason, None);
+            }
         }
         self
     }
 
-    /// `WouldBlock` errors never make it on the error stack.
-    ///
-    /// They are usual in the use of non-blocking BIOs.
-    fn quiet(&self) -> bool {
-        self.reason == Reason::WouldBlock
+    /// The reason codes that OpenSSL adds after this one.
+    #[cfg(not(miri))]
+    fn followed_by(&self) -> &'static [c_int] {
+        match self.reason {
+            Reason::Ssl(DECRYPTION_FAILED_OR_BAD_RECORD_MAC) => &[RECORD_LAYER_FAILURE],
+            Reason::Ssl(READ_BIO_NOT_SET) => &[RECORD_LAYER_FAILURE, RECORD_LAYER_FAILURE],
+            _ => &[],
+        }
     }
+}
+
+fn add_to_queue(lib: Lib, reason: c_int, text: Option<&CStr>) {
+    let format = text.map_or(ptr::null(), |_| c"%s".as_ptr());
+    let text = text.map_or(ptr::null(), CStr::as_ptr);
+    unsafe {
+        ERR_new();
+        // nb. miri cannot do variadic functions, so we define a miri-only equivalent
+        #[cfg(not(miri))]
+        ERR_set_error(lib as c_int, reason, format, text);
+        #[cfg(miri)]
+        crate::miri::ERR_set_error(
+            lib as c_int,
+            reason,
+            if format.is_null() { c"".as_ptr() } else { text },
+        );
+    }
+}
+
+/// Find the reason code that OpenSSL would give, or the nearest one.
+fn reason_for(err: &rustls::Error) -> c_int {
+    use rustls::Error as Tls;
+    match err {
+        Tls::InvalidCertificate(_) => CERTIFICATE_VERIFY_FAILED,
+        Tls::NoCertificatesPresented => PEER_DID_NOT_RETURN_A_CERTIFICATE,
+        Tls::NoApplicationProtocol => NO_APPLICATION_PROTOCOL,
+        Tls::DecryptError => DECRYPTION_FAILED_OR_BAD_RECORD_MAC,
+        Tls::PeerSentOversizedRecord => ENCRYPTED_LENGTH_TOO_LONG,
+        Tls::InappropriateMessage { .. } | Tls::InappropriateHandshakeMessage { .. } => {
+            UNEXPECTED_MESSAGE
+        }
+        Tls::InvalidMessage(invalid) => match invalid {
+            InvalidMessage::UnknownProtocolVersion => WRONG_VERSION_NUMBER,
+            InvalidMessage::InvalidContentType => UNEXPECTED_RECORD,
+            InvalidMessage::UnexpectedMessage(_) => UNEXPECTED_MESSAGE,
+            InvalidMessage::MessageTooLarge => ENCRYPTED_LENGTH_TOO_LONG,
+            InvalidMessage::DuplicateExtension(_) => BAD_EXTENSION,
+            _ => LENGTH_MISMATCH,
+        },
+        Tls::PeerIncompatible(incompatible) => match incompatible {
+            PeerIncompatible::NoCipherSuitesInCommon => NO_SHARED_CIPHER,
+            PeerIncompatible::ServerDoesNotSupportTls12Or13
+            | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+            | PeerIncompatible::SupportedVersionsExtensionRequired
+            | PeerIncompatible::Tls12NotOffered
+            | PeerIncompatible::Tls12NotOfferedOrEnabled => UNSUPPORTED_PROTOCOL,
+            PeerIncompatible::NoKxGroupsInCommon | PeerIncompatible::KeyShareExtensionRequired => {
+                NO_SUITABLE_KEY_SHARE
+            }
+            PeerIncompatible::NoCertificateRequestSignatureSchemesInCommon
+            | PeerIncompatible::NoSignatureSchemesInCommon => NO_SUITABLE_SIGNATURE_ALGORITHM,
+            PeerIncompatible::SignatureAlgorithmsExtensionRequired => MISSING_SIGALGS_EXTENSION,
+            PeerIncompatible::ExtendedMasterSecretExtensionRequired => INCONSISTENT_EXTMS,
+            _ => BAD_EXTENSION,
+        },
+        Tls::PeerMisbehaved(misbehaved) => match misbehaved {
+            PeerMisbehaved::SelectedUnofferedCipherSuite
+            | PeerMisbehaved::SelectedUnusableCipherSuiteForVersion
+            | PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry => WRONG_CIPHER_RETURNED,
+            PeerMisbehaved::SignedKxWithWrongAlgorithm
+            | PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme => WRONG_SIGNATURE_TYPE,
+            PeerMisbehaved::TooManyWarningAlertsReceived => TOO_MANY_WARN_ALERTS,
+            PeerMisbehaved::TooManyKeyUpdateRequests => TOO_MANY_KEY_UPDATES,
+            PeerMisbehaved::IncorrectBinder => BINDER_DOES_NOT_VERIFY,
+            PeerMisbehaved::InvalidKeyShare => BAD_KEY_SHARE,
+            PeerMisbehaved::MissingKeyShare => NO_SUITABLE_KEY_SHARE,
+            _ => BAD_EXTENSION,
+        },
+        _ => INTERNAL_ERROR,
+    }
+}
+
+/// Whether an error on the queue is an `errno` value. This is `ERR_GET_LIB(code) == ERR_LIB_SYS`.
+pub fn is_system_error(code: c_ulong) -> bool {
+    const ERR_SYSTEM_FLAG: c_ulong = 0x8000_0000;
+    const ERR_LIB_SYS: c_ulong = 2;
+    code & ERR_SYSTEM_FLAG != 0 || (code >> 23) & 0xff == ERR_LIB_SYS
 }
 
 // These conversions determine how errors are reported from entry point

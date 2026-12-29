@@ -34,19 +34,19 @@ Phase 0 is finished. Every row below is the output of `ci/test.sh` on x86-64.
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 41 of 41 | 22 of 22 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 41 of 41 | 22 of 22 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 41 of 41 | 22 of 22 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 41 of 41 | 22 of 22 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 44 of 44 | 24 of 24 | nginx, haproxy, curl, openssl |
 
-Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Two
-tests, `verify` and `reentrant`, are new. Python on Arch still uses OpenSSL 3.
+Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Four
+tests, `verify`, `reentrant`, `errors` and `random`, are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
 - [x] Certificate checks through libcrypto, with callbacks
 - [x] No Rust reference held while application code runs
-- [ ] `SSL_get_error`, return values and the error queue
+- [x] `SSL_get_error`, return values and the error queue
 - [ ] Cipher strings, group lists and signature algorithm lists
 - [ ] The `SSL_ctrl` commands that programs use
 - [ ] Protocol versions switched off through `SSL_set_options`
@@ -70,11 +70,25 @@ Phase 1:
 These fail cleanly instead of working:
 
 - TLS 1.0 and 1.1, CBC and static-RSA cipher suites, renegotiation, custom extensions (refused by design)
-- DTLS, SRP, external pre-shared keys, post-handshake client authentication
+- DTLS, SRP, external pre-shared keys, post-handshake client authentication, early data (0-RTT)
 - Server-side Encrypted Client Hello (on the rustls roadmap)
 - OpenSSL's own QUIC connection API
 
 Saved sessions and session tickets are not interchangeable with real OpenSSL.
+
+Smaller differences in errors:
+
+- After something that is not TLS, such as an HTTP request, OpenSSL 3 lets the application go on with the
+  handshake, and it fails later. Ours stays failed, as in OpenSSL 4.
+- Where OpenSSL 3.0 and 3.1 differ from 3.2 and later, ours follows the later ones: what `SSL_want` returns when
+  nothing waits, `SSL_has_pending` after the peer closed the connection, and `SSL_shutdown` with a write unfinished
+  (3.0 breaks the connection, later ones only refuse).
+- When a connection ends without a `close_notify`, OpenSSL still sends an alert. rustls has no way to do that. The
+  application sees the same error.
+- A handshake message over 64 KiB is refused, which is a limit in rustls. OpenSSL accepts certificate chains of
+  100 KiB by default.
+- For some malformed messages the reason code is the nearest one, not the same one.
+- A repeated `SSL_write` may use another buffer even without `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`.
 
 ## Benchmarks
 

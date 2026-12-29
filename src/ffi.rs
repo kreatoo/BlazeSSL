@@ -361,62 +361,48 @@ macro_rules! try_box_from_ptr {
 
 pub(crate) use try_box_from_ptr;
 
-/// Makes a slice from a pointer and signed length.
-///
-/// An error is returned if the pointer is null or the length is negative.
-///
-/// In the three-argument version, the error code returned can be specified to
-/// deal with inconsistent return value usages (eg. `SSL_read`).
-macro_rules! try_slice_int {
-    ( $ptr:expr, $count:expr ) => {
-        if $ptr.is_null() || $count < 0 {
-            return $crate::error::Error::null_pointer().raise().into();
-        } else {
-            unsafe { ::core::slice::from_raw_parts($ptr, $count as usize) }
-        }
-    };
-    ( $ptr:expr, $count:expr, $error_code:expr ) => {
-        if $ptr.is_null() || $count < 0 {
-            $crate::error::Error::null_pointer().raise();
-            return $error_code;
-        } else {
-            unsafe { ::core::slice::from_raw_parts($ptr, $count as usize) }
+/// Makes a mutable reference to an output argument, or returns an error if it is null.
+macro_rules! try_output {
+    ( $ptr:expr ) => {
+        match unsafe { $ptr.as_mut() } {
+            Some(value) => value,
+            None => return $crate::error::Error::null_pointer().raise().into(),
         }
     };
 }
 
-pub(crate) use try_slice_int;
+pub(crate) use try_output;
 
-/// Makes a mutable slice from a pointer and signed length.
+/// Makes a mutable slice from a pointer and length.
 ///
-/// An error is returned if the pointer is null or the length is negative.
-///
-/// In the three-argument version, the error code returned can be specified to
-/// deal with inconsistent return value usages (eg. `SSL_read`).
-macro_rules! try_mut_slice_int {
-    ( $ptr:expr, $count:expr ) => {
-        if $ptr.is_null() || $count < 0 {
-            return $crate::error::Error::null_pointer().raise().into();
-        } else {
-            unsafe { ::core::slice::from_raw_parts_mut($ptr, $count as usize) }
-        }
-    };
+/// Returns the given error code if the pointer is null, because functions differ in that (eg.
+/// `SSL_read`).
+macro_rules! try_mut_slice {
     ( $ptr:expr, $count:expr, $error_code:expr ) => {
-        if $ptr.is_null() || $count < 0 {
+        if $ptr.is_null() {
             $crate::error::Error::null_pointer().raise();
             return $error_code;
         } else {
-            unsafe { ::core::slice::from_raw_parts_mut($ptr, $count as usize) }
+            unsafe { ::core::slice::from_raw_parts_mut($ptr, $count) }
         }
     };
 }
 
-pub(crate) use try_mut_slice_int;
+pub(crate) use try_mut_slice;
 
+/// The same for a slice that is not mutable.
 macro_rules! try_slice {
     ( $ptr:expr, $count:expr ) => {
         if $ptr.is_null() {
             return $crate::error::Error::null_pointer().raise().into();
+        } else {
+            unsafe { ::core::slice::from_raw_parts($ptr, $count) }
+        }
+    };
+    ( $ptr:expr, $count:expr, $error_code:expr ) => {
+        if $ptr.is_null() {
+            $crate::error::Error::null_pointer().raise();
+            return $error_code;
         } else {
             unsafe { ::core::slice::from_raw_parts($ptr, $count) }
         }

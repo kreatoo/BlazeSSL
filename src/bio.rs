@@ -1,6 +1,8 @@
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
-use core::ptr;
+use core::{mem, ptr};
 use std::io;
+
+use crate::error;
 
 // nb. cannot use any BIO types from openssl_sys: it doesn't
 // have the internal type for BIO_METHOD, and once we provide
@@ -15,6 +17,10 @@ pub struct Bio {
     read: *mut BIO,
     write: *mut BIO,
     record_limit: RecordLimit,
+    /// Something was written since the last flush.
+    unflushed: bool,
+    /// `errno` after the last failure, or zero.
+    errno: c_int,
 }
 
 impl Bio {
@@ -31,6 +37,8 @@ impl Bio {
             read,
             write,
             record_limit: RecordLimit::default(),
+            unflushed: false,
+            errno: 0,
         }
     }
 
@@ -47,9 +55,38 @@ impl Bio {
             read: null_2,
             write: null_2,
             record_limit: RecordLimit::default(),
+            unflushed: false,
+            errno: 0,
         };
         ret.update(rbio, wbio);
         ret
+    }
+
+    /// Another owner of the BIOs that some `Bio` has, from `borrow_read` and `borrow_write`.
+    pub fn share(read: *mut BIO, write: *mut BIO) -> Self {
+        for bio in [read, write] {
+            if !bio.is_null() {
+                unsafe { BIO_up_ref(bio) };
+            }
+        }
+        Self {
+            read,
+            write,
+            record_limit: RecordLimit::default(),
+            unflushed: false,
+            errno: 0,
+        }
+    }
+
+    /// Go on where `earlier` was, as far as this has the same BIOs.
+    pub fn continue_from(&mut self, earlier: &mut Self) {
+        self.errno = earlier.errno;
+        if ptr::eq(self.read, earlier.read) {
+            self.record_limit = mem::take(&mut earlier.record_limit);
+        }
+        if ptr::eq(self.write, earlier.write) {
+            self.unflushed = earlier.unflushed;
+        }
     }
 
     /// Update this object with a pair of raw BIO pointers.
@@ -82,8 +119,8 @@ impl Bio {
                 // is not the same as the previously set value then one reference
                 // is consumed for the rbio.
                 if ptr::eq(rbio, wbio) && !ptr::eq(rbio, self.read) {
-                    unsafe {
-                        BIO_up_ref(rbio);
+                    if !rbio.is_null() {
+                        unsafe { BIO_up_ref(rbio) };
                     }
                     self.set_read(rbio);
                     self.set_write(wbio);
@@ -174,12 +211,77 @@ impl Bio {
         }
     }
 
-    pub fn read_would_block(&self) -> bool {
-        bio_should_retry_read(self.read)
+    /// What the `BIO` for reading waits for, if it should be tried again.
+    pub fn read_retry(&self) -> Option<Retry> {
+        Retry::of(self.read, [Retry::Read, Retry::Write])
     }
 
-    pub fn write_would_block(&self) -> bool {
-        bio_should_retry_write(self.write)
+    /// The same for the `BIO` for writing.
+    pub fn write_retry(&self) -> Option<Retry> {
+        Retry::of(self.write, [Retry::Write, Retry::Read])
+    }
+
+    /// Flush the `BIO`, if anything was written since the last time.
+    ///
+    /// This is not `io::Write::flush`, because OpenSSL does not do it for application data.
+    pub fn flush_written(&mut self) -> io::Result<()> {
+        const BIO_CTRL_FLUSH: c_int = 11;
+        if self.unflushed {
+            clear_errno();
+            if unsafe { BIO_ctrl(self.write, BIO_CTRL_FLUSH, 0, ptr::null_mut()) } <= 0 {
+                // OpenSSL always tries this again
+                self.errno = errno();
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.unflushed = false;
+        }
+        Ok(())
+    }
+
+    /// Whether a part of a record was read, but not the rest.
+    pub fn inside_record(&self) -> bool {
+        self.record_limit.header_used > 0 || self.record_limit.body_started
+    }
+
+    /// Whether a record was read to its end, and nothing of the next one.
+    pub fn between_records(&self) -> bool {
+        self.record_limit.header_used == 0 && self.record_limit.body_remaining == 0
+    }
+
+    /// Make the `BIO` for reading look as if it had nothing more, so that the application waits.
+    pub fn pretend_read_blocked(&mut self) {
+        const BIO_RETRY_FLAGS: c_int = 0x0f;
+        const BIO_FLAGS_READ_AND_SHOULD_RETRY: c_int = 0x09;
+        if !self.read.is_null() {
+            unsafe {
+                BIO_clear_flags(self.read, BIO_RETRY_FLAGS);
+                BIO_set_flags(self.read, BIO_FLAGS_READ_AND_SHOULD_RETRY);
+            }
+        }
+    }
+
+    /// The reason code for a peer that does not speak TLS, going by the first bytes it sent.
+    pub fn not_tls(&self) -> Option<c_int> {
+        self.record_limit.first_header.and_then(not_tls)
+    }
+
+    /// Whether the last failure was because the peer closed the socket.
+    pub fn peer_is_gone(&self) -> bool {
+        let kind = io::Error::from_raw_os_error(self.errno).kind();
+        matches!(
+            kind,
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        )
+    }
+
+    /// Start an operation, which has not failed yet.
+    pub fn forget_errno(&mut self) {
+        self.errno = 0;
+    }
+
+    /// Set `errno` for the application to what it was after the last failure.
+    pub fn restore_errno(&self) {
+        set_errno(self.errno);
     }
 
     /// Returns `read`.
@@ -219,9 +321,16 @@ struct RecordLimit {
     /// Bytes of the current record's body still to be read.
     body_remaining: usize,
 
+    /// Whether some of that body was read. OpenSSL reports such data in `SSL_has_pending`, but not
+    /// a header on its own.
+    body_started: bool,
+
     /// The record header, while we have less than all of it.
     header: [u8; Self::HEADER_LEN],
     header_used: usize,
+
+    /// The first record header of the connection.
+    first_header: Option<[u8; Self::HEADER_LEN]>,
 }
 
 impl RecordLimit {
@@ -238,6 +347,7 @@ impl RecordLimit {
         debug_assert!(data.len() <= self.allowance());
         if self.body_remaining > 0 {
             self.body_remaining -= data.len().min(self.body_remaining);
+            self.body_started = self.body_remaining > 0;
             return;
         }
 
@@ -248,6 +358,7 @@ impl RecordLimit {
         if self.header_used == Self::HEADER_LEN {
             self.body_remaining = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
             self.header_used = 0;
+            self.first_header.get_or_insert(self.header);
         }
     }
 
@@ -260,6 +371,7 @@ impl io::Read for Bio {
         let buf = &mut buf[..allowance];
 
         let mut read_bytes = 0;
+        clear_errno();
         let rc = unsafe {
             BIO_read_ex(
                 self.read,
@@ -268,6 +380,7 @@ impl io::Read for Bio {
                 &mut read_bytes,
             )
         };
+        self.errno = errno();
 
         match rc {
             1 => {
@@ -275,15 +388,9 @@ impl io::Read for Bio {
                 self.record_limit.update(&buf[..read_bytes]);
                 Ok(read_bytes)
             }
-            _ => {
-                if bio_in_eof(self.read) {
-                    Ok(0)
-                } else if bio_should_retry_read(self.read) {
-                    Err(io::ErrorKind::WouldBlock.into())
-                } else {
-                    Err(io::Error::other("BIO_read_ex failed"))
-                }
-            }
+            _ if should_retry(self.read) => Err(io::ErrorKind::WouldBlock.into()),
+            _ if eof(self.read) => Ok(0),
+            _ => Err(io::Error::other("BIO_read_ex failed")),
         }
     }
 }
@@ -291,6 +398,7 @@ impl io::Read for Bio {
 impl io::Write for Bio {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut written_bytes = 0;
+        clear_errno();
         let rc = unsafe {
             BIO_write_ex(
                 self.write,
@@ -299,16 +407,15 @@ impl io::Write for Bio {
                 &mut written_bytes,
             )
         };
+        self.errno = errno();
 
         match rc {
-            1 => Ok(written_bytes),
-            _ => {
-                if bio_should_retry_write(self.write) {
-                    Err(io::ErrorKind::WouldBlock.into())
-                } else {
-                    Err(io::Error::other("BIO_write_ex failed"))
-                }
+            1 => {
+                self.unflushed = true;
+                Ok(written_bytes)
             }
+            _ if should_retry(self.write) => Err(io::ErrorKind::WouldBlock.into()),
+            _ => Err(io::Error::other("BIO_write_ex failed")),
         }
     }
 
@@ -410,21 +517,83 @@ pub type BIO = OpaqueBio;
 #[allow(clippy::upper_case_acronyms)]
 pub type BIO_METHOD = bio_method_st;
 
-fn bio_should_retry_read(b: *const BIO) -> bool {
-    const BIO_FLAGS_READ: c_int = 0x01;
-    const BIO_SHOULD_RETRY: c_int = 0x08;
-    unsafe { BIO_test_flags(b, BIO_SHOULD_RETRY | BIO_FLAGS_READ) != 0 }
+/// What a `BIO` needs before it should be tried again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Retry {
+    Read,
+    Write,
+    Connect,
+    Accept,
+    Other,
 }
 
-fn bio_should_retry_write(b: *const BIO) -> bool {
-    const BIO_FLAGS_WRITE: c_int = 0x02;
-    const BIO_SHOULD_RETRY: c_int = 0x08;
-    unsafe { BIO_test_flags(b, BIO_SHOULD_RETRY | BIO_FLAGS_WRITE) != 0 }
+impl Retry {
+    /// `order` says which of reading and writing to look for first.
+    fn of(bio: *mut BIO, order: [Self; 2]) -> Option<Self> {
+        const BIO_FLAGS_READ: c_int = 0x01;
+        const BIO_FLAGS_WRITE: c_int = 0x02;
+        const BIO_FLAGS_IO_SPECIAL: c_int = 0x04;
+        const BIO_RR_CONNECT: c_int = 2;
+        const BIO_RR_ACCEPT: c_int = 3;
+
+        if bio.is_null() {
+            return None;
+        }
+        let has = |flag| unsafe { BIO_test_flags(bio, flag) != 0 };
+        for direction in order {
+            let flag = match direction {
+                Self::Read => BIO_FLAGS_READ,
+                _ => BIO_FLAGS_WRITE,
+            };
+            if has(flag) {
+                return Some(direction);
+            }
+        }
+        if !has(BIO_FLAGS_IO_SPECIAL) {
+            return None;
+        }
+        Some(match unsafe { BIO_get_retry_reason(bio) } {
+            BIO_RR_CONNECT => Self::Connect,
+            BIO_RR_ACCEPT => Self::Accept,
+            _ => Self::Other,
+        })
+    }
 }
 
-fn bio_in_eof(b: *const BIO) -> bool {
-    const BIO_IN_EOF: c_int = 0x800;
-    unsafe { BIO_test_flags(b, BIO_IN_EOF) != 0 }
+fn should_retry(b: *const BIO) -> bool {
+    const BIO_FLAGS_SHOULD_RETRY: c_int = 0x08;
+    !b.is_null() && unsafe { BIO_test_flags(b, BIO_FLAGS_SHOULD_RETRY) != 0 }
+}
+
+fn eof(b: *mut BIO) -> bool {
+    const BIO_CTRL_EOF: c_int = 2;
+    !b.is_null() && unsafe { BIO_ctrl(b, BIO_CTRL_EOF, 0, ptr::null_mut()) != 0 }
+}
+
+fn not_tls(header: [u8; RecordLimit::HEADER_LEN]) -> Option<c_int> {
+    match &header {
+        [b'G', b'E', b'T', b' ', _]
+        | [b'P', b'O', b'S', b'T', b' ']
+        | [b'H', b'E', b'A', b'D', b' ']
+        | [b'P', b'U', b'T', b' ', _] => Some(error::HTTP_REQUEST),
+        b"CONNE" => Some(error::HTTPS_PROXY_REQUEST),
+        [_, 3, ..] => None,
+        _ => Some(error::WRONG_VERSION_NUMBER),
+    }
+}
+
+/// `BIO`s report the cause of a failure in `errno`, and programs read it after `SSL_get_error`.
+fn errno() -> c_int {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn set_errno(value: c_int) {
+    // SAFETY: this is always a valid pointer, to a variable of this thread.
+    unsafe { *__errno_location() = value };
+}
+
+pub fn clear_errno() {
+    set_errno(0);
 }
 
 extern "C" {
@@ -435,12 +604,27 @@ extern "C" {
     fn BIO_write_ex(b: *mut BIO, data: *const c_void, dlen: usize, written: *mut usize) -> c_int;
     fn BIO_up_ref(b: *mut BIO) -> c_int;
     fn BIO_test_flags(b: *const BIO, flags: c_int) -> c_int;
+    fn BIO_ctrl(b: *mut BIO, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
+    fn BIO_get_retry_reason(b: *mut BIO) -> c_int;
+    fn BIO_set_flags(b: *mut BIO, flags: c_int);
+    fn BIO_clear_flags(b: *mut BIO, flags: c_int);
+    fn __errno_location() -> *mut c_int;
     fn BIO_s_null() -> *const BIO_METHOD;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RecordLimit;
+    use super::{not_tls, RecordLimit};
+    use crate::error;
+
+    #[test]
+    fn recognises_what_is_not_tls() {
+        assert_eq!(not_tls(*b"\x16\x03\x01\x02\x00"), None);
+        assert_eq!(not_tls(*b"GET /"), Some(error::HTTP_REQUEST));
+        assert_eq!(not_tls(*b"POST "), Some(error::HTTP_REQUEST));
+        assert_eq!(not_tls(*b"CONNE"), Some(error::HTTPS_PROXY_REQUEST));
+        assert_eq!(not_tls(*b"SSH-2"), Some(error::WRONG_VERSION_NUMBER));
+    }
 
     #[test]
     fn stops_at_record_boundary() {
@@ -448,6 +632,18 @@ mod tests {
         // header first, then the body: two reads, and never more.
         assert_eq!(drive(&mut limit, &record(64), usize::MAX), 2);
         assert_eq!(limit.allowance(), RecordLimit::HEADER_LEN);
+    }
+
+    #[test]
+    fn a_header_alone_is_not_inside_the_body() {
+        let mut limit = RecordLimit::default();
+        let record = record(64);
+        limit.update(&record[..5]);
+        assert!(!limit.body_started);
+        limit.update(&record[5..6]);
+        assert!(limit.body_started);
+        limit.update(&record[6..]);
+        assert!(!limit.body_started);
     }
 
     #[test]

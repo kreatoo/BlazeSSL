@@ -98,6 +98,8 @@ static int servername(SSL *ssl, int *alert, void *arg) {
   printf("  asked for %s\n",
          SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name));
   printf("  connection inside a callback: %d\n", plain_connection());
+  /* This changes nothing, and takes no references. */
+  SSL_set_bio(ssl, SSL_get_rbio(ssl), SSL_get_wbio(ssl));
   poke("server name, afterwards", ssl);
   return SSL_TLSEXT_ERR_OK;
 }
@@ -120,6 +122,9 @@ static int alpn(SSL *ssl, const unsigned char **out, unsigned char *out_len,
 
 static int verify(int ok, X509_STORE_CTX *store) {
   if (X509_STORE_CTX_get_error_depth(store) == 0) {
+    SSL *ssl =
+        X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx());
+    SSL_set_bio(ssl, SSL_get_rbio(ssl), SSL_get_wbio(ssl));
     poke("verify", X509_STORE_CTX_get_ex_data(
                        store, SSL_get_ex_data_X509_STORE_CTX_idx()));
   }

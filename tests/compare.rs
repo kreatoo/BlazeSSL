@@ -20,6 +20,18 @@ fn reentrant() {
     compare("reentrant");
 }
 
+#[test]
+#[ignore]
+fn errors() {
+    compare("errors");
+}
+
+#[test]
+#[ignore]
+fn random() {
+    compare("random");
+}
+
 /// Build `tests/{name}.c`, and run it with each library.
 fn compare(name: &str) {
     let program = format!("{}/{name}", env!("CARGO_TARGET_TMPDIR"));
