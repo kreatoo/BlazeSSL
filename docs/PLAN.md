@@ -28,19 +28,30 @@ part of `libssl.so.3`. Upstream history is kept so fixes can be merged in both d
 
 The function counts come from scanning 38 real programs. See `docs/research/consumer-usage-4.md`.
 
-## Phase 0 reference
+## Status
 
-Upstream's own tests on x86-64, before the library was split into two builds. Later phase 0 work must not
-do worse than the last row for each system.
+Phase 0 is finished. Every row below is the output of `ci/test.sh` on x86-64.
 
-| System | OpenSSL | Code | Unit tests | Integration tests |
-|---|---|---|---:|---:|
-| Ubuntu 24.04 | 3.0.13 | Upstream `744124a` | 28 of 28 | 20 of 20 |
-| Ubuntu 24.04 | 3.0.13 | `e0330ff` | 35 of 35 | 20 of 20 |
-| Debian 13 | 3.5.10 | Upstream `744124a` | 28 of 28 | 11 of 20 |
-| Debian 13 | 3.5.10 | `e0330ff` | 35 of 35 | 20 of 20 |
+| System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
+|---|---|---:|---:|---:|---|
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 41 of 41 | 21 of 21 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 41 of 41 | 21 of 21 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 41 of 41 | 21 of 21 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 41 of 41 | 21 of 21 | nginx, haproxy, curl, openssl |
 
-Between the two, `main` gained upstream pull request #152 and the key exchange group fix.
+Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. One
+test, `verify`, is new. Python on Arch still uses OpenSSL 3.
+
+Phase 1:
+
+- [x] Certificate checks through libcrypto, with callbacks
+- [ ] No Rust reference held while application code runs
+- [ ] `SSL_get_error`, return values and the error queue
+- [ ] Cipher strings, group lists and signature algorithm lists
+- [ ] The `SSL_ctrl` commands that programs use
+- [ ] Protocol versions switched off through `SSL_set_options`
+- [ ] Client sessions: `SSL_get1_session` and `SSL_set_session`
+- [ ] First benchmark, and the choice of crypto library
 
 ## Design rules
 
