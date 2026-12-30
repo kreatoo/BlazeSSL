@@ -83,6 +83,9 @@ fn one_time_init() {
         // logging is off unless `RUST_LOG` environment variable is set.
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
 
+        #[cfg(not(miri))]
+        error::load_strings();
+
         log::trace!("Initialized rustls-libssl {VERSION}");
     });
 }

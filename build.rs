@@ -37,9 +37,13 @@ fn main() {
     let failures = read_failure_values(&failure_file, &known_names);
 
     write_unimplemented(&exports, &implemented, &failures);
+    write_reasons(&manifest_dir.join(format!("abi/ssl-reasons-{abi}.txt")));
 
     if cfg!(target_os = "linux") {
         println!("cargo:rustc-cdylib-link-arg=-Wl,--soname=libssl.so.{abi}");
+
+        // libcrypto keeps pointers into our error strings, so never unload.
+        println!("cargo:rustc-cdylib-link-arg=-Wl,-z,nodelete");
 
         // We require lld, because ld only supports one --version-script
         // and rustc uses it for its own purposes (and provides no API for us).
@@ -54,6 +58,28 @@ fn main() {
             println!("cargo:rustc-cdylib-link-arg=-Wl,--defsym={symbol}=_{symbol}");
         }
     }
+}
+
+/// The text of libssl's reason codes, for libcrypto. See `src/error.rs`.
+fn write_reasons(path: &Path) {
+    let content = fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    let reasons: String = content
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (code, text) = line
+                .split_once(' ')
+                .unwrap_or_else(|| panic!("{}: malformed line: {line}", path.display()));
+            format!("    reason({code}, c{text:?}),\n")
+        })
+        .collect();
+    let out_dir = env::var("OUT_DIR").unwrap();
+    fs::write(
+        Path::new(&out_dir).join("reasons.rs"),
+        format!("&[\n{reasons}    END,\n]\n"),
+    )
+    .unwrap();
 }
 
 /// Pick the ABI from the OpenSSL headers openssl-sys found, with an optional

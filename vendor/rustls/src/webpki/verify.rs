@@ -229,6 +229,40 @@ pub fn verify_tls13_signature_with_raw_key(
         .map(|_| HandshakeSignatureValid::assertion())
 }
 
+/// Verify a message signature using a raw public key and any TLS 1.2 compatible supported scheme.
+///
+/// This is [verify_tls12_signature] for a key taken from a certificate by other means.
+pub fn verify_tls12_signature_with_raw_key(
+    message: &[u8],
+    spki: &SubjectPublicKeyInfoDer<'_>,
+    dss: &DigitallySignedStruct,
+    supported_schemes: &WebPkiSupportedAlgorithms,
+) -> Result<HandshakeSignatureValid, Error> {
+    if dss.scheme.algorithm().is_none() {
+        return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    }
+
+    let possible_algs = supported_schemes.convert_scheme(dss.scheme)?;
+    let raw_key = webpki::RawPublicKeyEntity::try_from(spki).map_err(pki_error)?;
+
+    let mut error = None;
+    for alg in possible_algs {
+        match raw_key.verify_signature(*alg, message, dss.signature()) {
+            Err(err @ webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_)) => {
+                error = Some(err);
+                continue;
+            }
+            Err(e) => return Err(pki_error(e)),
+            Ok(()) => return Ok(HandshakeSignatureValid::assertion()),
+        }
+    }
+
+    #[allow(deprecated)] // The `unwrap_or()` should be statically unreachable
+    Err(pki_error(error.unwrap_or(
+        webpki::Error::UnsupportedSignatureAlgorithmForPublicKey,
+    )))
+}
+
 /// Verify that the end-entity certificate `end_entity` is a valid server cert
 /// and chains to at least one of the trust anchors in the `roots` [RootCertStore].
 ///

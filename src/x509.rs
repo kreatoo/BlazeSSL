@@ -409,6 +409,21 @@ impl OwnedX509 {
         v
     }
 
+    /// The DER-encoded `SubjectPublicKeyInfo`, or nothing if there is none.
+    pub fn public_key_info(&self) -> Vec<u8> {
+        let mut ptr: *mut c_uchar = ptr::null_mut();
+        // SAFETY: the certificate keeps its key, and libcrypto allocates the encoding.
+        unsafe {
+            let len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(self.raw), &mut ptr);
+            if len <= 0 || ptr.is_null() {
+                return vec![];
+            }
+            let info = slice::from_raw_parts(ptr, len as usize).to_vec();
+            OPENSSL_free(ptr.cast());
+            info
+        }
+    }
+
     pub fn public_key(&self) -> EvpPkey {
         // SAFETY: `X509_get0_pubkey` returns borrow of X509's public key ref.
         // `EvpPkey::new_incref` obtains its own ref.
@@ -655,6 +670,8 @@ extern "C" {
         len: c_long,
     ) -> *mut X509_NAME;
     fn X509_get_subject_name(a: *const X509) -> *const X509_NAME;
+    fn X509_get_X509_PUBKEY(x: *const X509) -> *const c_void;
+    fn i2d_X509_PUBKEY(key: *const c_void, out: *mut *mut c_uchar) -> c_int;
     fn X509_up_ref(x: *mut X509) -> c_int;
     fn X509_STORE_up_ref(xs: *mut X509_STORE) -> c_int;
     fn X509_STORE_load_file(xs: *mut X509_STORE, file: *const c_char) -> c_int;

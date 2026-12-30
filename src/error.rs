@@ -88,6 +88,40 @@ pub const INTERNAL_ERROR: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON 
 
 const ERR_RFLAG_COMMON: i32 = 0x2i32 << ERR_RFLAGS_OFFSET;
 
+/// `ERR_STRING_DATA`
+#[cfg(not(miri))]
+#[repr(C)]
+struct ReasonText {
+    code: c_ulong,
+    text: *const core::ffi::c_char,
+}
+
+// SAFETY: these are constants.
+#[cfg(not(miri))]
+unsafe impl Sync for ReasonText {}
+
+/// Give libcrypto the text of our reason codes, which it has for its own libraries only.
+#[cfg(not(miri))]
+pub fn load_strings() {
+    const fn reason(code: c_ulong, text: &'static CStr) -> ReasonText {
+        ReasonText {
+            code: (Lib::Ssl as c_ulong) << 23 | code,
+            text: text.as_ptr(),
+        }
+    }
+    const END: ReasonText = ReasonText {
+        code: 0,
+        text: ptr::null(),
+    };
+    static REASONS: &[ReasonText] = include!(concat!(env!("OUT_DIR"), "/reasons.rs"));
+
+    extern "C" {
+        fn ERR_load_strings_const(strings: *const ReasonText) -> c_int;
+    }
+    // SAFETY: the table ends with a zero, and is never unloaded, see `build.rs`.
+    unsafe { ERR_load_strings_const(REASONS.as_ptr()) };
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum Reason {
     PassedNullParameter,

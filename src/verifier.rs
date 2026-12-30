@@ -16,8 +16,10 @@ use openssl_sys::{
 };
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    crypto::{
+        verify_tls12_signature_with_raw_key, verify_tls13_signature_with_raw_key, CryptoProvider,
+    },
+    pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
 };
@@ -36,6 +38,10 @@ pub struct VerifyState {
     result: AtomicI64,
     chain: Mutex<Option<OwnedX509Stack>>,
     sig_scheme: RwLock<Option<SignatureScheme>>,
+    /// The key in the certificate that `check` saw last, which has to sign the handshake.
+    ///
+    /// libcrypto reads it, because webpki refuses some certificates that OpenSSL accepts.
+    peer_key: Mutex<SubjectPublicKeyInfoDer<'static>>,
 }
 
 impl VerifyState {
@@ -90,6 +96,7 @@ impl Default for VerifyState {
             result: AtomicI64::new(X509_V_OK as i64),
             chain: Mutex::new(None),
             sig_scheme: RwLock::new(None),
+            peer_key: Mutex::new(Vec::new().into()),
         }
     }
 }
@@ -211,6 +218,7 @@ impl Verifier {
         };
 
         let leaf = parse(end_entity)?;
+        *self.state.peer_key.lock().unwrap() = leaf.public_key_info().into();
         let mut untrusted = OwnedX509Stack::empty();
         untrusted.push(&leaf);
         for der in intermediates {
@@ -312,7 +320,6 @@ impl Verifier {
     fn check_tls12_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
         if !self.scheme_allowed(dss.scheme) {
@@ -321,9 +328,9 @@ impl Verifier {
             ));
         }
         self.state.set_sig_scheme(dss.scheme);
-        verify_tls12_signature(
+        verify_tls12_signature_with_raw_key(
             message,
-            cert,
+            &self.state.peer_key.lock().unwrap(),
             dss,
             &self.provider.signature_verification_algorithms,
         )
@@ -332,7 +339,6 @@ impl Verifier {
     fn check_tls13_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
         if !self.scheme_allowed(dss.scheme) {
@@ -341,9 +347,9 @@ impl Verifier {
             ));
         }
         self.state.set_sig_scheme(dss.scheme);
-        verify_tls13_signature(
+        verify_tls13_signature_with_raw_key(
             message,
-            cert,
+            &self.state.peer_key.lock().unwrap(),
             dss,
             &self.provider.signature_verification_algorithms,
         )
@@ -426,19 +432,19 @@ impl ServerCertVerifier for Verifier {
     fn verify_tls12_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
+        _cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls12_signature(message, cert, dss)
+        self.check_tls12_signature(message, dss)
     }
 
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
+        _cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls13_signature(message, cert, dss)
+        self.check_tls13_signature(message, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -472,19 +478,19 @@ impl ClientCertVerifier for Verifier {
     fn verify_tls12_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
+        _cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls12_signature(message, cert, dss)
+        self.check_tls12_signature(message, dss)
     }
 
     fn verify_tls13_signature(
         &self,
         message: &[u8],
-        cert: &CertificateDer<'_>,
+        _cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls13_signature(message, cert, dss)
+        self.check_tls13_signature(message, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

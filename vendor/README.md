@@ -5,6 +5,8 @@
 
 - `src/msgs/deframer/buffers.rs`: read whole records, and keep the buffer between them, while the peer sends a lot.
   rustls reads at most 4 KiB at a time and allocates its buffer again for each record.
+- `src/webpki/verify.rs`: add `verify_tls12_signature_with_raw_key`, like the function that rustls has for TLS 1.3.
+  With a certificate, webpki refuses those of X.509 version 1, which OpenSSL accepts.
 
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.

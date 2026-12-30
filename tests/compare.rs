@@ -86,6 +86,12 @@ fn ca_lists() {
     compare("ca_lists");
 }
 
+#[test]
+#[ignore]
+fn old_certs() {
+    compare("old_certs");
+}
+
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
 /// made for, and a late ticket stays with the connection that received it.
 #[test]
