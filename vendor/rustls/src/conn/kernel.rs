@@ -12,28 +12,6 @@
 //!
 //! That's it. Everything else you will need to implement yourself.
 //!
-//! # Entry Point
-//! The entry points into this API are
-//! [`UnbufferedClientConnection::dangerous_into_kernel_connection`][client-into]
-//! and
-//! [`UnbufferedServerConnection::dangerous_into_kernel_connection`][server-into].
-//!
-//! In order to actually create an [`KernelConnection`] all of the following
-//! must be true:
-//! - the connection must have completed its handshake,
-//! - the connection must have no buffered TLS data waiting to be sent, and,
-//! - the config used to create the connection must have `enable_extract_secrets`
-//!   set to true.
-//!
-//! This sounds fairly complicated to achieve at first glance. However, if you
-//! drive an unbuffered connection through the handshake until it returns
-//! [`WriteTraffic`] then it will end up in an appropriate state to convert
-//! into an external connection.
-//!
-//! [client-into]: crate::client::UnbufferedClientConnection::dangerous_into_kernel_connection
-//! [server-into]: crate::server::UnbufferedServerConnection::dangerous_into_kernel_connection
-//! [`WriteTraffic`]: crate::unbuffered::ConnectionState::WriteTraffic
-//!
 //! # Cipher Suite Confidentiality Limits
 //! Some cipher suites (notably AES-GCM) have vulnerabilities where they are no
 //! longer secure once a certain number of messages have been sent. Normally,
@@ -56,12 +34,12 @@
 use alloc::boxed::Box;
 use core::marker::PhantomData;
 
-use crate::client::ClientConnectionData;
-use crate::common_state::Protocol;
-use crate::msgs::codec::Codec;
-use crate::msgs::handshake::{CertificateChain, NewSessionTicketPayloadTls13};
-use crate::quic::Quic;
-use crate::{CommonState, ConnectionTrafficSecrets, Error, ProtocolVersion, SupportedCipherSuite};
+use crate::client::ClientSide;
+use crate::enums::ProtocolVersion;
+use crate::error::ApiMisuse;
+use crate::msgs::{Codec, NewSessionTicketPayloadTls13};
+use crate::tls13::key_schedule::KeyScheduleTrafficSend;
+use crate::{ConnectionOutputs, ConnectionTrafficSecrets, Error, SupportedCipherSuite};
 
 /// A kernel connection.
 ///
@@ -69,40 +47,42 @@ use crate::{CommonState, ConnectionTrafficSecrets, Error, ProtocolVersion, Suppo
 /// minimal interfaces you need to implement a well-behaved TLS connection on
 /// top of kTLS.
 ///
+/// Get one of these by calling [`SplitConnection::dangerous_into_kernel_connection()`].
+///
 /// See the [`crate::kernel`] module docs for more details.
-pub struct KernelConnection<Data> {
+///
+/// [`SplitConnection::dangerous_into_kernel_connection()`]: crate::split::SplitConnection
+pub struct KernelConnection<Side> {
     state: Box<dyn KernelState>,
-
-    peer_certificates: Option<CertificateChain<'static>>,
-    quic: Quic,
+    tls13_key_schedule: Option<Box<KeyScheduleTrafficSend>>,
 
     negotiated_version: ProtocolVersion,
-    protocol: Protocol,
     suite: SupportedCipherSuite,
 
-    _data: PhantomData<Data>,
+    _side: PhantomData<Side>,
 }
 
-impl<Data> KernelConnection<Data> {
-    pub(crate) fn new(state: Box<dyn KernelState>, common: CommonState) -> Result<Self, Error> {
+impl<Side> KernelConnection<Side> {
+    pub(crate) fn new(
+        state: Box<dyn KernelState>,
+        outputs: ConnectionOutputs,
+        tls13_key_schedule: Option<Box<KeyScheduleTrafficSend>>,
+    ) -> Result<Self, Error> {
+        let (negotiated_version, suite) = outputs
+            .into_kernel_parts()
+            .ok_or(Error::HandshakeNotComplete)?;
         Ok(Self {
             state,
+            tls13_key_schedule,
 
-            peer_certificates: common.peer_certificates,
-            quic: common.quic,
-            negotiated_version: common
-                .negotiated_version
-                .ok_or(Error::HandshakeNotComplete)?,
-            protocol: common.protocol,
-            suite: common
-                .suite
-                .ok_or(Error::HandshakeNotComplete)?,
+            negotiated_version,
+            suite,
 
-            _data: PhantomData,
+            _side: PhantomData,
         })
     }
 
-    /// Retrieves the ciphersuite agreed with the peer.
+    /// Retrieves the cipher suite agreed with the peer.
     pub fn negotiated_cipher_suite(&self) -> SupportedCipherSuite {
         self.suite
     }
@@ -124,10 +104,13 @@ impl<Data> KernelConnection<Data> {
     /// connection. Attempting to do so on a non-TLS 1.3 connection will result
     /// in an error.
     pub fn update_tx_secret(&mut self) -> Result<(u64, ConnectionTrafficSecrets), Error> {
-        // The sequence number always starts at 0 after a key update.
-        self.state
-            .update_secrets(Direction::Transmit)
-            .map(|secret| (0, secret))
+        match &mut self.tls13_key_schedule {
+            // The sequence number always starts at 0 after a key update.
+            Some(ks) => ks
+                .refresh_traffic_secret()
+                .map(|secret| (0, secret)),
+            None => Err(ApiMisuse::KeyUpdateNotAvailableForTls12.into()),
+        }
     }
 
     /// Update the traffic secret used for decrypting messages received from the
@@ -144,12 +127,12 @@ impl<Data> KernelConnection<Data> {
     pub fn update_rx_secret(&mut self) -> Result<(u64, ConnectionTrafficSecrets), Error> {
         // The sequence number always starts at 0 after a key update.
         self.state
-            .update_secrets(Direction::Receive)
+            .update_rx_secret()
             .map(|secret| (0, secret))
     }
 }
 
-impl KernelConnection<ClientConnectionData> {
+impl KernelConnection<ClientSide> {
     /// Handle a `new_session_ticket` message from the peer.
     ///
     /// This will register the session ticket within with rustls so that it can
@@ -160,17 +143,17 @@ impl KernelConnection<ClientConnectionData> {
     /// This method expects to be passed the inner payload of the handshake
     /// message. This means that you will need to parse the header of the
     /// handshake message in order to determine the correct payload to pass in.
-    /// The message format is described in [RFC 8446 section 4][0]. `payload`
+    /// The message format is described in [RFC 9846 section 4][0]. `payload`
     /// should not include the `msg_type` or `length` fields.
     ///
     /// Code to parse out the payload should look something like this
     /// ```no_run
-    /// use rustls::{ContentType, HandshakeType};
+    /// use rustls::enums::{ContentType, HandshakeType};
     /// use rustls::kernel::KernelConnection;
-    /// use rustls::client::ClientConnectionData;
+    /// use rustls::client::ClientSide;
     ///
-    /// # fn doctest(conn: &mut KernelConnection<ClientConnectionData>, typ: ContentType, message: &[u8]) -> Result<(), rustls::Error> {
-    /// let conn: &mut KernelConnection<ClientConnectionData> = // ...
+    /// # fn doctest(conn: &mut KernelConnection<ClientSide>, typ: ContentType, message: &[u8]) -> Result<(), rustls::Error> {
+    /// let conn: &mut KernelConnection<ClientSide> = // ...
     /// #   conn;
     /// let typ: ContentType = // ...
     /// #   typ;
@@ -212,57 +195,31 @@ impl KernelConnection<ClientConnectionData> {
     ///   extra unparsed trailing data.
     /// - An error occurs while the connection updates the session ticket store.
     ///
-    /// [0]: https://datatracker.ietf.org/doc/html/rfc8446#section-4
+    /// [0]: https://www.rfc-editor.org/info/rfc9846#section-4
     pub fn handle_new_session_ticket(&mut self, payload: &[u8]) -> Result<(), Error> {
         // We want to return a more specific error here first if this is called
         // on a non-TLS 1.3 connection since a parsing error isn't the real issue
         // here.
         if self.protocol_version() != ProtocolVersion::TLSv1_3 {
-            return Err(Error::General(
-                "TLS 1.2 session tickets may not be sent once the handshake has completed".into(),
-            ));
+            return Err(ApiMisuse::KernelSessionTicketHandlingNotAvailableForTls12.into());
         }
 
         let nst = NewSessionTicketPayloadTls13::read_bytes(payload)?;
-        let mut cx = KernelContext {
-            peer_certificates: self.peer_certificates.as_ref(),
-            protocol: self.protocol,
-            quic: &self.quic,
-        };
         self.state
-            .handle_new_session_ticket(&mut cx, &nst)
+            .handle_new_session_ticket(&nst)
     }
 }
 
 pub(crate) trait KernelState: Send + Sync {
-    /// Update the traffic secret for the specified direction on the connection.
-    fn update_secrets(&mut self, dir: Direction) -> Result<ConnectionTrafficSecrets, Error>;
+    /// Update the traffic secret for the receive (decrypt) direction on the connection.
+    fn update_rx_secret(&mut self) -> Result<ConnectionTrafficSecrets, Error>;
 
     /// Handle a new session ticket.
     ///
     /// This will only ever be called for client connections, as [`KernelConnection`]
     /// only exposes the relevant API for client connections.
     fn handle_new_session_ticket(
-        &mut self,
-        cx: &mut KernelContext<'_>,
+        &self,
         message: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error>;
-}
-
-pub(crate) struct KernelContext<'a> {
-    pub(crate) peer_certificates: Option<&'a CertificateChain<'static>>,
-    pub(crate) protocol: Protocol,
-    pub(crate) quic: &'a Quic,
-}
-
-impl KernelContext<'_> {
-    pub(crate) fn is_quic(&self) -> bool {
-        self.protocol == Protocol::Quic
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Direction {
-    Transmit,
-    Receive,
 }

@@ -1,38 +1,31 @@
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::fmt::Debug;
+use core::borrow::Borrow;
+use core::fmt::{self, Debug};
+use core::hash::{Hash, Hasher};
+use core::time::Duration;
 
-use pki_types::PrivateKeyDer;
-use zeroize::Zeroize;
+use pki_types::{FipsStatus, PrivateKeyDer, SignatureVerificationAlgorithm};
 
-#[cfg(all(doc, feature = "tls12"))]
-use crate::Tls12CipherSuite;
-use crate::enums::CipherSuite;
-use crate::msgs::ffdhe_groups::FfdheGroup;
-use crate::sign::SigningKey;
+use crate::crypto::kx::KeyExchangeAlgorithm;
+use crate::enums::ProtocolVersion;
+#[cfg(feature = "webpki")]
+use crate::error::PeerMisbehaved;
+use crate::error::{ApiMisuse, Error};
+use crate::msgs::ALL_KEY_EXCHANGE_ALGORITHMS;
 use crate::sync::Arc;
-pub use crate::webpki::{
-    WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls12_signature_with_raw_key,
-    verify_tls13_signature, verify_tls13_signature_with_raw_key,
-};
+#[cfg(feature = "webpki")]
+pub use crate::webpki::{verify_tls12_signature, verify_tls13_signature};
 #[cfg(doc)]
-use crate::{
-    ClientConfig, ConfigBuilder, ServerConfig, Tls13CipherSuite, client, crypto, server, sign,
-};
-use crate::{
-    Error, NamedGroup, ProtocolVersion, SupportedCipherSuite, SupportedProtocolVersion, quic,
-};
-
-/// *ring* based CryptoProvider.
-#[cfg(feature = "ring")]
-pub mod ring;
-
-/// aws-lc-rs-based CryptoProvider.
-#[cfg(feature = "aws_lc_rs")]
-pub mod aws_lc_rs;
+use crate::{ClientConfig, ConfigBuilder, ServerConfig, client, crypto, server};
+use crate::{SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite, quic};
 
 /// TLS message encryption/decryption interfaces.
 pub mod cipher;
+
+mod enums;
+pub use enums::{CipherSuite, HashAlgorithm, SignatureAlgorithm, SignatureScheme};
 
 /// Hashing interfaces.
 pub mod hash;
@@ -40,7 +33,10 @@ pub mod hash;
 /// HMAC interfaces.
 pub mod hmac;
 
-#[cfg(feature = "tls12")]
+/// Key exchange interfaces.
+pub mod kx;
+use kx::{NamedGroup, SupportedKxGroup};
+
 /// Cryptography specific to TLS1.2.
 pub mod tls12;
 
@@ -50,65 +46,34 @@ pub mod tls13;
 /// Hybrid public key encryption (RFC 9180).
 pub mod hpke;
 
-// Message signing interfaces. Re-exported under rustls::sign. Kept crate-internal here to
-// avoid having two import paths to the same types.
-pub(crate) mod signer;
+#[cfg(test)]
+pub(crate) mod test_provider;
+#[cfg(test)]
+pub(crate) use test_provider::{TEST_PROVIDER, TLS13_TEST_SUITE};
 
-pub use crate::msgs::handshake::KeyExchangeAlgorithm;
-pub use crate::rand::GetRandomFailed;
+// Message signing interfaces.
+mod signer;
+pub use signer::{
+    CertificateIdentity, Credentials, Identity, InconsistentKeys, SelectedCredential, Signer,
+    SigningKey, SingleCredential, VerifiedIdentity, public_key_to_spki,
+};
+
 pub use crate::suites::CipherSuiteCommon;
 
 /// Controls core cryptography used by rustls.
-///
-/// This crate comes with two built-in options, provided as
-/// `CryptoProvider` structures:
-///
-/// - [`crypto::aws_lc_rs::default_provider`]: (behind the `aws_lc_rs` crate feature,
-///   which is enabled by default).  This provider uses the [aws-lc-rs](https://github.com/aws/aws-lc-rs)
-///   crate.  The `fips` crate feature makes this option use FIPS140-3-approved cryptography.
-/// - [`crypto::ring::default_provider`]: (behind the `ring` crate feature, which
-///   is optional).  This provider uses the [*ring*](https://github.com/briansmith/ring)
-///   crate.
-///
-/// This structure provides defaults. Everything in it can be overridden at
-/// runtime by replacing field values as needed.
-///
-/// # Using the per-process default `CryptoProvider`
-///
-/// There is the concept of an implicit default provider, configured at run-time once in
-/// a given process.
-///
-/// It is used for functions like [`ClientConfig::builder()`] and [`ServerConfig::builder()`].
-///
-/// The intention is that an application can specify the [`CryptoProvider`] they wish to use
-/// once, and have that apply to the variety of places where their application does TLS
-/// (which may be wrapped inside other libraries).
-/// They should do this by calling [`CryptoProvider::install_default()`] early on.
-///
-/// To achieve this goal:
-///
-/// - _libraries_ should use [`ClientConfig::builder()`]/[`ServerConfig::builder()`]
-///   or otherwise rely on the [`CryptoProvider::get_default()`] provider.
-/// - _applications_ should call [`CryptoProvider::install_default()`] early
-///   in their `fn main()`. If _applications_ uses a custom provider based on the one built-in,
-///   they can activate the `custom-provider` feature to ensure its usage.
 ///
 /// # Using a specific `CryptoProvider`
 ///
 /// Supply the provider when constructing your [`ClientConfig`] or [`ServerConfig`]:
 ///
-/// - [`ClientConfig::builder_with_provider()`]
-/// - [`ServerConfig::builder_with_provider()`]
+/// - [`ClientConfig::builder()`][crate::ClientConfig::builder()]
+/// - [`ServerConfig::builder()`][crate::ServerConfig::builder()]
 ///
 /// When creating and configuring a webpki-backed client or server certificate verifier, a choice of
 /// provider is also needed to start the configuration process:
 ///
-/// - [`client::WebPkiServerVerifier::builder_with_provider()`]
-/// - [`server::WebPkiClientVerifier::builder_with_provider()`]
-///
-/// If you install a custom provider and want to avoid any accidental use of a built-in provider, the feature
-/// `custom-provider` can be activated to ensure your custom provider is used everywhere
-/// and not a built-in one. This will disable any implicit use of a built-in provider.
+/// - [`WebPkiServerVerifier::builder()`][crate::client::WebPkiServerVerifier::builder()]
+/// - [`WebPkiClientVerifier::builder()`][crate::server::WebPkiClientVerifier::builder()]
 ///
 /// # Making a custom `CryptoProvider`
 ///
@@ -125,15 +90,14 @@ pub use crate::suites::CipherSuiteCommon;
 /// API (with [`ConfigBuilder::with_single_cert`], etc.), it might look like this:
 ///
 /// ```
-/// # #[cfg(feature = "aws_lc_rs")] {
 /// # use std::sync::Arc;
-/// # mod fictious_hsm_api { pub fn load_private_key(key_der: pki_types::PrivateKeyDer<'static>) -> ! { unreachable!(); } }
-/// use rustls::crypto::aws_lc_rs;
+/// # mod fictitious_hsm_api { pub fn load_private_key(key_der: pki_types::PrivateKeyDer<'static>) -> ! { unreachable!(); } }
 ///
 /// pub fn provider() -> rustls::crypto::CryptoProvider {
-///   rustls::crypto::CryptoProvider{
+/// # let DEFAULT_PROVIDER = panic!();
+///   rustls::crypto::CryptoProvider {
 ///     key_provider: &HsmKeyLoader,
-///     ..aws_lc_rs::default_provider()
+///     ..DEFAULT_PROVIDER
 ///   }
 /// }
 ///
@@ -141,57 +105,53 @@ pub use crate::suites::CipherSuiteCommon;
 /// struct HsmKeyLoader;
 ///
 /// impl rustls::crypto::KeyProvider for HsmKeyLoader {
-///     fn load_private_key(&self, key_der: pki_types::PrivateKeyDer<'static>) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
-///          fictious_hsm_api::load_private_key(key_der)
+///     fn load_private_key(&self, key_der: pki_types::PrivateKeyDer<'static>) -> Result<Box<dyn rustls::crypto::SigningKey>, rustls::Error> {
+///          fictitious_hsm_api::load_private_key(key_der)
 ///     }
 /// }
-/// # }
 /// ```
 ///
 /// ## References to the individual elements
 ///
 /// The elements are documented separately:
 ///
-/// - **Random** - see [`crypto::SecureRandom::fill()`].
+/// - **Random** - see [`SecureRandom::fill()`].
 /// - **Cipher suites** - see [`SupportedCipherSuite`], [`Tls12CipherSuite`], and
 ///   [`Tls13CipherSuite`].
-/// - **Key exchange groups** - see [`crypto::SupportedKxGroup`].
-/// - **Signature verification algorithms** - see [`crypto::WebPkiSupportedAlgorithms`].
-/// - **Authentication key loading** - see [`crypto::KeyProvider::load_private_key()`] and
-///   [`sign::SigningKey`].
-///
-/// # Example code
-///
-/// See custom [`provider-example/`] for a full client and server example that uses
-/// cryptography from the [`RustCrypto`] and [`dalek-cryptography`] projects.
-///
-/// ```shell
-/// $ cargo run --example client | head -3
-/// Current ciphersuite: TLS13_CHACHA20_POLY1305_SHA256
-/// HTTP/1.1 200 OK
-/// Content-Type: text/html; charset=utf-8
-/// Content-Length: 19899
-/// ```
-///
-/// [`provider-example/`]: https://github.com/rustls/rustls/tree/main/provider-example/
-/// [`RustCrypto`]: https://github.com/RustCrypto
-/// [`dalek-cryptography`]: https://github.com/dalek-cryptography
+/// - **Key exchange groups** - see [`SupportedKxGroup`].
+/// - **Signature verification algorithms** - see [`WebPkiSupportedAlgorithms`].
+/// - **Authentication key loading** - see [`KeyProvider::load_private_key()`] and
+///   [`SigningKey`].
 ///
 /// # FIPS-approved cryptography
-/// The `fips` crate feature enables use of the `aws-lc-rs` crate in FIPS mode.
+///
+/// Each element of a `CryptoProvider` may be implemented using FIPS-approved cryptography,
+/// and the FIPS status of the overall provider is derived from the status of its elements.
+/// Call [`CryptoProvider::fips()`] to determine the FIPS status of a given provider.
 ///
 /// You can verify the configuration at runtime by checking
-/// [`ServerConfig::fips()`]/[`ClientConfig::fips()`] return `true`.
+/// [`ServerConfig::fips()`]/[`ClientConfig::fips()`].
+#[expect(clippy::exhaustive_structs)]
 #[derive(Debug, Clone)]
 pub struct CryptoProvider {
-    /// List of supported ciphersuites, in preference order -- the first element
+    /// List of supported TLS1.2 cipher suites, in preference order -- the first element
     /// is the highest priority.
     ///
-    /// The `SupportedCipherSuite` type carries both configuration and implementation.
+    /// Note that the protocol version is negotiated before the cipher suite.
+    ///
+    /// The `Tls12CipherSuite` type carries both configuration and implementation.
     ///
     /// A valid `CryptoProvider` must ensure that all cipher suites are accompanied by at least
     /// one matching key exchange group in [`CryptoProvider::kx_groups`].
-    pub cipher_suites: Vec<SupportedCipherSuite>,
+    pub tls12_cipher_suites: Cow<'static, [&'static Tls12CipherSuite]>,
+
+    /// List of supported TLS1.3 cipher suites, in preference order -- the first element
+    /// is the highest priority.
+    ///
+    /// Note that the protocol version is negotiated before the cipher suite.
+    ///
+    /// The `Tls13CipherSuite` type carries both configuration and implementation.
+    pub tls13_cipher_suites: Cow<'static, [&'static Tls13CipherSuite]>,
 
     /// List of supported key exchange groups, in preference order -- the
     /// first element is the highest priority.
@@ -200,15 +160,15 @@ pub struct CryptoProvider {
     /// [`ClientConfig::kx_selector`][crate::client::ClientConfig::kx_selector].
     ///
     /// The `SupportedKxGroup` type carries both configuration and implementation.
-    pub kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    pub kx_groups: Cow<'static, [&'static dyn SupportedKxGroup]>,
 
     /// List of signature verification algorithms for use with webpki.
     ///
     /// These are used for both certificate chain verification and handshake signature verification.
     ///
     /// This is called by [`ConfigBuilder::with_root_certificates()`],
-    /// [`server::WebPkiClientVerifier::builder_with_provider()`] and
-    /// [`client::WebPkiServerVerifier::builder_with_provider()`].
+    /// [`server::WebPkiClientVerifier::builder()`] and
+    /// [`client::WebPkiServerVerifier::builder()`].
     pub signature_verification_algorithms: WebPkiSupportedAlgorithms,
 
     /// Source of cryptographically secure random numbers.
@@ -216,122 +176,355 @@ pub struct CryptoProvider {
 
     /// Provider for loading private [`SigningKey`]s from [`PrivateKeyDer`].
     pub key_provider: &'static dyn KeyProvider,
+
+    /// Provider for creating [`TicketProducer`]s for stateless session resumption.
+    pub ticketer_factory: &'static dyn TicketerFactory,
 }
 
 impl CryptoProvider {
-    /// Sets this `CryptoProvider` as the default for this process.
-    ///
-    /// This can be called successfully at most once in any process execution.
-    ///
-    /// Call this early in your process to configure which provider is used for
-    /// the provider.  The configuration should happen before any use of
-    /// [`ClientConfig::builder()`] or [`ServerConfig::builder()`].
-    pub fn install_default(self) -> Result<(), Arc<Self>> {
-        static_default::install_default(self)
-    }
-
-    /// Returns the default `CryptoProvider` for this process.
-    ///
-    /// This will be `None` if no default has been set yet.
-    pub fn get_default() -> Option<&'static Arc<Self>> {
-        static_default::get_default()
-    }
-
-    /// An internal function that:
-    ///
-    /// - gets the pre-installed default, or
-    /// - installs one `from_crate_features()`, or else
-    /// - panics about the need to call [`CryptoProvider::install_default()`]
-    pub(crate) fn get_default_or_install_from_crate_features() -> &'static Arc<Self> {
-        if let Some(provider) = Self::get_default() {
-            return provider;
-        }
-
-        let provider = Self::from_crate_features()
-            .expect(r###"
-Could not automatically determine the process-level CryptoProvider from Rustls crate features.
-Call CryptoProvider::install_default() before this point to select a provider manually, or make sure exactly one of the 'aws-lc-rs' and 'ring' features is enabled.
-See the documentation of the CryptoProvider type for more information.
-            "###);
-        // Ignore the error resulting from us losing a race, and accept the outcome.
-        let _ = provider.install_default();
-        Self::get_default().unwrap()
-    }
-
-    /// Returns a provider named unambiguously by rustls crate features.
-    ///
-    /// This function returns `None` if the crate features are ambiguous (ie, specify two
-    /// providers), or specify no providers, or the feature `custom-provider` is activated.
-    /// In all cases the application should explicitly specify the provider to use
-    /// with [`CryptoProvider::install_default`].
-    fn from_crate_features() -> Option<Self> {
-        #[cfg(all(
-            feature = "ring",
-            not(feature = "aws_lc_rs"),
-            not(feature = "custom-provider")
-        ))]
-        #[allow(deprecated)]
-        {
-            return Some(ring::default_provider());
-        }
-
-        #[cfg(all(
-            feature = "aws_lc_rs",
-            not(feature = "ring"),
-            not(feature = "custom-provider")
-        ))]
-        {
-            return Some(aws_lc_rs::default_provider());
-        }
-
-        #[allow(unreachable_code)]
-        None
-    }
-
-    /// Returns `true` if this `CryptoProvider` is operating in FIPS mode.
+    /// Return the FIPS validation status for this `CryptoProvider`.
     ///
     /// This covers only the cryptographic parts of FIPS approval.  There are
     /// also TLS protocol-level recommendations made by NIST.  You should
     /// prefer to call [`ClientConfig::fips()`] or [`ServerConfig::fips()`]
     /// which take these into account.
-    pub fn fips(&self) -> bool {
+    pub fn fips(&self) -> FipsStatus {
         let Self {
-            cipher_suites,
+            tls12_cipher_suites,
+            tls13_cipher_suites,
             kx_groups,
             signature_verification_algorithms,
             secure_random,
             key_provider,
+            ticketer_factory,
         } = self;
-        cipher_suites.iter().all(|cs| cs.fips())
-            && kx_groups.iter().all(|kx| kx.fips())
-            && signature_verification_algorithms.fips()
-            && secure_random.fips()
-            && key_provider.fips()
+
+        let mut status = Ord::min(
+            signature_verification_algorithms.fips(),
+            secure_random.fips(),
+        );
+        status = Ord::min(status, key_provider.fips());
+        status = Ord::min(status, ticketer_factory.fips());
+        for cs in tls12_cipher_suites.iter() {
+            status = Ord::min(status, cs.fips());
+        }
+        for cs in tls13_cipher_suites.iter() {
+            status = Ord::min(status, cs.fips());
+        }
+        for kx in kx_groups.iter() {
+            status = Ord::min(status, kx.fips());
+        }
+
+        status
     }
 
-    /// Find the QUIC-compatible cipher suite used to protect initial packets.
-    ///
-    /// QUIC requires at least one QUIC-compatible cipher suite, and a QUIC-compatible
-    /// `TLS13_AES_128_GCM_SHA256` to protect initial packets
-    /// (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
-    pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
-        for cs in &self.cipher_suites {
-            let SupportedCipherSuite::Tls13(cs) = cs else {
-                continue;
-            };
+    pub(crate) fn consistency_check(&self) -> Result<(), Error> {
+        if self.tls12_cipher_suites.is_empty() && self.tls13_cipher_suites.is_empty() {
+            return Err(ApiMisuse::NoCipherSuitesConfigured.into());
+        }
 
-            if cs.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256 {
-                if let Some(quic_suite) = cs.quic_suite() {
-                    return Ok(quic_suite);
-                }
+        if self.kx_groups.is_empty() {
+            return Err(ApiMisuse::NoKeyExchangeGroupsConfigured.into());
+        }
+
+        // verifying DHE kx groups return their actual group
+        for group in self.kx_groups.iter() {
+            if group.name().key_exchange_algorithm() == KeyExchangeAlgorithm::DHE
+                && group.ffdhe_group().is_none()
+            {
+                return Err(Error::General(alloc::format!(
+                    "SupportedKxGroup {group:?} must return Some() from `ffdhe_group()`"
+                )));
             }
         }
 
-        Err(Error::General(
-            "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into(),
-        ))
+        // verifying cipher suites have matching kx groups
+        let mut supported_kx_algos = Vec::with_capacity(ALL_KEY_EXCHANGE_ALGORITHMS.len());
+        for group in self.kx_groups.iter() {
+            let kx = group.name().key_exchange_algorithm();
+            if !supported_kx_algos.contains(&kx) {
+                supported_kx_algos.push(kx);
+            }
+            // Small optimization. We don't need to go over other key exchange groups
+            // if we already cover all supported key exchange algorithms
+            if supported_kx_algos.len() == ALL_KEY_EXCHANGE_ALGORITHMS.len() {
+                break;
+            }
+        }
+
+        for cs in self.tls12_cipher_suites.iter() {
+            if supported_kx_algos.contains(&cs.kx) {
+                continue;
+            }
+            let suite_name = cs.common.suite;
+            return Err(Error::General(alloc::format!(
+                "TLS1.2 cipher suite {suite_name:?} requires {0:?} key exchange, but no {0:?}-compatible \
+                key exchange groups were present in `CryptoProvider`'s `kx_groups` field",
+                cs.kx,
+            )));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn iter_cipher_suites(&self) -> impl Iterator<Item = SupportedCipherSuite> + '_ {
+        self.tls13_cipher_suites
+            .iter()
+            .copied()
+            .map(SupportedCipherSuite::Tls13)
+            .chain(
+                self.tls12_cipher_suites
+                    .iter()
+                    .copied()
+                    .map(SupportedCipherSuite::Tls12),
+            )
+    }
+
+    /// Check that this configuration can be used for QUIC connections.
+    ///
+    /// QUIC requires TLS 1.3 with a QUIC-compatible `TLS13_AES_128_GCM_SHA256` cipher suite to
+    /// protect initial packets (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
+    /// [`ServerConfig::max_early_data_size`] must be either 0 or 2^32-1.
+    ///
+    /// These are the same checks made when creating a QUIC server connection.
+    pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
+        let suites = &self.tls13_cipher_suites;
+        if suites.is_empty() {
+            return Err(ApiMisuse::QuicRequiresTls13Support.into());
+        }
+
+        suites
+            .iter()
+            .find_map(|&scs| match scs.common.suite {
+                CipherSuite::TLS13_AES_128_GCM_SHA256 => Some(quic::Suite::try_from(scs)),
+                _ => None,
+            })
+            .transpose()?
+            .ok_or_else(|| ApiMisuse::NoQuicInitialCipherSuite.into())
+    }
+
+    /// We support a given TLS version if at least one ciphersuite for the version
+    /// is available.
+    pub(crate) fn supports_version(&self, v: ProtocolVersion) -> bool {
+        match v {
+            ProtocolVersion::TLSv1_2 => !self.tls12_cipher_suites.is_empty(),
+            ProtocolVersion::TLSv1_3 => !self.tls13_cipher_suites.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn find_kx_group(
+        &self,
+        name: NamedGroup,
+        version: ProtocolVersion,
+    ) -> Option<&'static dyn SupportedKxGroup> {
+        if !name.usable_for_version(version) {
+            return None;
+        }
+        self.kx_groups
+            .iter()
+            .find(|skxg| skxg.name() == name)
+            .copied()
     }
 }
+
+impl Borrow<[&'static Tls12CipherSuite]> for CryptoProvider {
+    fn borrow(&self) -> &[&'static Tls12CipherSuite] {
+        &self.tls12_cipher_suites
+    }
+}
+
+impl Borrow<[&'static Tls13CipherSuite]> for CryptoProvider {
+    fn borrow(&self) -> &[&'static Tls13CipherSuite] {
+        &self.tls13_cipher_suites
+    }
+}
+
+/// Describes which `webpki` signature verification algorithms are supported and
+/// how they map to TLS [`SignatureScheme`]s.
+///
+/// Create one with [`WebPkiSupportedAlgorithms::new`], which can be done in const-context.
+#[derive(Clone, Copy)]
+pub struct WebPkiSupportedAlgorithms {
+    /// A list of all supported signature verification algorithms.
+    ///
+    /// Used for verifying certificate chains.
+    ///
+    /// The order of this list is not significant.  It may be empty, but the default
+    /// certificate verifier will reject all certificates so a custom verifier will be required.
+    pub(crate) all: &'static [&'static dyn SignatureVerificationAlgorithm],
+
+    /// A mapping from TLS `SignatureScheme`s to matching webpki signature verification algorithms.
+    ///
+    /// This field has invariants enforced by [`Self::new()`]:
+    ///
+    /// - The mappings must be non-empty.
+    /// - The list of verification algorithms for each mapping must be non-empty.
+    ///
+    /// This is one (`SignatureScheme`) to many ([`SignatureVerificationAlgorithm`]) because
+    /// (depending on the protocol version) there is not necessarily a 1-to-1 mapping.
+    ///
+    /// For TLS1.2, all `SignatureVerificationAlgorithm`s are tried in sequence.
+    ///
+    /// For TLS1.3, only the first is tried.
+    ///
+    /// The supported schemes in this mapping is communicated to the peer and the order is significant.
+    /// The first mapping is our highest preference.
+    pub(crate) mapping: &'static [(
+        SignatureScheme,
+        &'static [&'static dyn SignatureVerificationAlgorithm],
+    )],
+}
+
+impl WebPkiSupportedAlgorithms {
+    /// Creating a `WebPkiSupportedAlgorithms` and checking its consistency.
+    ///
+    /// This is intended to only be called in const context.
+    pub const fn new(
+        all: &'static [&'static dyn SignatureVerificationAlgorithm],
+        mapping: &'static [(
+            SignatureScheme,
+            &'static [&'static dyn SignatureVerificationAlgorithm],
+        )],
+    ) -> Result<Self, ApiMisuse> {
+        let s = Self { all, mapping };
+        if mapping.is_empty() {
+            return Err(ApiMisuse::NoSignatureVerificationAlgorithms);
+        }
+
+        // TODO: rewrite when feature(const_iter) and feature(const_for) are available
+        let mut i = 0;
+        while i < s.mapping.len() {
+            if s.mapping[i].1.is_empty() {
+                return Err(ApiMisuse::NoSignatureVerificationAlgorithms);
+            }
+            i += 1;
+        }
+
+        Ok(s)
+    }
+
+    /// Return all the `scheme` items in `mapping`, maintaining order.
+    pub fn supported_schemes(&self) -> Vec<SignatureScheme> {
+        self.mapping
+            .iter()
+            .map(|item| item.0)
+            .collect()
+    }
+
+    /// Return the FIPS validation status of this implementation.
+    pub fn fips(&self) -> FipsStatus {
+        let algs = self
+            .all
+            .iter()
+            .map(|alg| alg.fips_status())
+            .min();
+        let mapped = self
+            .mapping
+            .iter()
+            .flat_map(|(_, algs)| algs.iter().map(|alg| alg.fips_status()))
+            .min();
+
+        match (algs, mapped) {
+            (Some(algs), Some(mapped)) => Ord::min(algs, mapped),
+            (Some(status), None) | (None, Some(status)) => status,
+            (None, None) => FipsStatus::Unvalidated,
+        }
+    }
+
+    /// Accessor for the `mapping` field.
+    pub fn mapping(
+        &self,
+    ) -> &'static [(
+        SignatureScheme,
+        &'static [&'static dyn SignatureVerificationAlgorithm],
+    )] {
+        self.mapping
+    }
+
+    /// Return the first item in `mapping` that matches `scheme`.
+    #[cfg(feature = "webpki")]
+    pub(crate) fn convert_scheme(
+        &self,
+        scheme: SignatureScheme,
+    ) -> Result<&[&'static dyn SignatureVerificationAlgorithm], Error> {
+        self.mapping
+            .iter()
+            .filter_map(|item| if item.0 == scheme { Some(item.1) } else { None })
+            .next()
+            .ok_or_else(|| PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into())
+    }
+
+    /// Accessor for the `all` field.
+    ///
+    /// These verification algorithms are used for building and verifying a certificate
+    /// chain.
+    pub fn algorithms(&self) -> &[&'static dyn SignatureVerificationAlgorithm] {
+        self.all
+    }
+}
+
+impl Debug for WebPkiSupportedAlgorithms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WebPkiSupportedAlgorithms {{ all: [ .. ], mapping: ")?;
+        f.debug_list()
+            .entries(self.mapping.iter().map(|item| item.0))
+            .finish()?;
+        write!(f, " }}")
+    }
+}
+
+impl Hash for WebPkiSupportedAlgorithms {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self { all, mapping } = self;
+
+        write_algs(state, all);
+        state.write_usize(mapping.len());
+        for (scheme, algs) in *mapping {
+            state.write_u16(u16::from(*scheme));
+            write_algs(state, algs);
+        }
+
+        fn write_algs<H: Hasher>(
+            state: &mut H,
+            algs: &[&'static dyn SignatureVerificationAlgorithm],
+        ) {
+            state.write_usize(algs.len());
+            for alg in algs {
+                state.write(alg.public_key_alg_id().as_ref());
+                state.write(alg.signature_alg_id().as_ref());
+            }
+        }
+    }
+}
+
+pub(crate) mod rand {
+    use super::{GetRandomFailed, SecureRandom};
+
+    /// Make an array of size `N` containing random material.
+    pub(crate) fn random_array<const N: usize>(
+        secure_random: &dyn SecureRandom,
+    ) -> Result<[u8; N], GetRandomFailed> {
+        let mut v = [0; N];
+        secure_random.fill(&mut v)?;
+        Ok(v)
+    }
+
+    /// Return a uniformly random [`u32`].
+    pub(crate) fn random_u32(secure_random: &dyn SecureRandom) -> Result<u32, GetRandomFailed> {
+        Ok(u32::from_be_bytes(random_array(secure_random)?))
+    }
+
+    /// Return a uniformly random [`u16`].
+    pub(crate) fn random_u16(secure_random: &dyn SecureRandom) -> Result<u16, GetRandomFailed> {
+        Ok(u16::from_be_bytes(random_array(secure_random)?))
+    }
+}
+
+/// Random material generation failed.
+#[expect(clippy::exhaustive_structs)]
+#[derive(Debug)]
+pub struct GetRandomFailed;
 
 /// A source of cryptographically secure randomness.
 pub trait SecureRandom: Send + Sync + Debug {
@@ -347,9 +540,9 @@ pub trait SecureRandom: Send + Sync + Debug {
     /// rustls: it is assumed that the cryptography library provides for this itself.
     fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed>;
 
-    /// Return `true` if this is backed by a FIPS-approved implementation.
-    fn fips(&self) -> bool {
-        false
+    /// Return the FIPS validation status of this implementation.
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
@@ -372,422 +565,164 @@ pub trait KeyProvider: Send + Sync + Debug {
     fn load_private_key(
         &self,
         key_der: PrivateKeyDer<'static>,
-    ) -> Result<Arc<dyn SigningKey>, Error>;
+    ) -> Result<Box<dyn SigningKey>, Error>;
 
-    /// Return `true` if this is backed by a FIPS-approved implementation.
+    /// Return the FIPS validation status for this key provider.
     ///
-    /// If this returns `true`, that must be the case for all possible key types
-    /// supported by [`KeyProvider::load_private_key()`].
-    fn fips(&self) -> bool {
-        false
+    /// The returned status must cover all possible key types supported by
+    /// [`KeyProvider::load_private_key()`].
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
-/// A supported key exchange group.
+/// A factory that builds [`TicketProducer`]s.
 ///
-/// This type carries both configuration and implementation. Specifically,
-/// it has a TLS-level name expressed using the [`NamedGroup`] enum, and
-/// a function which produces a [`ActiveKeyExchange`].
+/// These can be used in [`ServerConfig::ticketer`] to enable stateless resumption.
 ///
-/// Compare with [`NamedGroup`], which carries solely a protocol identifier.
-pub trait SupportedKxGroup: Send + Sync + Debug {
-    /// Start a key exchange.
-    ///
-    /// This will prepare an ephemeral secret key in the supported group, and a corresponding
-    /// public key. The key exchange can be completed by calling [ActiveKeyExchange#complete]
-    /// or discarded.
-    ///
-    /// # Errors
-    ///
-    /// This can fail if the random source fails during ephemeral key generation.
-    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error>;
+/// [`ServerConfig::ticketer`]: crate::server::ServerConfig::ticketer
+pub trait TicketerFactory: Debug + Send + Sync {
+    /// Build a new `TicketProducer`.
+    fn ticketer(&self) -> Result<Arc<dyn TicketProducer>, Error>;
 
-    /// Start and complete a key exchange, in one operation.
-    ///
-    /// The default implementation for this calls `start()` and then calls
-    /// `complete()` on the result.  This is suitable for Diffie-Hellman-like
-    /// key exchange algorithms, where there is not a data dependency between
-    /// our key share (named "pub_key" in this API) and the peer's (`peer_pub_key`).
-    ///
-    /// If there is such a data dependency (like key encapsulation mechanisms), this
-    /// function should be implemented.
-    fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, Error> {
-        let kx = self.start()?;
-
-        Ok(CompletedKeyExchange {
-            group: kx.group(),
-            pub_key: kx.pub_key().to_vec(),
-            secret: kx.complete(peer_pub_key)?,
-        })
-    }
-
-    /// FFDHE group the `SupportedKxGroup` operates in.
-    ///
-    /// Return `None` if this group is not a FFDHE one.
-    ///
-    /// The default implementation calls `FfdheGroup::from_named_group`: this function
-    /// is extremely linker-unfriendly so it is recommended all key exchange implementers
-    /// provide this function.
-    ///
-    /// `rustls::ffdhe_groups` contains suitable values to return from this,
-    /// for example [`rustls::ffdhe_groups::FFDHE2048`][crate::ffdhe_groups::FFDHE2048].
-    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
-        #[allow(deprecated)]
-        FfdheGroup::from_named_group(self.name())
-    }
-
-    /// Named group the SupportedKxGroup operates in.
-    ///
-    /// If the `NamedGroup` enum does not have a name for the algorithm you are implementing,
-    /// you can use [`NamedGroup::Unknown`].
-    fn name(&self) -> NamedGroup;
-
-    /// Return `true` if this is backed by a FIPS-approved implementation.
-    fn fips(&self) -> bool {
-        false
-    }
-
-    /// Return `true` if this should be offered/selected with the given version.
-    ///
-    /// The default implementation returns true for all versions.
-    fn usable_for_version(&self, _version: ProtocolVersion) -> bool {
-        true
+    /// Return the FIPS validation status of ticketers produced from here.
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 }
 
-/// An in-progress key exchange originating from a [`SupportedKxGroup`].
-pub trait ActiveKeyExchange: Send + Sync {
-    /// Completes the key exchange, given the peer's public key.
+/// A trait for the ability to encrypt and decrypt tickets.
+pub trait TicketProducer: Debug + Send + Sync {
+    /// Encrypt and authenticate `plain`, returning the resulting ticket.
     ///
-    /// This method must return an error if `peer_pub_key` is invalid: either
-    /// mis-encoded, or an invalid public key (such as, but not limited to, being
-    /// in a small order subgroup).
-    ///
-    /// If the key exchange algorithm is FFDHE, the result must be left-padded with zeros,
-    /// as required by [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446#section-7.4.1)
-    /// (see [`complete_for_tls_version()`](Self::complete_for_tls_version) for more details).
-    ///
-    /// The shared secret is returned as a [`SharedSecret`] which can be constructed
-    /// from a `&[u8]`.
-    ///
-    /// This consumes and so terminates the [`ActiveKeyExchange`].
-    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error>;
+    /// Return None if `plain` cannot be encrypted for some reason: an empty
+    /// ticket (in TLS1.2), or no ticket (in TLS1.3), will be sent and the
+    /// connection will continue.
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>>;
 
-    /// Completes the key exchange for the given TLS version, given the peer's public key.
+    /// Decrypt `cipher`, validating its authenticity protection and recovering the plaintext.
     ///
-    /// Note that finite-field Diffie–Hellman key exchange has different requirements for the derived
-    /// shared secret in TLS 1.2 and TLS 1.3 (ECDHE key exchange is the same in TLS 1.2 and TLS 1.3):
-    ///
-    /// In TLS 1.2, the calculated secret is required to be stripped of leading zeros
-    /// [(RFC 5246)](https://www.rfc-editor.org/rfc/rfc5246#section-8.1.2).
-    ///
-    /// In TLS 1.3, the calculated secret is required to be padded with leading zeros to be the same
-    /// byte-length as the group modulus [(RFC 8446)](https://www.rfc-editor.org/rfc/rfc8446#section-7.4.1).
-    ///
-    /// The default implementation of this method delegates to [`complete()`](Self::complete) assuming it is
-    /// implemented for TLS 1.3 (i.e., for FFDHE KX, removes padding as needed). Implementers of this trait
-    /// are encouraged to just implement [`complete()`](Self::complete) assuming TLS 1.3, and let the default
-    /// implementation of this method handle TLS 1.2-specific requirements.
-    ///
-    /// This method must return an error if `peer_pub_key` is invalid: either
-    /// mis-encoded, or an invalid public key (such as, but not limited to, being
-    /// in a small order subgroup).
-    ///
-    /// The shared secret is returned as a [`SharedSecret`] which can be constructed
-    /// from a `&[u8]`.
-    ///
-    /// This consumes and so terminates the [`ActiveKeyExchange`].
-    fn complete_for_tls_version(
-        self: Box<Self>,
-        peer_pub_key: &[u8],
-        tls_version: &SupportedProtocolVersion,
-    ) -> Result<SharedSecret, Error> {
-        if tls_version.version != ProtocolVersion::TLSv1_2 {
-            return self.complete(peer_pub_key);
-        }
+    /// `cipher` is fully attacker controlled, so this decryption must be side-channel free,
+    /// panic free, and otherwise bullet-proof.  If the decryption fails, return None.
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>>;
 
-        let group = self.group();
-        let mut complete_res = self.complete(peer_pub_key)?;
-        if group.key_exchange_algorithm() == KeyExchangeAlgorithm::DHE {
-            complete_res.strip_leading_zeros();
-        }
-        Ok(complete_res)
-    }
-
-    /// For hybrid key exchanges, returns the [`NamedGroup`] and key share
-    /// for the classical half of this key exchange.
+    /// Returns the lifetime of tickets produced now.
     ///
-    /// There is no requirement for a hybrid scheme (or any other!) to implement
-    /// `hybrid_component()`. It only enables an optimization; described below.
+    /// The lifetime is provided as a hint to clients that the
+    /// ticket will not be useful after the given time.
     ///
-    /// "Hybrid" means a key exchange algorithm which is constructed from two
-    /// (or more) independent component algorithms. Usually one is post-quantum-secure,
-    /// and the other is "classical".  See
-    /// <https://datatracker.ietf.org/doc/draft-ietf-tls-hybrid-design/11/>
+    /// This lifetime must be implemented by key rolling and
+    /// erasure, *not* by storing a lifetime in the ticket.
     ///
-    /// # Background
-    /// Rustls always sends a presumptive key share in its `ClientHello`, using
-    /// (absent any other information) the first item in [`CryptoProvider::kx_groups`].
-    /// If the server accepts the client's selection, it can complete the handshake
-    /// using that key share.  If not, the server sends a `HelloRetryRequest` instructing
-    /// the client to send a different key share instead.
+    /// The objective is to limit damage to forward secrecy caused
+    /// by tickets, not just limiting their lifetime.
     ///
-    /// This request costs an extra round trip, and wastes the key exchange computation
-    /// (in [`SupportedKxGroup::start()`]) the client already did.  We would
-    /// like to avoid those wastes if possible.
-    ///
-    /// It is early days for post-quantum-secure hybrid key exchange deployment.
-    /// This means (commonly) continuing to offer both the hybrid and classical
-    /// key exchanges, so the handshake can be completed without a `HelloRetryRequest`
-    /// for servers that support the offered hybrid or classical schemes.
-    ///
-    /// Implementing `hybrid_component()` enables two optimizations:
-    ///
-    /// 1. Sending both the hybrid and classical key shares in the `ClientHello`.
-    ///
-    /// 2. Performing the classical key exchange setup only once.  This is important
-    ///    because the classical key exchange setup is relatively expensive.
-    ///    This optimization is permitted and described in
-    ///    <https://www.ietf.org/archive/id/draft-ietf-tls-hybrid-design-11.html#section-3.2>
-    ///
-    /// Both of these only happen if
-    /// [`ClientConfig::kx_selector`][crate::client::ClientConfig::kx_selector] selects both
-    /// the hybrid group and its classical component group, and the hybrid group comes first in
-    /// [`CryptoProvider::kx_groups`].
-    ///
-    /// # How it works
-    /// This function is only called by rustls for clients.  It is called when
-    /// constructing the initial `ClientHello`, for each group chosen by
-    /// [`ClientConfig::kx_selector`][crate::client::ClientConfig::kx_selector], in the order
-    /// of [`CryptoProvider::kx_groups`].  rustls follows these steps:
-    ///
-    /// 1. If the return value is `None`, nothing further happens.
-    /// 2. If the given [`NamedGroup`] is not usable with TLS1.3, was not also chosen by the
-    ///    selector, or already has a key share, nothing further happens.
-    /// 3. Otherwise, the given key share is also added to the `ClientHello`, instead of
-    ///    starting a separate key exchange for the component group.
-    ///
-    /// The key shares are sent in the order of [`CryptoProvider::kx_groups`].
-    ///
-    /// Then, one of three things may happen when the server replies to the `ClientHello`:
-    ///
-    /// 1. The server sends a `HelloRetryRequest`.  If it names a group, the key exchanges
-    ///    are discarded and the next `ClientHello` has a key share for only that group.
-    ///    Otherwise, the same key shares are offered again in the next `ClientHello`.
-    /// 2. The server agrees to our hybrid key exchange: rustls calls
-    ///    [`ActiveKeyExchange::complete()`] consuming `self`.
-    /// 3. The server agrees to our classical key exchange: rustls calls
-    ///    [`ActiveKeyExchange::complete_hybrid_component()`] which
-    ///    discards the hybrid key data, and completes just the classical key exchange.
-    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        None
-    }
-
-    /// Completes the classical component of the key exchange, given the peer's public key.
-    ///
-    /// This is only called if `hybrid_component` returns `Some(_)`.
-    ///
-    /// This method must return an error if `peer_pub_key` is invalid: either
-    /// mis-encoded, or an invalid public key (such as, but not limited to, being
-    /// in a small order subgroup).
-    ///
-    /// The shared secret is returned as a [`SharedSecret`] which can be constructed
-    /// from a `&[u8]`.
-    ///
-    /// See the documentation on [`Self::hybrid_component()`] for explanation.
-    fn complete_hybrid_component(
-        self: Box<Self>,
-        _peer_pub_key: &[u8],
-    ) -> Result<SharedSecret, Error> {
-        unreachable!("only called if `hybrid_component()` implemented")
-    }
-
-    /// Return the public key being used.
-    ///
-    /// For ECDHE, the encoding required is defined in
-    /// [RFC8446 section 4.2.8.2](https://www.rfc-editor.org/rfc/rfc8446#section-4.2.8.2).
-    ///
-    /// For FFDHE, the encoding required is defined in
-    /// [RFC8446 section 4.2.8.1](https://www.rfc-editor.org/rfc/rfc8446#section-4.2.8.1).
-    fn pub_key(&self) -> &[u8];
-
-    /// FFDHE group the `ActiveKeyExchange` is operating in.
-    ///
-    /// Return `None` if this group is not a FFDHE one.
-    ///
-    /// The default implementation calls `FfdheGroup::from_named_group`: this function
-    /// is extremely linker-unfriendly so it is recommended all key exchange implementers
-    /// provide this function.
-    ///
-    /// `rustls::ffdhe_groups` contains suitable values to return from this,
-    /// for example [`rustls::ffdhe_groups::FFDHE2048`][crate::ffdhe_groups::FFDHE2048].
-    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
-        #[allow(deprecated)]
-        FfdheGroup::from_named_group(self.group())
-    }
-
-    /// Return the group being used.
-    fn group(&self) -> NamedGroup;
+    /// TLS 1.3 requires lifetimes to not exceed seven days.  Longer
+    /// lifetimes are clamped to that value.
+    fn lifetime(&self) -> Duration;
 }
 
-/// The result from [`SupportedKxGroup::start_and_complete()`].
-pub struct CompletedKeyExchange {
-    /// Which group was used.
-    pub group: NamedGroup,
-
-    /// Our key share (sometimes a public key).
-    pub pub_key: Vec<u8>,
-
-    /// The computed shared secret.
-    pub secret: SharedSecret,
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn tls13_suite(
+    suite: CipherSuite,
+    provider: &CryptoProvider,
+) -> &'static Tls13CipherSuite {
+    provider
+        .tls13_cipher_suites
+        .iter()
+        .find(|cs| cs.common.suite == suite)
+        .unwrap()
 }
 
-/// The result from [`ActiveKeyExchange::complete`] or [`ActiveKeyExchange::complete_hybrid_component`].
-pub struct SharedSecret {
-    buf: Vec<u8>,
-    offset: usize,
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn tls12_suite(
+    suite: CipherSuite,
+    provider: &CryptoProvider,
+) -> &'static Tls12CipherSuite {
+    provider
+        .tls12_cipher_suites
+        .iter()
+        .find(|cs| cs.common.suite == suite)
+        .unwrap()
 }
 
-impl SharedSecret {
-    /// Returns the shared secret as a slice of bytes.
-    pub fn secret_bytes(&self) -> &[u8] {
-        &self.buf[self.offset..]
-    }
-
-    /// Removes leading zeros from `secret_bytes()` by adjusting the `offset`.
-    ///
-    /// This function does not re-allocate.
-    fn strip_leading_zeros(&mut self) {
-        let start = self
-            .secret_bytes()
-            .iter()
-            .enumerate()
-            .find(|(_i, x)| **x != 0)
-            .map(|(i, _x)| i)
-            .unwrap_or(self.secret_bytes().len());
-        self.offset += start;
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn tls13_only(provider: CryptoProvider) -> CryptoProvider {
+    CryptoProvider {
+        tls12_cipher_suites: Cow::default(),
+        ..provider
     }
 }
 
-impl Drop for SharedSecret {
-    fn drop(&mut self) {
-        self.buf.zeroize();
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn tls12_only(provider: CryptoProvider) -> CryptoProvider {
+    CryptoProvider {
+        tls13_cipher_suites: Cow::default(),
+        ..provider
     }
-}
-
-impl From<&[u8]> for SharedSecret {
-    fn from(source: &[u8]) -> Self {
-        Self {
-            buf: source.to_vec(),
-            offset: 0,
-        }
-    }
-}
-
-impl From<Vec<u8>> for SharedSecret {
-    fn from(buf: Vec<u8>) -> Self {
-        Self { buf, offset: 0 }
-    }
-}
-
-/// This function returns a [`CryptoProvider`] that uses
-/// FIPS140-3-approved cryptography.
-///
-/// Using this function expresses in your code that you require
-/// FIPS-approved cryptography, and will not compile if you make
-/// a mistake with cargo features.
-///
-/// See our [FIPS documentation](crate::manual::_06_fips) for
-/// more detail.
-///
-/// Install this as the process-default provider, like:
-///
-/// ```rust
-/// # #[cfg(feature = "fips")] {
-/// rustls::crypto::default_fips_provider().install_default()
-///     .expect("default provider already set elsewhere");
-/// # }
-/// ```
-///
-/// You can also use this explicitly, like:
-///
-/// ```rust
-/// # #[cfg(feature = "fips")] {
-/// # let root_store = rustls::RootCertStore::empty();
-/// let config = rustls::ClientConfig::builder_with_provider(
-///         rustls::crypto::default_fips_provider().into()
-///     )
-///     .with_safe_default_protocol_versions()
-///     .unwrap()
-///     .with_root_certificates(root_store)
-///     .with_no_client_auth();
-/// # }
-/// ```
-#[cfg(all(feature = "aws_lc_rs", any(feature = "fips", rustls_docsrs)))]
-#[cfg_attr(rustls_docsrs, doc(cfg(feature = "fips")))]
-pub fn default_fips_provider() -> CryptoProvider {
-    aws_lc_rs::default_provider()
-}
-
-mod static_default {
-    #[cfg(not(feature = "std"))]
-    use alloc::boxed::Box;
-    #[cfg(feature = "std")]
-    use std::sync::OnceLock;
-
-    #[cfg(not(feature = "std"))]
-    use once_cell::race::OnceBox;
-
-    use super::CryptoProvider;
-    use crate::sync::Arc;
-
-    #[cfg(feature = "std")]
-    pub(crate) fn install_default(
-        default_provider: CryptoProvider,
-    ) -> Result<(), Arc<CryptoProvider>> {
-        PROCESS_DEFAULT_PROVIDER.set(Arc::new(default_provider))
-    }
-
-    #[cfg(not(feature = "std"))]
-    pub(crate) fn install_default(
-        default_provider: CryptoProvider,
-    ) -> Result<(), Arc<CryptoProvider>> {
-        PROCESS_DEFAULT_PROVIDER
-            .set(Box::new(Arc::new(default_provider)))
-            .map_err(|e| *e)
-    }
-
-    pub(crate) fn get_default() -> Option<&'static Arc<CryptoProvider>> {
-        PROCESS_DEFAULT_PROVIDER.get()
-    }
-
-    #[cfg(feature = "std")]
-    static PROCESS_DEFAULT_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    #[cfg(not(feature = "std"))]
-    static PROCESS_DEFAULT_PROVIDER: OnceBox<Arc<CryptoProvider>> = OnceBox::new();
 }
 
 #[cfg(test)]
 mod tests {
-    use std::vec;
+    use alloc::{format, vec};
 
-    use super::SharedSecret;
+    use super::*;
 
     #[test]
-    fn test_shared_secret_strip_leading_zeros() {
-        let test_cases = [
-            (vec![0, 1], vec![1]),
-            (vec![1], vec![1]),
-            (vec![1, 0, 2], vec![1, 0, 2]),
-            (vec![0, 0, 1, 2], vec![1, 2]),
-            (vec![0, 0, 0], vec![]),
-            (vec![], vec![]),
-        ];
-        for (buf, expected) in test_cases {
-            let mut secret = SharedSecret::from(&buf[..]);
-            assert_eq!(secret.secret_bytes(), buf);
-            secret.strip_leading_zeros();
-            assert_eq!(secret.secret_bytes(), expected);
+    fn webpkisupportedalgorithms_construction() {
+        assert_eq!(
+            WebPkiSupportedAlgorithms::new(&[], &[]).err(),
+            Some(ApiMisuse::NoSignatureVerificationAlgorithms)
+        );
+        assert_eq!(
+            WebPkiSupportedAlgorithms::new(
+                &[&DummySigVer],
+                &[(SignatureScheme::ECDSA_NISTP256_SHA256, &[])]
+            )
+            .err(),
+            Some(ApiMisuse::NoSignatureVerificationAlgorithms)
+        );
+
+        let v = WebPkiSupportedAlgorithms::new(
+            &[&DummySigVer],
+            &[(SignatureScheme::ECDSA_NISTP256_SHA256, &[&DummySigVer])],
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{v:?}"),
+            "WebPkiSupportedAlgorithms { all: [ .. ], mapping: [ECDSA_NISTP256_SHA256] }"
+        );
+        assert_eq!(
+            v.supported_schemes(),
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        );
+        assert_eq!(v.mapping().len(), 1);
+    }
+
+    #[derive(Debug)]
+    struct DummySigVer;
+
+    impl SignatureVerificationAlgorithm for DummySigVer {
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn verify_signature(
+            &self,
+            _public_key: &[u8],
+            _message: &[u8],
+            _signature: &[u8],
+        ) -> Result<(), pki_types::InvalidSignature> {
+            todo!()
+        }
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn public_key_alg_id(&self) -> pki_types::AlgorithmIdentifier {
+            todo!()
+        }
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        fn signature_alg_id(&self) -> pki_types::AlgorithmIdentifier {
+            todo!()
         }
     }
 }

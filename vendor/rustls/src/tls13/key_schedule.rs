@@ -1,23 +1,99 @@
 //! Key schedule maintenance for TLS1.3
 
 use alloc::boxed::Box;
-use alloc::string::ToString;
 use core::ops::Deref;
 
-use crate::common_state::{CommonState, Side};
-use crate::crypto::cipher::{AeadKey, Iv, MessageDecrypter, Tls13AeadAlgorithm};
-use crate::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock, OutputLengthError, expand};
-use crate::crypto::{SharedSecret, hash, hmac};
-use crate::error::Error;
-use crate::msgs::message::Message;
-use crate::suites::PartiallyExtractedSecrets;
-use crate::{ConnectionTrafficSecrets, KeyLog, Tls13CipherSuite, quic};
+use crate::common_state::Side;
+use crate::conn::{Encrypter, Exporter, ReceivePath};
+use crate::crypto::cipher::{AeadKey, Iv, RecordDecrypter, Tls13AeadAlgorithm};
+use crate::crypto::kx::SharedSecret;
+use crate::crypto::tls13::{
+    Hkdf, HkdfExpander, HkdfLabel, Label, OkmBlock, OutputLengthError, expand,
+};
+use crate::crypto::{hash, hmac};
+use crate::error::{ApiMisuse, Error};
+use crate::key_log::KeyLog;
+use crate::msgs::HandshakeAlignedProof;
+use crate::quic;
+use crate::suites::ConnectionTrafficSecrets;
+use crate::tls13::Tls13ProtocolSuite;
 
 // We express the state of a contained KeySchedule using these
 // typestates.  This means we can write code that cannot accidentally
 // (e.g.) encrypt application data using a KeySchedule solely constructed
 // with an empty or trivial secret, or extract the wrong kind of secrets
 // at a given point.
+
+pub(crate) struct KeyScheduleEarlyClient(KeyScheduleEarly);
+
+impl KeyScheduleEarlyClient {
+    pub(crate) fn new(suite: Tls13ProtocolSuite, secret: &[u8]) -> Result<Self, Error> {
+        Ok(Self(KeyScheduleEarly::new(Side::Client, suite, secret)?))
+    }
+
+    pub(crate) fn client_early_traffic_secret(
+        &self,
+        hs_hash: &hash::Output,
+        key_log: &dyn KeyLog,
+        client_random: &[u8; 32],
+    ) -> EarlyTrafficEncrypter {
+        let secret = self
+            .0
+            .client_early_traffic_secret(hs_hash, key_log, client_random);
+        EarlyTrafficEncrypter {
+            encrypter: self.0.ks.derive_encrypter(&secret),
+            secret,
+        }
+    }
+}
+
+impl Deref for KeyScheduleEarlyClient {
+    type Target = KeyScheduleEarly;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub(crate) struct EarlyTrafficEncrypter {
+    pub(crate) encrypter: Encrypter,
+    pub(crate) secret: OkmBlock,
+}
+
+pub(crate) struct KeyScheduleEarlyServer(KeyScheduleEarly);
+
+impl KeyScheduleEarlyServer {
+    pub(crate) fn new(suite: Tls13ProtocolSuite, secret: &[u8]) -> Result<Self, Error> {
+        Ok(Self(KeyScheduleEarly::new(Side::Server, suite, secret)?))
+    }
+    pub(crate) fn client_early_traffic_secret(
+        &self,
+        hs_hash: &hash::Output,
+        key_log: &dyn KeyLog,
+        client_random: &[u8; 32],
+    ) -> EarlyTrafficDecrypter {
+        let secret = self
+            .0
+            .client_early_traffic_secret(hs_hash, key_log, client_random);
+        EarlyTrafficDecrypter {
+            decrypter: self.0.ks.derive_decrypter(&secret),
+            secret,
+        }
+    }
+}
+
+pub(crate) struct EarlyTrafficDecrypter {
+    pub(crate) decrypter: Box<dyn RecordDecrypter>,
+    pub(crate) secret: OkmBlock,
+}
+
+impl Deref for KeyScheduleEarlyServer {
+    type Target = KeyScheduleEarly;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// The "early secret" stage of the key schedule WITH a PSK.
 ///
@@ -31,14 +107,13 @@ pub(crate) struct KeyScheduleEarly {
 }
 
 impl KeyScheduleEarly {
-    pub(crate) fn new(suite: &'static Tls13CipherSuite, secret: &[u8]) -> Self {
-        Self {
-            ks: KeySchedule::new(suite, secret),
-        }
+    fn new(local: Side, suite: Tls13ProtocolSuite, secret: &[u8]) -> Result<Self, Error> {
+        Ok(Self {
+            ks: KeySchedule::new(local, suite, secret)?,
+        })
     }
 
-    /// Computes the `client_early_traffic_secret` and writes it
-    /// to `common`.
+    /// Computes the `client_early_traffic_secret` and returns it.
     ///
     /// `hs_hash` is `Transcript-Hash(ClientHello)`.
     ///
@@ -46,45 +121,56 @@ impl KeyScheduleEarly {
     /// Derive-Secret(., "c e traffic", ClientHello)
     ///               = client_early_traffic_secret
     /// ```
-    pub(crate) fn client_early_traffic_secret(
+    fn client_early_traffic_secret(
         &self,
         hs_hash: &hash::Output,
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-        common: &mut CommonState,
-    ) {
-        let client_early_traffic_secret = self.ks.derive_logged_secret(
+    ) -> OkmBlock {
+        self.ks.derive_logged_secret(
             SecretKind::ClientEarlyTrafficSecret,
             hs_hash.as_ref(),
             key_log,
             client_random,
-        );
-
-        match common.side {
-            Side::Client => self
-                .ks
-                .set_encrypter(&client_early_traffic_secret, common),
-            Side::Server => self
-                .ks
-                .set_decrypter(&client_early_traffic_secret, common),
-        }
-
-        if common.is_quic() {
-            // If 0-RTT should be rejected, this will be clobbered by ExtensionProcessing
-            // before the application can see.
-            common.quic.early_secret = Some(client_early_traffic_secret);
-        }
+        )
     }
 
     pub(crate) fn resumption_psk_binder_key_and_sign_verify_data(
         &self,
         hs_hash: &hash::Output,
-    ) -> hmac::Tag {
+    ) -> hmac::PublicTag {
         let resumption_psk_binder_key = self
             .ks
             .derive_for_empty_hash(SecretKind::ResumptionPskBinderKey);
         self.ks
             .sign_verify_data(&resumption_psk_binder_key, hs_hash)
+    }
+
+    pub(crate) fn early_exporter(
+        &self,
+        hs_hash: &hash::Output,
+        key_log: &dyn KeyLog,
+        client_random: &[u8; 32],
+    ) -> Box<dyn Exporter> {
+        let early_exporter_secret = self.ks.derive_logged_secret(
+            SecretKind::EarlyExporterMasterSecret,
+            hs_hash.as_ref(),
+            key_log,
+            client_random,
+        );
+        Box::new(KeyScheduleExporter {
+            ks: self.ks.inner,
+            current_exporter_secret: early_exporter_secret,
+        })
+    }
+
+    pub(crate) fn hash(&self) -> &'static dyn hash::Hash {
+        self.ks
+            .inner
+            .state
+            .suite()
+            .common
+            .hash_provider
     }
 }
 
@@ -117,10 +203,10 @@ pub(crate) struct KeySchedulePreHandshake {
 
 impl KeySchedulePreHandshake {
     /// Creates a key schedule without a PSK.
-    pub(crate) fn new(suite: &'static Tls13CipherSuite) -> Self {
-        Self {
-            ks: KeySchedule::new_with_empty_secret(suite),
-        }
+    pub(crate) fn new(local: Side, suite: Tls13ProtocolSuite) -> Result<Self, Error> {
+        Ok(Self {
+            ks: KeySchedule::new_with_empty_secret(local, suite)?,
+        })
     }
 
     /// `shared_secret` is the "(EC)DHE" secret input to
@@ -140,8 +226,15 @@ impl KeySchedulePreHandshake {
 }
 
 /// Creates a key schedule with a PSK.
-impl From<KeyScheduleEarly> for KeySchedulePreHandshake {
-    fn from(KeyScheduleEarly { ks }: KeyScheduleEarly) -> Self {
+impl From<KeyScheduleEarlyClient> for KeySchedulePreHandshake {
+    fn from(KeyScheduleEarlyClient(KeyScheduleEarly { ks }): KeyScheduleEarlyClient) -> Self {
+        Self { ks }
+    }
+}
+
+/// Creates a key schedule with a PSK.
+impl From<KeyScheduleEarlyServer> for KeySchedulePreHandshake {
+    fn from(KeyScheduleEarlyServer(KeyScheduleEarly { ks }): KeyScheduleEarlyServer) -> Self {
         Self { ks }
     }
 }
@@ -156,57 +249,56 @@ pub(crate) struct KeyScheduleHandshakeStart {
 impl KeyScheduleHandshakeStart {
     pub(crate) fn derive_client_handshake_secrets(
         mut self,
-        early_data_enabled: bool,
         hs_hash: hash::Output,
-        suite: &'static Tls13CipherSuite,
+        state: Tls13ProtocolSuite,
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-        common: &mut CommonState,
-    ) -> KeyScheduleHandshake {
-        debug_assert_eq!(common.side, Side::Client);
+    ) -> ClientHandshakeSecrets {
+        debug_assert_eq!(self.ks.side, Side::Client);
         // Suite might have changed due to resumption
-        self.ks.inner = suite.into();
-        let new = self.into_handshake(hs_hash, key_log, client_random, common);
+        self.ks.inner.state = state;
+        let (key_schedule, quic) = self.into_handshake(hs_hash, key_log, client_random);
 
-        // Decrypt with the peer's key, encrypt with our own key
-        new.ks
-            .set_decrypter(&new.server_handshake_traffic_secret, common);
-
-        if !early_data_enabled {
-            // Set the client encryption key for handshakes if early data is not used
-            new.ks
-                .set_encrypter(&new.client_handshake_traffic_secret, common);
+        // Decrypt with the peer's key
+        ClientHandshakeSecrets {
+            decrypter: key_schedule
+                .ks
+                .derive_decrypter(&key_schedule.server_handshake_traffic_secret),
+            key_schedule,
+            quic,
         }
-
-        new
     }
 
+    /// Derives the handshake traffic secrets, and an encrypter for the server's.
     pub(crate) fn derive_server_handshake_secrets(
         self,
         hs_hash: hash::Output,
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-        common: &mut CommonState,
-    ) -> KeyScheduleHandshake {
-        debug_assert_eq!(common.side, Side::Server);
-        let new = self.into_handshake(hs_hash, key_log, client_random, common);
+    ) -> ServerHandshakeSecrets {
+        debug_assert_eq!(self.ks.side, Side::Server);
+        let (key_schedule, quic) = self.into_handshake(hs_hash, key_log, client_random);
 
         // Set up to encrypt with handshake secrets, but decrypt with early_data keys.
         // If not doing early_data after all, this is corrected later to the handshake
         // keys (now stored in key_schedule).
-        new.ks
-            .set_encrypter(&new.server_handshake_traffic_secret, common);
-        new
+        ServerHandshakeSecrets {
+            encrypter: key_schedule
+                .ks
+                .derive_encrypter(&key_schedule.server_handshake_traffic_secret),
+            key_schedule,
+            quic,
+        }
     }
 
     pub(crate) fn server_ech_confirmation_secret(
-        &mut self,
+        &self,
         client_hello_inner_random: &[u8],
         hs_hash: hash::Output,
     ) -> [u8; 8] {
         /*
-        Per ietf-tls-esni-17 section 7.2:
-        <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-7.2>
+        Per RFC 9849 section 7.2:
+        <https://www.rfc-editor.org/info/rfc9849#section-7.2>
         accept_confirmation = HKDF-Expand-Label(
           HKDF-Extract(0, ClientHelloInner.random),
           "ech accept confirmation",
@@ -214,11 +306,12 @@ impl KeyScheduleHandshakeStart {
          */
         hkdf_expand_label(
             self.ks
-                .suite
+                .state
+                .suite()
                 .hkdf_provider
                 .extract_from_secret(None, client_hello_inner_random)
                 .as_ref(),
-            SecretKind::ServerEchConfirmationSecret.to_bytes(),
+            SecretKind::ServerEchConfirmationSecret.label(),
             hs_hash.as_ref(),
         )
     }
@@ -228,9 +321,9 @@ impl KeyScheduleHandshakeStart {
         hs_hash: hash::Output,
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-        common: &mut CommonState,
-    ) -> KeyScheduleHandshake {
-        // Use an empty handshake hash for the initial handshake.
+    ) -> (KeyScheduleHandshake, Option<quic::SecretUpdate>) {
+        // Derive the handshake traffic secrets from the transcript hash of
+        // ClientHello..ServerHello (passed in as `hs_hash`).
         let client_secret = self.ks.derive_logged_secret(
             SecretKind::ClientHandshakeTrafficSecret,
             hs_hash.as_ref(),
@@ -245,23 +338,31 @@ impl KeyScheduleHandshakeStart {
             client_random,
         );
 
-        if common.is_quic() {
-            common.quic.hs_secrets = Some(quic::Secrets::new(
-                client_secret.clone(),
-                server_secret.clone(),
-                self.ks.suite,
-                self.ks.suite.quic.unwrap(),
-                common.side,
-                common.quic.version,
-            ));
-        }
-
-        KeyScheduleHandshake {
+        let quic = self
+            .ks
+            .derive_quic(&client_secret, &server_secret);
+        let key_schedule = KeyScheduleHandshake {
             ks: self.ks,
             client_handshake_traffic_secret: client_secret,
             server_handshake_traffic_secret: server_secret,
-        }
+        };
+
+        (key_schedule, quic)
     }
+}
+
+/// The client's key schedule and keys after deriving the handshake traffic secrets.
+pub(crate) struct ClientHandshakeSecrets {
+    pub(crate) key_schedule: KeyScheduleHandshake,
+    pub(crate) decrypter: Box<dyn RecordDecrypter>,
+    pub(crate) quic: Option<quic::SecretUpdate>,
+}
+
+/// The server's key schedule and keys after deriving the handshake traffic secrets.
+pub(crate) struct ServerHandshakeSecrets {
+    pub(crate) key_schedule: KeyScheduleHandshake,
+    pub(crate) encrypter: Encrypter,
+    pub(crate) quic: Option<quic::SecretUpdate>,
 }
 
 pub(crate) struct KeyScheduleHandshake {
@@ -271,32 +372,40 @@ pub(crate) struct KeyScheduleHandshake {
 }
 
 impl KeyScheduleHandshake {
-    pub(crate) fn sign_server_finish(&self, hs_hash: &hash::Output) -> hmac::Tag {
+    pub(crate) fn sign_server_finish(
+        &self,
+        hs_hash: &hash::Output,
+        _proof: &HandshakeAlignedProof,
+    ) -> hmac::PublicTag {
         self.ks
             .sign_finish(&self.server_handshake_traffic_secret, hs_hash)
     }
 
-    pub(crate) fn set_handshake_encrypter(&self, common: &mut CommonState) {
-        debug_assert_eq!(common.side, Side::Client);
+    pub(crate) fn handshake_encrypter(&self) -> Encrypter {
+        debug_assert_eq!(self.ks.side, Side::Client);
         self.ks
-            .set_encrypter(&self.client_handshake_traffic_secret, common);
+            .derive_encrypter(&self.client_handshake_traffic_secret)
     }
 
     pub(crate) fn set_handshake_decrypter(
         &self,
         skip_requested: Option<usize>,
-        common: &mut CommonState,
+        receive: &mut ReceivePath,
+        proof: &HandshakeAlignedProof,
     ) {
-        debug_assert_eq!(common.side, Side::Server);
+        debug_assert_eq!(self.ks.side, Side::Server);
         let secret = &self.client_handshake_traffic_secret;
         match skip_requested {
-            None => self.ks.set_decrypter(secret, common),
-            Some(max_early_data_size) => common
-                .record_layer
-                .set_message_decrypter_with_trial_decryption(
+            None => self
+                .ks
+                .set_decrypter(secret, receive, proof),
+            Some(max_early_data_size) => receive
+                .decrypt_state
+                .set_record_decrypter_with_trial_decryption(
                     self.ks
                         .derive_decrypter(&self.client_handshake_traffic_secret),
                     max_early_data_size,
+                    proof,
                 ),
         }
     }
@@ -306,35 +415,27 @@ impl KeyScheduleHandshake {
         hs_hash: hash::Output,
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-        common: &mut CommonState,
-    ) -> KeyScheduleTrafficWithClientFinishedPending {
-        debug_assert_eq!(common.side, Side::Server);
+    ) -> ServerTrafficSecrets {
+        debug_assert_eq!(self.ks.side, Side::Server);
 
         let before_finished =
             KeyScheduleBeforeFinished::new(self.ks, hs_hash, key_log, client_random);
-        let (_client_secret, server_secret) = (
+        let (client_secret, server_secret) = (
             &before_finished.current_client_traffic_secret,
             &before_finished.current_server_traffic_secret,
         );
 
-        before_finished
-            .ks
-            .set_encrypter(server_secret, common);
-
-        if common.is_quic() {
-            common.quic.traffic_secrets = Some(quic::Secrets::new(
-                _client_secret.clone(),
-                server_secret.clone(),
-                before_finished.ks.suite,
-                before_finished.ks.suite.quic.unwrap(),
-                common.side,
-                common.quic.version,
-            ));
-        }
-
-        KeyScheduleTrafficWithClientFinishedPending {
-            handshake_client_traffic_secret: self.client_handshake_traffic_secret,
-            before_finished,
+        ServerTrafficSecrets {
+            encrypter: before_finished
+                .ks
+                .derive_encrypter(server_secret),
+            quic: before_finished
+                .ks
+                .derive_quic(client_secret, server_secret),
+            key_schedule: KeyScheduleTrafficWithClientFinishedPending {
+                handshake_client_traffic_secret: self.client_handshake_traffic_secret,
+                before_finished,
+            },
         }
     }
 
@@ -344,7 +445,7 @@ impl KeyScheduleHandshake {
         handshake_hash: hash::Output,
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-    ) -> (KeyScheduleClientBeforeFinished, hmac::Tag) {
+    ) -> (KeyScheduleClientBeforeFinished, hmac::PublicTag) {
         let before_finished =
             KeyScheduleBeforeFinished::new(self.ks, pre_finished_hash, key_log, client_random);
         let tag = before_finished
@@ -352,6 +453,20 @@ impl KeyScheduleHandshake {
             .sign_finish(&self.client_handshake_traffic_secret, &handshake_hash);
         (KeyScheduleClientBeforeFinished(before_finished), tag)
     }
+
+    pub(crate) fn is_quic(&self) -> bool {
+        self.ks.state.is_quic()
+    }
+}
+
+/// The server's key schedule and keys after deriving the application traffic secrets.
+///
+/// The client's application traffic secret is not used until the client's Finished
+/// message has been received.
+pub(crate) struct ServerTrafficSecrets {
+    pub(crate) key_schedule: KeyScheduleTrafficWithClientFinishedPending,
+    pub(crate) encrypter: Encrypter,
+    pub(crate) quic: Option<quic::SecretUpdate>,
 }
 
 /// Keys derived (but not installed) before client's Finished message.
@@ -403,7 +518,11 @@ impl KeyScheduleBeforeFinished {
     pub(crate) fn into_traffic(
         self,
         hs_hash: hash::Output,
-    ) -> (KeyScheduleTraffic, KeyScheduleResumption) {
+    ) -> (
+        KeyScheduleTraffic,
+        KeyScheduleExporter,
+        KeyScheduleResumption,
+    ) {
         let Self {
             ks,
             current_client_traffic_secret,
@@ -419,6 +538,9 @@ impl KeyScheduleBeforeFinished {
                 ks: ks.inner,
                 current_client_traffic_secret,
                 current_server_traffic_secret,
+            },
+            KeyScheduleExporter {
+                ks: ks.inner,
                 current_exporter_secret,
             },
             KeyScheduleResumption {
@@ -437,37 +559,40 @@ impl KeyScheduleBeforeFinished {
 pub(crate) struct KeyScheduleClientBeforeFinished(KeyScheduleBeforeFinished);
 
 impl KeyScheduleClientBeforeFinished {
-    pub(crate) fn into_traffic(
-        self,
-        common: &mut CommonState,
-        hs_hash: hash::Output,
-    ) -> (KeyScheduleTraffic, KeyScheduleResumption) {
+    pub(crate) fn into_traffic(self, hs_hash: hash::Output) -> ClientTrafficSecrets {
         let next = self.0;
 
-        debug_assert_eq!(common.side, Side::Client);
+        debug_assert_eq!(next.ks.side, Side::Client);
         let (client_secret, server_secret) = (
             &next.current_client_traffic_secret,
             &next.current_server_traffic_secret,
         );
 
-        next.ks
-            .set_decrypter(server_secret, common);
-        next.ks
-            .set_encrypter(client_secret, common);
+        let decrypter = next.ks.derive_decrypter(server_secret);
+        let encrypter = next.ks.derive_encrypter(client_secret);
+        let quic = next
+            .ks
+            .derive_quic(client_secret, server_secret);
+        let (key_schedule, exporter, resumption) = next.into_traffic(hs_hash);
 
-        if common.is_quic() {
-            common.quic.traffic_secrets = Some(quic::Secrets::new(
-                client_secret.clone(),
-                server_secret.clone(),
-                next.ks.suite,
-                next.ks.suite.quic.unwrap(),
-                common.side,
-                common.quic.version,
-            ));
+        ClientTrafficSecrets {
+            key_schedule,
+            exporter,
+            resumption,
+            decrypter,
+            encrypter,
+            quic,
         }
-
-        next.into_traffic(hs_hash)
     }
+}
+
+pub(crate) struct ClientTrafficSecrets {
+    pub(crate) key_schedule: KeyScheduleTraffic,
+    pub(crate) exporter: KeyScheduleExporter,
+    pub(crate) resumption: KeyScheduleResumption,
+    pub(crate) decrypter: Box<dyn RecordDecrypter>,
+    pub(crate) encrypter: Encrypter,
+    pub(crate) quic: Option<quic::SecretUpdate>,
 }
 
 /// KeySchedule during traffic stage, retaining the ability to calculate the client's
@@ -479,19 +604,26 @@ pub(crate) struct KeyScheduleTrafficWithClientFinishedPending {
 }
 
 impl KeyScheduleTrafficWithClientFinishedPending {
-    pub(crate) fn update_decrypter(&self, common: &mut CommonState) {
-        debug_assert_eq!(common.side, Side::Server);
-        self.before_finished
-            .ks
-            .set_decrypter(&self.handshake_client_traffic_secret, common);
+    pub(crate) fn update_decrypter(
+        &self,
+        receive: &mut ReceivePath,
+        proof: &HandshakeAlignedProof,
+    ) {
+        debug_assert_eq!(self.before_finished.ks.side, Side::Server);
+        self.before_finished.ks.set_decrypter(
+            &self.handshake_client_traffic_secret,
+            receive,
+            proof,
+        );
     }
 
     pub(crate) fn sign_client_finish(
         self,
         hs_hash: &hash::Output,
-        common: &mut CommonState,
-    ) -> (KeyScheduleBeforeFinished, hmac::Tag) {
-        debug_assert_eq!(common.side, Side::Server);
+        receive: &mut ReceivePath,
+        proof: &HandshakeAlignedProof,
+    ) -> (KeyScheduleBeforeFinished, hmac::PublicTag) {
+        debug_assert_eq!(self.before_finished.ks.side, Side::Server);
         let tag = self
             .before_finished
             .ks
@@ -502,7 +634,8 @@ impl KeyScheduleTrafficWithClientFinishedPending {
             &self
                 .before_finished
                 .current_client_traffic_secret,
-            common,
+            receive,
+            proof,
         );
 
         (self.before_finished, tag)
@@ -515,100 +648,122 @@ pub(crate) struct KeyScheduleTraffic {
     ks: KeyScheduleSuite,
     current_client_traffic_secret: OkmBlock,
     current_server_traffic_secret: OkmBlock,
-    current_exporter_secret: OkmBlock,
 }
 
 impl KeyScheduleTraffic {
-    pub(crate) fn update_encrypter_and_notify(&mut self, common: &mut CommonState) {
-        let secret = self.next_application_traffic_secret(common.side);
-        common.enqueue_key_update_notification();
-        self.ks.set_encrypter(&secret, common);
-    }
-
-    pub(crate) fn request_key_update_and_update_encrypter(
-        &mut self,
-        common: &mut CommonState,
-    ) -> Result<(), Error> {
-        common.check_aligned_handshake()?;
-        common.send_msg_encrypt(Message::build_key_update_request().into());
-        let secret = self.next_application_traffic_secret(common.side);
-        self.ks.set_encrypter(&secret, common);
-        // Sending the request with the exhausted keys asked for another update,
-        // which the new keys make unnecessary.
-        common.refresh_traffic_keys_pending = false;
-        Ok(())
-    }
-
-    pub(crate) fn update_decrypter(&mut self, common: &mut CommonState) {
-        let secret = self.next_application_traffic_secret(common.side.peer());
-        self.ks.set_decrypter(&secret, common);
-    }
-
-    pub(crate) fn next_application_traffic_secret(&mut self, side: Side) -> OkmBlock {
-        let current = match side {
-            Side::Client => &mut self.current_client_traffic_secret,
-            Side::Server => &mut self.current_server_traffic_secret,
+    pub(crate) fn split(self) -> (KeyScheduleTrafficSend, KeyScheduleTrafficReceive) {
+        let (send, receive) = match self.ks.side {
+            Side::Client => (
+                self.current_client_traffic_secret,
+                self.current_server_traffic_secret,
+            ),
+            Side::Server => (
+                self.current_server_traffic_secret,
+                self.current_client_traffic_secret,
+            ),
         };
 
-        let secret = self.ks.derive_next(current);
-        *current = secret.clone();
-        secret
+        (
+            KeyScheduleTrafficSend {
+                ks: self.ks,
+                current: send,
+            },
+            KeyScheduleTrafficReceive {
+                ks: self.ks,
+                current: receive,
+            },
+        )
+    }
+}
+
+/// KeySchedule during traffic stage for send direction.
+pub(crate) struct KeyScheduleTrafficSend {
+    ks: KeyScheduleSuite,
+    current: OkmBlock,
+}
+
+impl KeyScheduleTrafficSend {
+    pub(crate) fn update_encrypter_for_key_update(&mut self) -> Encrypter {
+        let secret = self.ks.derive_next(&self.current);
+        let encrypter = self.ks.derive_encrypter(&secret);
+        self.current = secret;
+        encrypter
     }
 
-    pub(crate) fn export_keying_material(
-        &self,
-        out: &mut [u8],
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        self.ks
-            .export_keying_material(&self.current_exporter_secret, out, label, context)
+    pub(crate) fn update_encrypter(&mut self) -> Encrypter {
+        let secret = self.ks.derive_next(&self.current);
+        let encrypter = self.ks.derive_encrypter(&secret);
+        self.current = secret;
+        encrypter
     }
 
-    pub(crate) fn refresh_traffic_secret(
-        &mut self,
-        side: Side,
-    ) -> Result<ConnectionTrafficSecrets, Error> {
-        let secret = self.next_application_traffic_secret(side);
+    pub(crate) fn refresh_traffic_secret(&mut self) -> Result<ConnectionTrafficSecrets, Error> {
+        self.current = self.ks.derive_next(&self.current);
+        self.extract()
+    }
+
+    pub(crate) fn extract(&self) -> Result<ConnectionTrafficSecrets, Error> {
+        let suite = self.ks.state.suite();
         let (key, iv) = expand_secret(
-            &secret,
-            self.ks.suite.hkdf_provider,
-            self.ks.suite.aead_alg.key_len(),
+            &self.current,
+            suite.hkdf_provider,
+            suite.aead_alg.key_len(),
+            suite.aead_alg.iv_len(),
         );
-        Ok(self
-            .ks
-            .suite
-            .aead_alg
-            .extract_keys(key, iv)?)
+
+        Ok(suite.aead_alg.extract_keys(key, iv)?)
+    }
+}
+
+/// KeySchedule during traffic stage for receive direction.
+pub(crate) struct KeyScheduleTrafficReceive {
+    ks: KeyScheduleSuite,
+    current: OkmBlock,
+}
+
+impl KeyScheduleTrafficReceive {
+    pub(crate) fn update_decrypter(
+        &mut self,
+        receive: &mut ReceivePath,
+        proof: &HandshakeAlignedProof,
+    ) {
+        let secret = self.ks.derive_next(&self.current);
+        self.ks
+            .set_decrypter(&secret, receive, proof);
+        self.current = secret;
     }
 
-    pub(crate) fn extract_secrets(&self, side: Side) -> Result<PartiallyExtractedSecrets, Error> {
-        let (client_key, client_iv) = expand_secret(
-            &self.current_client_traffic_secret,
-            self.ks.suite.hkdf_provider,
-            self.ks.suite.aead_alg.key_len(),
-        );
-        let (server_key, server_iv) = expand_secret(
-            &self.current_server_traffic_secret,
-            self.ks.suite.hkdf_provider,
-            self.ks.suite.aead_alg.key_len(),
-        );
-        let client_secrets = self
-            .ks
-            .suite
-            .aead_alg
-            .extract_keys(client_key, client_iv)?;
-        let server_secrets = self
-            .ks
-            .suite
-            .aead_alg
-            .extract_keys(server_key, server_iv)?;
+    pub(crate) fn refresh_traffic_secret(&mut self) -> Result<ConnectionTrafficSecrets, Error> {
+        self.current = self.ks.derive_next(&self.current);
+        self.extract()
+    }
 
-        let (tx, rx) = match side {
-            Side::Client => (client_secrets, server_secrets),
-            Side::Server => (server_secrets, client_secrets),
-        };
-        Ok(PartiallyExtractedSecrets { tx, rx })
+    pub(crate) fn extract(&self) -> Result<ConnectionTrafficSecrets, Error> {
+        let suite = self.ks.state.suite();
+        let (key, iv) = expand_secret(
+            &self.current,
+            suite.hkdf_provider,
+            suite.aead_alg.key_len(),
+            suite.aead_alg.iv_len(),
+        );
+
+        Ok(suite.aead_alg.extract_keys(key, iv)?)
+    }
+
+    pub(crate) fn is_quic(&self) -> bool {
+        self.ks.state.is_quic()
+    }
+}
+
+pub(crate) struct KeyScheduleExporter {
+    ks: KeyScheduleSuite,
+    current_exporter_secret: OkmBlock,
+}
+
+impl Exporter for KeyScheduleExporter {
+    fn derive(&self, label: &[u8], context: Option<&[u8]>, out: &mut [u8]) -> Result<(), Error> {
+        self.ks
+            .export_keying_material(&self.current_exporter_secret, label, context, out)
     }
 }
 
@@ -624,12 +779,17 @@ impl KeyScheduleResumption {
     }
 }
 
-fn expand_secret(secret: &OkmBlock, hkdf: &'static dyn Hkdf, aead_key_len: usize) -> (AeadKey, Iv) {
+fn expand_secret(
+    secret: &OkmBlock,
+    hkdf: &'static dyn Hkdf,
+    aead_key_len: usize,
+    iv_len: usize,
+) -> (AeadKey, Iv) {
     let expander = hkdf.expander_for_okm(secret);
 
     (
-        hkdf_expand_label_aead_key(expander.as_ref(), aead_key_len, b"key", &[]),
-        hkdf_expand_label(expander.as_ref(), b"iv", &[]),
+        hkdf_expand_label_aead_key(expander.as_ref(), aead_key_len, Label::fixed(b"key"), &[]),
+        derive_traffic_iv(expander.as_ref(), iv_len),
     )
 }
 
@@ -642,34 +802,37 @@ struct KeySchedule {
 }
 
 impl KeySchedule {
-    fn new(suite: &'static Tls13CipherSuite, secret: &[u8]) -> Self {
-        Self {
+    fn new(side: Side, suite: Tls13ProtocolSuite, secret: &[u8]) -> Result<Self, Error> {
+        Ok(Self {
             current: suite
+                .suite()
                 .hkdf_provider
                 .extract_from_secret(None, secret),
-            inner: suite.into(),
-        }
+            inner: KeyScheduleSuite { side, state: suite },
+        })
     }
 
     /// Creates a key schedule without a PSK.
-    fn new_with_empty_secret(suite: &'static Tls13CipherSuite) -> Self {
-        Self {
-            current: suite
+    fn new_with_empty_secret(side: Side, state: Tls13ProtocolSuite) -> Result<Self, Error> {
+        Ok(Self {
+            current: state
+                .suite()
                 .hkdf_provider
                 .extract_from_zero_ikm(None),
-            inner: suite.into(),
-        }
+            inner: KeyScheduleSuite { side, state },
+        })
     }
 
     /// Input the empty secret.
     ///
-    /// RFC 8446: "If a given secret is not available, then the
+    /// RFC 9846: "If a given secret is not available, then the
     /// 0-value consisting of a string of Hash.length bytes set
     /// to zeros is used."
     fn input_empty(&mut self) {
         let salt = self.derive_for_empty_hash(SecretKind::DerivedSecret);
         self.current = self
-            .suite
+            .state
+            .suite()
             .hkdf_provider
             .extract_from_zero_ikm(Some(salt.as_ref()));
     }
@@ -678,7 +841,8 @@ impl KeySchedule {
     fn input_secret(&mut self, secret: &[u8]) {
         let salt = self.derive_for_empty_hash(SecretKind::DerivedSecret);
         self.current = self
-            .suite
+            .state
+            .suite()
             .hkdf_provider
             .extract_from_secret(Some(salt.as_ref()), secret);
     }
@@ -691,7 +855,7 @@ impl KeySchedule {
     /// ```
     /// where `hs_hash` is `Messages`.
     fn derive(&self, kind: SecretKind, hs_hash: &[u8]) -> OkmBlock {
-        hkdf_expand_label_block(self.current.as_ref(), kind.to_bytes(), hs_hash)
+        hkdf_expand_label_block(self.current.as_ref(), kind.label(), hs_hash)
     }
 
     fn derive_logged_secret(
@@ -726,11 +890,11 @@ impl KeySchedule {
     /// - `SecretKind::ResumptionPSKBinderKey`
     /// - `SecretKind::DerivedSecret`
     fn derive_for_empty_hash(&self, kind: SecretKind) -> OkmBlock {
-        let hp = self.suite.common.hash_provider;
+        let hp = self.state.suite().common.hash_provider;
         let empty_hash = hp
             .algorithm()
             .hash_for_empty_input()
-            .unwrap_or_else(|| hp.start().finish());
+            .unwrap_or_else(|| hp.hash(b""));
         self.derive(kind, empty_hash.as_ref())
     }
 }
@@ -747,178 +911,209 @@ impl Deref for KeySchedule {
 /// that do not depend on the root key schedule secret.
 #[derive(Clone, Copy)]
 struct KeyScheduleSuite {
-    suite: &'static Tls13CipherSuite,
+    side: Side,
+    state: Tls13ProtocolSuite,
 }
 
 impl KeyScheduleSuite {
-    fn set_encrypter(&self, secret: &OkmBlock, common: &mut CommonState) {
-        let expander = self
-            .suite
-            .hkdf_provider
-            .expander_for_okm(secret);
-        let key = derive_traffic_key(expander.as_ref(), self.suite.aead_alg);
-        let iv = derive_traffic_iv(expander.as_ref());
+    fn derive_quic(
+        &self,
+        client_secret: &OkmBlock,
+        server_secret: &OkmBlock,
+    ) -> Option<quic::SecretUpdate> {
+        let Tls13ProtocolSuite::Quic(suite) = &self.state else {
+            return None;
+        };
 
-        common
-            .record_layer
-            .set_message_encrypter(
-                self.suite.aead_alg.encrypter(key, iv),
-                self.suite.common.confidentiality_limit,
-            );
+        Some(quic::SecretUpdate {
+            client: client_secret.clone(),
+            server: server_secret.clone(),
+            suite: *suite,
+            side: self.side,
+        })
     }
 
-    fn set_decrypter(&self, secret: &OkmBlock, common: &mut CommonState) {
-        common
-            .record_layer
-            .set_message_decrypter(self.derive_decrypter(secret));
-    }
-
-    fn derive_decrypter(&self, secret: &OkmBlock) -> Box<dyn MessageDecrypter> {
-        let expander = self
-            .suite
+    fn derive_encrypter(&self, secret: &OkmBlock) -> Encrypter {
+        let suite = self.state.suite();
+        let expander = suite
             .hkdf_provider
             .expander_for_okm(secret);
-        let key = derive_traffic_key(expander.as_ref(), self.suite.aead_alg);
-        let iv = derive_traffic_iv(expander.as_ref());
-        self.suite.aead_alg.decrypter(key, iv)
+        let key = derive_traffic_key(expander.as_ref(), suite.aead_alg);
+        let iv = derive_traffic_iv(expander.as_ref(), suite.aead_alg.iv_len());
+
+        Encrypter {
+            encrypter: suite.aead_alg.encrypter(key, iv),
+            limit: suite.common.confidentiality_limit,
+        }
+    }
+
+    fn set_decrypter(
+        &self,
+        secret: &OkmBlock,
+        receive: &mut ReceivePath,
+        proof: &HandshakeAlignedProof,
+    ) {
+        receive
+            .decrypt_state
+            .set_record_decrypter(self.derive_decrypter(secret), proof);
+    }
+
+    fn derive_decrypter(&self, secret: &OkmBlock) -> Box<dyn RecordDecrypter> {
+        let suite = self.state.suite();
+        let expander = suite
+            .hkdf_provider
+            .expander_for_okm(secret);
+        let key = derive_traffic_key(expander.as_ref(), suite.aead_alg);
+        let iv = derive_traffic_iv(expander.as_ref(), suite.aead_alg.iv_len());
+        suite.aead_alg.decrypter(key, iv)
     }
 
     /// Sign the finished message consisting of `hs_hash` using a current
     /// traffic secret.
     ///
-    /// See RFC 8446 section 4.4.4.
-    fn sign_finish(&self, base_key: &OkmBlock, hs_hash: &hash::Output) -> hmac::Tag {
+    /// See RFC 9846 section 4.5.3.
+    fn sign_finish(&self, base_key: &OkmBlock, hs_hash: &hash::Output) -> hmac::PublicTag {
         self.sign_verify_data(base_key, hs_hash)
     }
 
     /// Sign the finished message consisting of `hs_hash` using the key material
     /// `base_key`.
     ///
-    /// See RFC 8446 section 4.4.4.
-    fn sign_verify_data(&self, base_key: &OkmBlock, hs_hash: &hash::Output) -> hmac::Tag {
-        let expander = self
-            .suite
+    /// See RFC 9846 section 4.5.3.
+    fn sign_verify_data(&self, base_key: &OkmBlock, hs_hash: &hash::Output) -> hmac::PublicTag {
+        let suite = self.state.suite();
+        let expander = suite
             .hkdf_provider
             .expander_for_okm(base_key);
-        let hmac_key = hkdf_expand_label_block(expander.as_ref(), b"finished", &[]);
+        let hmac_key = hkdf_expand_label_block(expander.as_ref(), Label::fixed(b"finished"), &[]);
 
-        self.suite
+        suite
             .hkdf_provider
             .hmac_sign(&hmac_key, hs_hash.as_ref())
+            // this is published in the handshake, in the Finished message or PSK binder
+            .into_public()
     }
 
     /// Derive the next application traffic secret, returning it.
     fn derive_next(&self, base_key: &OkmBlock) -> OkmBlock {
         let expander = self
-            .suite
+            .state
+            .suite()
             .hkdf_provider
             .expander_for_okm(base_key);
-        hkdf_expand_label_block(expander.as_ref(), b"traffic upd", &[])
+        hkdf_expand_label_block(expander.as_ref(), Label::fixed(b"traffic upd"), &[])
     }
 
     /// Derive the PSK to use given a resumption_master_secret and
     /// ticket_nonce.
     fn derive_ticket_psk(&self, rms: &OkmBlock, nonce: &[u8]) -> OkmBlock {
         let expander = self
-            .suite
+            .state
+            .suite()
             .hkdf_provider
             .expander_for_okm(rms);
-        hkdf_expand_label_block(expander.as_ref(), b"resumption", nonce)
+        hkdf_expand_label_block(expander.as_ref(), Label::fixed(b"resumption"), nonce)
     }
 
     fn export_keying_material(
         &self,
         current_exporter_secret: &OkmBlock,
-        out: &mut [u8],
         label: &[u8],
         context: Option<&[u8]>,
+        out: &mut [u8],
     ) -> Result<(), Error> {
-        let secret = {
-            let h_empty = self
-                .suite
-                .common
-                .hash_provider
-                .hash(&[]);
+        let label = Label::tls13(label)?;
 
-            let expander = self
-                .suite
+        let suite = self.state.suite();
+        let secret = {
+            let h_empty = suite.common.hash_provider.hash(&[]);
+
+            let expander = suite
                 .hkdf_provider
                 .expander_for_okm(current_exporter_secret);
             hkdf_expand_label_block(expander.as_ref(), label, h_empty.as_ref())
         };
 
-        let h_context = self
-            .suite
+        let h_context = suite
             .common
             .hash_provider
             .hash(context.unwrap_or(&[]));
 
-        let expander = self
-            .suite
+        let expander = suite
             .hkdf_provider
             .expander_for_okm(&secret);
-        hkdf_expand_label_slice(expander.as_ref(), b"exporter", h_context.as_ref(), out)
-            .map_err(|_| Error::General("exporting too much".to_string()))
-    }
-}
-
-impl From<&'static Tls13CipherSuite> for KeyScheduleSuite {
-    fn from(suite: &'static Tls13CipherSuite) -> Self {
-        Self { suite }
+        hkdf_expand_label_slice(
+            expander.as_ref(),
+            Label::fixed(b"exporter"),
+            h_context.as_ref(),
+            out,
+        )
+        .map_err(|_| ApiMisuse::ExporterOutputTooLong.into())
     }
 }
 
 /// [HKDF-Expand-Label] where the output is an AEAD key.
 ///
-/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
-pub fn derive_traffic_key(
+/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/info/rfc9846#section-7.1>
+pub(crate) fn derive_traffic_key(
     expander: &dyn HkdfExpander,
     aead_alg: &dyn Tls13AeadAlgorithm,
 ) -> AeadKey {
-    hkdf_expand_label_aead_key(expander, aead_alg.key_len(), b"key", &[])
+    hkdf_expand_label_aead_key(expander, aead_alg.key_len(), Label::fixed(b"key"), &[])
 }
 
-/// [HKDF-Expand-Label] where the output is an IV.
+/// [HKDF-Expand-Label] where the output is an IV with a specified length.
 ///
-/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
-pub fn derive_traffic_iv(expander: &dyn HkdfExpander) -> Iv {
-    hkdf_expand_label(expander, b"iv", &[])
+/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/info/rfc9846#section-7.1>
+pub(crate) fn derive_traffic_iv(expander: &dyn HkdfExpander, iv_len: usize) -> Iv {
+    hkdf_expand_label_iv(expander, Label::fixed(b"iv"), &[], iv_len)
 }
 
 /// [HKDF-Expand-Label] where the output length is a compile-time constant, and therefore
 /// it is infallible.
 ///
-/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/rfc/rfc8446#section-7.1>
+/// [HKDF-Expand-Label]: <https://www.rfc-editor.org/info/rfc9846#section-7.1>
 pub(crate) fn hkdf_expand_label<T: From<[u8; N]>, const N: usize>(
     expander: &dyn HkdfExpander,
-    label: &[u8],
+    label: Label<'_>,
     context: &[u8],
 ) -> T {
-    hkdf_expand_label_inner(expander, label, context, N, |e, info| expand(e, info))
+    expand(expander, &HkdfLabel::new(label, context, N).info())
 }
 
 /// [HKDF-Expand-Label] where the output is one block in size.
 pub(crate) fn hkdf_expand_label_block(
     expander: &dyn HkdfExpander,
-    label: &[u8],
+    label: Label<'_>,
     context: &[u8],
 ) -> OkmBlock {
-    hkdf_expand_label_inner(expander, label, context, expander.hash_len(), |e, info| {
-        e.expand_block(info)
-    })
+    expander.expand_block(&HkdfLabel::new(label, context, expander.hash_len()).info())
 }
 
 /// [HKDF-Expand-Label] where the output is an AEAD key.
 pub(crate) fn hkdf_expand_label_aead_key(
     expander: &dyn HkdfExpander,
     key_len: usize,
-    label: &[u8],
+    label: Label<'_>,
     context: &[u8],
 ) -> AeadKey {
-    hkdf_expand_label_inner(expander, label, context, key_len, |e, info| {
-        let key: AeadKey = expand(e, info);
-        key.with_length(key_len)
-    })
+    AeadKey::expand(expander, &HkdfLabel::new(label, context, key_len), key_len)
+        .expect("AEAD key length from cipher suite must be within MAX_LEN")
+}
+
+/// [HKDF-Expand-Label] where the output is an IV.
+pub(crate) fn hkdf_expand_label_iv(
+    expander: &dyn HkdfExpander,
+    label: Label<'_>,
+    context: &[u8],
+    iv_len: usize,
+) -> Iv {
+    let label = HkdfLabel::new(label, context, iv_len);
+    let mut buf = [0u8; Iv::MAX_LEN];
+    expander
+        .expand_slice(&label.info(), &mut buf[..iv_len])
+        .unwrap();
+    Iv::new(&buf[..iv_len]).expect("IV length from cipher suite must be within MAX_LEN")
 }
 
 /// [HKDF-Expand-Label] where the output is a slice.
@@ -926,13 +1121,11 @@ pub(crate) fn hkdf_expand_label_aead_key(
 /// This can fail because HKDF-Expand is limited in its maximum output length.
 fn hkdf_expand_label_slice(
     expander: &dyn HkdfExpander,
-    label: &[u8],
+    label: Label<'_>,
     context: &[u8],
     output: &mut [u8],
 ) -> Result<(), OutputLengthError> {
-    hkdf_expand_label_inner(expander, label, context, output.len(), |e, info| {
-        e.expand_slice(info, output)
-    })
+    expander.expand_slice(&HkdfLabel::new(label, context, output.len()).info(), output)
 }
 
 pub(crate) fn server_ech_hrr_confirmation_secret(
@@ -941,8 +1134,8 @@ pub(crate) fn server_ech_hrr_confirmation_secret(
     hs_hash: hash::Output,
 ) -> [u8; 8] {
     /*
-    Per ietf-tls-esni-17 section 7.2.1:
-    <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-17#section-7.2.1>
+    Per RFC 9849 section 7.2.1:
+    <https://www.rfc-editor.org/info/rfc9849#section-7.2.1>
     hrr_accept_confirmation = HKDF-Expand-Label(
       HKDF-Extract(0, ClientHelloInner1.random),
       "hrr ech accept confirmation",
@@ -953,37 +1146,9 @@ pub(crate) fn server_ech_hrr_confirmation_secret(
         hkdf_provider
             .extract_from_secret(None, client_hello_inner_random)
             .as_ref(),
-        SecretKind::ServerEchHrrConfirmationSecret.to_bytes(),
+        SecretKind::ServerEchHrrConfirmationSecret.label(),
         hs_hash.as_ref(),
     )
-}
-
-fn hkdf_expand_label_inner<F, T>(
-    expander: &dyn HkdfExpander,
-    label: &[u8],
-    context: &[u8],
-    n: usize,
-    f: F,
-) -> T
-where
-    F: FnOnce(&dyn HkdfExpander, &[&[u8]]) -> T,
-{
-    const LABEL_PREFIX: &[u8] = b"tls13 ";
-
-    let output_len = u16::to_be_bytes(n as u16);
-    let label_len = u8::to_be_bytes((LABEL_PREFIX.len() + label.len()) as u8);
-    let context_len = u8::to_be_bytes(context.len() as u8);
-
-    let info = &[
-        &output_len[..],
-        &label_len[..],
-        LABEL_PREFIX,
-        label,
-        &context_len[..],
-        context,
-    ];
-
-    f(expander, info)
 }
 
 /// The kinds of secret we can extract from `KeySchedule`.
@@ -991,6 +1156,7 @@ where
 enum SecretKind {
     ResumptionPskBinderKey,
     ClientEarlyTrafficSecret,
+    EarlyExporterMasterSecret,
     ClientHandshakeTrafficSecret,
     ServerHandshakeTrafficSecret,
     ClientApplicationTrafficSecret,
@@ -1003,22 +1169,23 @@ enum SecretKind {
 }
 
 impl SecretKind {
-    fn to_bytes(self) -> &'static [u8] {
+    fn label(self) -> Label<'static> {
         use self::SecretKind::*;
         match self {
-            ResumptionPskBinderKey => b"res binder",
-            ClientEarlyTrafficSecret => b"c e traffic",
-            ClientHandshakeTrafficSecret => b"c hs traffic",
-            ServerHandshakeTrafficSecret => b"s hs traffic",
-            ClientApplicationTrafficSecret => b"c ap traffic",
-            ServerApplicationTrafficSecret => b"s ap traffic",
-            ExporterMasterSecret => b"exp master",
-            ResumptionMasterSecret => b"res master",
-            DerivedSecret => b"derived",
-            // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2
-            ServerEchConfirmationSecret => b"ech accept confirmation",
-            // https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#section-7.2.1
-            ServerEchHrrConfirmationSecret => b"hrr ech accept confirmation",
+            ResumptionPskBinderKey => Label::fixed(b"res binder"),
+            ClientEarlyTrafficSecret => Label::fixed(b"c e traffic"),
+            EarlyExporterMasterSecret => Label::fixed(b"e exp master"),
+            ClientHandshakeTrafficSecret => Label::fixed(b"c hs traffic"),
+            ServerHandshakeTrafficSecret => Label::fixed(b"s hs traffic"),
+            ClientApplicationTrafficSecret => Label::fixed(b"c ap traffic"),
+            ServerApplicationTrafficSecret => Label::fixed(b"s ap traffic"),
+            ExporterMasterSecret => Label::fixed(b"exp master"),
+            ResumptionMasterSecret => Label::fixed(b"res master"),
+            DerivedSecret => Label::fixed(b"derived"),
+            // https://www.rfc-editor.org/info/rfc9849#section-7.2
+            ServerEchConfirmationSecret => Label::fixed(b"ech accept confirmation"),
+            // https://www.rfc-editor.org/info/rfc9849#section-7.2.1
+            ServerEchHrrConfirmationSecret => Label::fixed(b"hrr ech accept confirmation"),
         }
     }
 
@@ -1026,6 +1193,7 @@ impl SecretKind {
         use self::SecretKind::*;
         Some(match self {
             ClientEarlyTrafficSecret => "CLIENT_EARLY_TRAFFIC_SECRET",
+            EarlyExporterMasterSecret => "EARLY_EXPORTER_SECRET",
             ClientHandshakeTrafficSecret => "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
             ServerHandshakeTrafficSecret => "SERVER_HANDSHAKE_TRAFFIC_SECRET",
             ClientApplicationTrafficSecret => "CLIENT_TRAFFIC_SECRET_0",
@@ -1038,55 +1206,60 @@ impl SecretKind {
     }
 }
 
-#[cfg(test)]
-#[macro_rules_attribute::apply(test_for_each_provider)]
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod tests {
     use core::fmt::Debug;
-    use std::prelude::v1::*;
-    use std::vec;
 
-    use super::provider::ring_like::aead;
-    use super::provider::tls13::{
-        TLS13_AES_128_GCM_SHA256_INTERNAL, TLS13_CHACHA20_POLY1305_SHA256_INTERNAL,
-    };
-    use super::{KeySchedule, SecretKind, derive_traffic_iv, derive_traffic_key};
-    use crate::KeyLog;
-    use crate::msgs::enums::HashAlgorithm;
+    use super::*;
+    use crate::crypto::TLS13_TEST_SUITE;
+    use crate::key_log::KeyLog;
+    use crate::tls13::Tls13CipherSuite;
 
+    /// Checks that HKDF-Expand-Label asks the expander for exactly the
+    /// number of bytes encoded in the HkdfLabel length field, for AEAD
+    /// keys of both supported sizes and for whole blocks.
     #[test]
-    fn empty_hash() {
-        let sha256 = super::provider::tls13::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .unwrap()
-            .common
-            .hash_provider;
-        let sha384 = super::provider::tls13::TLS13_AES_256_GCM_SHA384
-            .tls13()
-            .unwrap()
-            .common
-            .hash_provider;
+    fn expand_label_length_matches_hkdf_label() {
+        let expander = LengthCheckingExpander;
+        let expected = [LengthCheckingExpander::FILL; LengthCheckingExpander::HASH_LEN];
 
-        assert!(
-            sha256.start().finish().as_ref()
-                == HashAlgorithm::SHA256
-                    .hash_for_empty_input()
-                    .unwrap()
-                    .as_ref()
-        );
-        assert!(
-            sha384.start().finish().as_ref()
-                == HashAlgorithm::SHA384
-                    .hash_for_empty_input()
-                    .unwrap()
-                    .as_ref()
-        );
+        for key_len in [16, 32] {
+            let key = hkdf_expand_label_aead_key(&expander, key_len, Label::fixed(b"key"), &[]);
+            assert_eq!(key.as_ref(), &expected[..key_len]);
+        }
 
-        // a theoretical example of unsupported hash
-        assert!(
-            HashAlgorithm::SHA1
-                .hash_for_empty_input()
-                .is_none()
-        );
+        let block = hkdf_expand_label_block(&expander, Label::fixed(b"derived"), &[]);
+        assert_eq!(block.as_ref(), &expected[..]);
+    }
+
+    /// An expander that rejects any request whose output length differs
+    /// from the length encoded at the start of the info.
+    struct LengthCheckingExpander;
+
+    impl LengthCheckingExpander {
+        const HASH_LEN: usize = 32;
+        const FILL: u8 = 0xab;
+    }
+
+    impl HkdfExpander for LengthCheckingExpander {
+        fn expand_slice(&self, info: &[&[u8]], output: &mut [u8]) -> Result<(), OutputLengthError> {
+            let info = info.concat();
+            let encoded = u16::from_be_bytes([info[0], info[1]]) as usize;
+            assert_eq!(output.len(), encoded, "L does not match HkdfLabel.length");
+            output.fill(Self::FILL);
+            Ok(())
+        }
+
+        fn expand_block(&self, info: &[&[u8]]) -> OkmBlock {
+            let mut block = [0u8; Self::HASH_LEN];
+            self.expand_slice(info, &mut block)
+                .unwrap();
+            OkmBlock::new(&block)
+        }
+
+        fn hash_len(&self) -> usize {
+            Self::HASH_LEN
+        }
     }
 
     #[test]
@@ -1170,7 +1343,10 @@ mod tests {
             0x0d, 0xb2, 0x8f, 0x98, 0x85, 0x86, 0xa1, 0xb7, 0xe4, 0xd5, 0xc6, 0x9c,
         ];
 
-        let mut ks = KeySchedule::new_with_empty_secret(TLS13_CHACHA20_POLY1305_SHA256_INTERNAL);
+        let suite = TLS13_TEST_SUITE;
+        let mut ks =
+            KeySchedule::new_with_empty_secret(Side::Server, Tls13ProtocolSuite::Tcp(suite))
+                .unwrap();
         ks.input_secret(&ecdhe_secret);
 
         assert_traffic_secret(
@@ -1180,6 +1356,7 @@ mod tests {
             &client_hts,
             &client_hts_key,
             &client_hts_iv,
+            suite,
         );
 
         assert_traffic_secret(
@@ -1189,6 +1366,7 @@ mod tests {
             &server_hts,
             &server_hts_key,
             &server_hts_iv,
+            suite,
         );
 
         ks.input_empty();
@@ -1200,6 +1378,7 @@ mod tests {
             &client_ats,
             &client_ats_key,
             &client_ats_iv,
+            suite,
         );
 
         assert_traffic_secret(
@@ -1209,9 +1388,11 @@ mod tests {
             &server_ats,
             &server_ats_key,
             &server_ats_iv,
+            suite,
         );
     }
 
+    #[track_caller]
     fn assert_traffic_secret(
         ks: &KeySchedule,
         kind: SecretKind,
@@ -1219,60 +1400,41 @@ mod tests {
         expected_traffic_secret: &[u8],
         expected_key: &[u8],
         expected_iv: &[u8],
+        suite: &Tls13CipherSuite,
     ) {
-        #[derive(Debug)]
-        struct Log<'a>(&'a [u8]);
-        impl KeyLog for Log<'_> {
-            fn log(&self, _label: &str, _client_random: &[u8], secret: &[u8]) {
-                assert_eq!(self.0, secret);
-            }
-        }
         let log = Log(expected_traffic_secret);
         let traffic_secret = ks.derive_logged_secret(kind, hash, &log, &[0; 32]);
 
         // Since we can't test key equality, we test the output of sealing with the key instead.
-        let aead_alg = &aead::AES_128_GCM;
-        let expander = TLS13_AES_128_GCM_SHA256_INTERNAL
+        let expander = suite
             .hkdf_provider
             .expander_for_okm(&traffic_secret);
-        let key = derive_traffic_key(
-            expander.as_ref(),
-            TLS13_AES_128_GCM_SHA256_INTERNAL.aead_alg,
-        );
-        let key = aead::UnboundKey::new(aead_alg, key.as_ref()).unwrap();
-        let seal_output = seal_zeroes(key);
-        let expected_key = aead::UnboundKey::new(aead_alg, expected_key).unwrap();
-        let expected_seal_output = seal_zeroes(expected_key);
-        assert_eq!(seal_output, expected_seal_output);
-        assert!(seal_output.len() >= 48); // Sanity check.
 
-        let iv = derive_traffic_iv(expander.as_ref());
-        assert_eq!(iv.as_ref(), expected_iv);
+        let actual_key = derive_traffic_key(expander.as_ref(), suite.aead_alg);
+        assert_eq!(actual_key.as_ref(), expected_key);
+        let actual_iv = derive_traffic_iv(expander.as_ref(), suite.aead_alg.iv_len());
+        assert_eq!(actual_iv.as_ref(), expected_iv);
     }
 
-    fn seal_zeroes(key: aead::UnboundKey) -> Vec<u8> {
-        let key = aead::LessSafeKey::new(key);
-        let mut seal_output = vec![0; 32];
-        key.seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key([0; aead::NONCE_LEN]),
-            aead::Aad::empty(),
-            &mut seal_output,
-        )
-        .unwrap();
-        seal_output
+    #[derive(Debug)]
+    struct Log<'a>(&'a [u8]);
+
+    impl KeyLog for Log<'_> {
+        fn log(&self, _label: &str, _client_random: &[u8], secret: &[u8]) {
+            assert_eq!(self.0, secret);
+        }
     }
 }
 
 #[cfg(all(test, bench))]
-#[macro_rules_attribute::apply(bench_for_each_provider)]
 mod benchmarks {
     #[bench]
     fn bench_sha256(b: &mut test::Bencher) {
         use core::fmt::Debug;
 
-        use super::provider::tls13::TLS13_CHACHA20_POLY1305_SHA256_INTERNAL;
-        use super::{KeySchedule, SecretKind, derive_traffic_iv, derive_traffic_key};
+        use super::*;
         use crate::KeyLog;
+        use crate::crypto::test_provider::TLS13_TEST_SUITE;
 
         fn extract_traffic_secret(ks: &KeySchedule, kind: SecretKind) {
             #[derive(Debug)]
@@ -1284,19 +1446,25 @@ mod benchmarks {
 
             let hash = [0u8; 32];
             let traffic_secret = ks.derive_logged_secret(kind, &hash, &Log, &[0u8; 32]);
-            let traffic_secret_expander = TLS13_CHACHA20_POLY1305_SHA256_INTERNAL
+            let traffic_secret_expander = TLS13_TEST_SUITE
                 .hkdf_provider
                 .expander_for_okm(&traffic_secret);
             test::black_box(derive_traffic_key(
                 traffic_secret_expander.as_ref(),
-                TLS13_CHACHA20_POLY1305_SHA256_INTERNAL.aead_alg,
+                TLS13_TEST_SUITE.aead_alg,
             ));
-            test::black_box(derive_traffic_iv(traffic_secret_expander.as_ref()));
+            test::black_box(derive_traffic_iv(
+                traffic_secret_expander.as_ref(),
+                TLS13_TEST_SUITE.aead_alg.iv_len(),
+            ));
         }
 
         b.iter(|| {
-            let mut ks =
-                KeySchedule::new_with_empty_secret(TLS13_CHACHA20_POLY1305_SHA256_INTERNAL);
+            let mut ks = KeySchedule::new_with_empty_secret(
+                Side::Client,
+                Tls13ProtocolSuite::Tcp(TLS13_TEST_SUITE),
+            )
+            .unwrap();
             ks.input_secret(&[0u8; 32]);
 
             extract_traffic_secret(&ks, SecretKind::ClientHandshakeTrafficSecret);

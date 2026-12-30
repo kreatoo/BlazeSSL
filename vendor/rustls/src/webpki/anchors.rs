@@ -5,12 +5,14 @@ use pki_types::{CertificateDer, TrustAnchor};
 use webpki::anchor_from_trusted_cert;
 
 use super::pki_error;
-use crate::log::{debug, trace};
-use crate::{DistinguishedName, Error};
+use crate::Error;
+use crate::tracing::{debug, trace};
+use crate::verify::DistinguishedName;
 
 /// A container for root certificates able to provide a root-of-trust
 /// for connection authentication.
-#[derive(Clone)]
+#[expect(clippy::exhaustive_structs)]
+#[derive(Clone, Hash)]
 pub struct RootCertStore {
     /// The list of roots.
     pub roots: Vec<TrustAnchor<'static>>,
@@ -37,7 +39,6 @@ impl RootCertStore {
         let mut invalid_count = 0;
 
         for der_cert in der_certs {
-            #[cfg_attr(not(feature = "logging"), allow(unused_variables))]
             match anchor_from_trusted_cert(&der_cert) {
                 Ok(anchor) => {
                     self.roots.push(anchor.to_owned());
@@ -82,7 +83,7 @@ impl RootCertStore {
     /// Each [`DistinguishedName`] will be a DER-encoded X.500 distinguished name, per
     /// [RFC 5280 A.1], including the outer `SEQUENCE`.
     ///
-    /// [RFC 5280 A.1]: https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+    /// [RFC 5280 A.1]: https://www.rfc-editor.org/info/rfc5280#appendix-A.1
     pub fn subjects(&self) -> Vec<DistinguishedName> {
         self.roots
             .iter()
@@ -134,7 +135,7 @@ fn root_cert_store_debug() {
         subject_public_key_info: Der::from_slice(&[]),
         name_constraints: None,
     };
-    let store = RootCertStore::from_iter(iter::repeat(ta).take(138));
+    let store = RootCertStore::from_iter(iter::repeat_n(ta, 138));
 
     assert_eq!(
         format!("{store:?}"),
