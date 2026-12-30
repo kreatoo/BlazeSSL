@@ -474,6 +474,37 @@ static void callback_answers(int version, int encrypt, int decrypt) {
   SSL_CTX_free(client_ctx);
 }
 
+/** What each side sees when the server cannot make a ticket. */
+static void failed_ticket(int version, int closed_first) {
+  printf("failed ticket, %x, closed first %d\n", version, closed_first);
+  SSL_CTX *server_ctx = server_context("test");
+  SSL_CTX *client_ctx = client_context(version);
+  SSL_CTX_set_tlsext_ticket_key_evp_cb(server_ctx, ticket_key);
+  encrypt_answer = -1;
+  struct pair p = new_pair(client_ctx, server_ctx, NULL);
+  ERR_clear_error();
+  SSL_do_handshake(p.client);
+  SSL_do_handshake(p.server);
+  int client = SSL_do_handshake(p.client);
+  if (closed_first && client == 1) {
+    printf("  client shutdown %d\n", SSL_shutdown(p.client));
+  }
+  int server = SSL_do_handshake(p.server);
+  printf("  server %d, reason %d\n", server, ERR_GET_REASON(ERR_peek_error()));
+  ERR_clear_error();
+  char byte;
+  int ret = closed_first && client == 1 ? SSL_shutdown(p.client)
+                                        : SSL_read(p.client, &byte, 1);
+  printf("  client %d, then %d, reason %d\n", client, ret,
+         ERR_GET_REASON(ERR_peek_error()));
+  ERR_clear_error();
+  SSL_free(p.client);
+  SSL_free(p.server);
+  SSL_CTX_free(server_ctx);
+  SSL_CTX_free(client_ctx);
+  encrypt_answer = 1;
+}
+
 /** `SSL_set_SSL_CTX` leaves the ticket keys and the cache of the first one. */
 static void switched_context(int version, int tickets) {
   printf("switched context, %x, tickets %d\n", version, tickets);
@@ -580,6 +611,8 @@ int main(void) {
     }
     callback_answers(versions[i], -1, 1);
     callback_answers(versions[i], 0, 1);
+    failed_ticket(versions[i], 0);
+    failed_ticket(versions[i], 1);
     switched_context(versions[i], 1);
     switched_context(versions[i], 0);
     client_encoding(versions[i]);

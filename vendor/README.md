@@ -10,6 +10,8 @@
 - `src/enums.rs`: count the `rsa_pss_pss_*` signature schemes as RSA, so that they work in TLS 1.2.
 - `src/server/tls12.rs`: send `handshake_failure` to a client without the certificate that we need. TLS 1.2 does not have
   `certificate_required`.
+- `src/common_state.rs`: add `send_application_alert`, for when a callback fails after the handshake. Allow a fatal alert
+  after a `close_notify`, which stopped debug builds.
 
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.

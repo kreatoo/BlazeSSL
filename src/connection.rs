@@ -284,7 +284,22 @@ impl<'a> Io<'a> {
 
     /// End a handshake because of what resumption found. rustls has no way to be told.
     fn abort_resumption(&mut self, reason: c_int) -> Stop {
-        self.refuse_client(AlertDescription::InternalError);
+        const ALERT: AlertDescription = AlertDescription::InternalError;
+        let is_quic = self.ssl.get().quic.is_some();
+        match self.established() {
+            // In TLS 1.3 this can happen when the server makes its tickets, with encryption on.
+            Some(conn)
+                if !is_quic
+                    && !conn.is_handshaking()
+                    && conn.protocol_version() == Some(ProtocolVersion::TLSv1_3) =>
+            {
+                conn.send_application_alert(ALERT);
+                self.tell_application(Info::AlertSent(ALERT));
+                // the peer may be gone, and we have an error to report already
+                let _ = self.send_and_flush();
+            }
+            _ => self.refuse_client(ALERT),
+        }
         Stop::broken(Error::ssl(reason))
     }
 
@@ -625,9 +640,15 @@ impl NotThreadSafe<Ssl> {
                     if let Err(stop) = io.receive_data() {
                         // OpenSSL returns this for the end of file too, unless it is ignored
                         let ignored = matches!(stop, Stop::Eof) && self.ignores_eof();
+                        let alert = matches!(stop, Stop::Alert(_));
                         drop(io);
                         let result = self.stopped(stop);
-                        return Err(Stop::Reported(if ignored { 0 } else { result.min(-1) }));
+                        return Err(Stop::Reported(match (ignored, alert) {
+                            (true, _) => 0,
+                            // A fatal alert closes the connection as well, and is on the queue.
+                            (_, true) => 1,
+                            _ => result.min(-1),
+                        }));
                     }
                 }
             }

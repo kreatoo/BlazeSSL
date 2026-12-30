@@ -651,11 +651,21 @@ impl CommonState {
         desc: AlertDescription,
         err: impl Into<Error>,
     ) -> Error {
-        debug_assert!(!self.sent_fatal_alert);
+        // `sent_fatal_alert` is also set after a `close_notify`, and the peer can still go wrong then.
+        debug_assert!(!self.sent_fatal_alert || self.has_sent_close_notify);
         let m = Message::build_alert(AlertLevel::Fatal, desc);
         self.send_msg(m, self.record_layer.is_encrypting());
         self.sent_fatal_alert = true;
         err.into()
+    }
+
+    /// Queues a fatal alert, for an error that the application found.
+    ///
+    /// Does nothing if any `close_notify` or fatal alert was already sent.
+    pub fn send_application_alert(&mut self, desc: AlertDescription) {
+        if !self.sent_fatal_alert {
+            let _ = self.send_fatal_alert(desc, Error::HandshakeNotComplete);
+        }
     }
 
     /// Queues a `close_notify` warning alert to be sent in the next
