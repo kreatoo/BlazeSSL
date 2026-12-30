@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString};
 #[cfg(not(miri))]
 use openssl_sys::OpenSSL_version_num;
 use openssl_sys::{ERR_new, ERR_set_error, ERR_RFLAGS_OFFSET, ERR_RFLAG_FATAL};
-use rustls::error::{AlertDescription, InvalidMessage, PeerIncompatible, PeerMisbehaved};
+use rustls::error::{AlertDescription, ApiMisuse, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use rustls::pki_types::pem;
 
 // See openssl/err.h for the source of these magic numbers.
@@ -64,6 +64,8 @@ pub const BAD_VALUE: c_int = 384;
 pub const UNKNOWN_CMD_NAME: c_int = 386;
 pub const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
 pub const TOO_MANY_WARN_ALERTS: c_int = 409;
+pub const TOO_MANY_KEY_UPDATES: c_int = 132;
+pub const NO_CIPHERS_AVAILABLE: c_int = 181;
 pub const MISSING_QUIC_TLS_FUNCTIONS: c_int = 423;
 /// `ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED`
 pub const SHOULD_NOT_HAVE_BEEN_CALLED: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 257;
@@ -367,11 +369,16 @@ fn reason_for(err: &rustls::Error) -> c_int {
             PeerMisbehaved::SignedKxWithWrongAlgorithm
             | PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme => WRONG_SIGNATURE_TYPE,
             PeerMisbehaved::TooManyWarningAlertsReceived => TOO_MANY_WARN_ALERTS,
+            // Key updates, usually. 0.24 counts all messages after the handshake together.
+            PeerMisbehaved::TooManyConsecutiveHandshakeMessagesAfterHandshake => {
+                TOO_MANY_KEY_UPDATES
+            }
             PeerMisbehaved::IncorrectBinder => BINDER_DOES_NOT_VERIFY,
             PeerMisbehaved::InvalidKeyShare => BAD_KEY_SHARE,
             PeerMisbehaved::MissingKeyShare => NO_SUITABLE_KEY_SHARE,
             _ => BAD_EXTENSION,
         },
+        Tls::ApiMisuse(ApiMisuse::NoCipherSuitesConfigured) => NO_CIPHERS_AVAILABLE,
         _ => INTERNAL_ERROR,
     }
 }

@@ -1004,7 +1004,11 @@ impl State<ServerSide> for ExpectFinished {
                     self.hs.alpn_protocol.clone(),
                     self.hs.resumption_data.to_vec(),
                     self.hs.config.current_time()?,
-                    STATEFUL_SESSION_LIFETIME,
+                    // The store may keep it for longer, and enforces its own timeout.
+                    Ord::max(
+                        self.hs.config.session_storage.lifetime(),
+                        STATEFUL_SESSION_LIFETIME,
+                    ),
                 ),
                 self.secrets.master_secret(),
                 self.hs.using_ems,

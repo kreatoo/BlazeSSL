@@ -13,7 +13,9 @@
   for the certificate status again for a second client hello.
 - `src/server/mod.rs`: make `ServerSessionKey::new` public, for our tests.
 - `src/client`: add `ClientCredentialResolver::has_failed`, for when the application's callback for a certificate fails.
-  Add `Tls13Session::max_early_data_size`, `Tls12Session::session_id`, and `ticket` and `lifetime` for both.
+  Add `Tls13Session::max_early_data_size`, `Tls12Session::session_id`, and `ticket` and `lifetime_hint` for
+  both.
+- `src/server/tls12.rs`: let the store keep a session for longer than 24 hours, as with 0.23.
 - `src/conn/mod.rs`: add `NeedsInput::into_connection`, so that a server can continue as a `Connection` after it has
   chosen its configuration.
 - `src/conn/send.rs`: add `send_application_alert`, for when a callback fails, also after a `close_notify`. Let the limit

@@ -166,6 +166,7 @@ Smaller differences in other functions:
 - Parameters for finite-field Diffie-Hellman are accepted without effect, because there are no such cipher suites.
 - `SSL_get_client_random` and `SSL_get_server_random` are refused.
 - A client's callback for its certificate cannot ask to be called again later. That fails the handshake.
+- A certificate chain of more than 64 KiB fails the handshake, even if `SSL_CTX_set_max_cert_list` allows it.
 - An empty `EVP_PKEY` is refused as a private key. OpenSSL takes it, and only `SSL_CTX_check_private_key` fails.
 - A `BIO` with an `SSL` cannot be copied with `BIO_dup_chain`, because there is no `SSL_dup` yet.
 - A TLS 1.3 client never sends the names set with `SSL_set0_CA_list`. With `SSL_CERT_FLAG_TLS_STRICT`, a client does not

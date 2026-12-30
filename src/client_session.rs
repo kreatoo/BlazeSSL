@@ -861,7 +861,7 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
             extra.not_resumable = false;
             extra.fresh = false;
             extra.ticket = value.ticket().to_vec();
-            extra.ticket_lifetime_hint = value.lifetime().as_secs();
+            extra.ticket_lifetime_hint = value.lifetime_hint().as_secs();
             extra.max_early_data = value.max_early_data_size();
             extra.client = Some(ClientValue::Tls13(Arc::new(Mutex::new(Some(value)))));
         }
@@ -879,7 +879,7 @@ fn fill_tls12(session: &mut SslSession, value: Tls12Session) {
         false => value.session_id().to_vec(),
     };
     session.extra.ticket_lifetime_hint = match has_ticket {
-        true => value.lifetime().as_secs(),
+        true => value.lifetime_hint().as_secs(),
         false => 0,
     };
     session.extra.ticket = value.ticket().to_vec();

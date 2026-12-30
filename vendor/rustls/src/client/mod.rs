@@ -371,6 +371,7 @@ pub struct ClientSessionCommon {
     pub(crate) ticket: Arc<SizedPayload<'static, u16>>,
     pub(crate) epoch: u64,
     lifetime: Duration,
+    lifetime_hint: Duration,
     peer_identity: Arc<VerifiedIdentity<'static>>,
 }
 
@@ -384,6 +385,7 @@ impl ClientSessionCommon {
         // A TLS 1.2 session id, or a ticket with no lifetime hint, has no
         // lifetime of its own: bound it like a ticket, see RFC 5246 appendix F.1.4.
         let epoch = time_now.as_secs();
+        let lifetime_hint = lifetime;
         let mut lifetime = match lifetime.is_zero() {
             true => MAX_TICKET_LIFETIME,
             false => Ord::min(lifetime, MAX_TICKET_LIFETIME),
@@ -403,6 +405,7 @@ impl ClientSessionCommon {
             ticket,
             epoch,
             lifetime,
+            lifetime_hint,
             peer_identity: Arc::new(peer_identity),
         }
     }
@@ -416,9 +419,9 @@ impl ClientSessionCommon {
         (*self.ticket).bytes()
     }
 
-    /// How long the server lets us use this.
-    pub fn lifetime(&self) -> Duration {
-        self.lifetime
+    /// The lifetime that the server sent, which can be zero.
+    pub fn lifetime_hint(&self) -> Duration {
+        self.lifetime_hint
     }
 }
 
@@ -427,6 +430,7 @@ impl<'a> Codec<'a> for ClientSessionCommon {
         self.ticket.encode(bytes);
         bytes.extend_from_slice(&self.epoch.to_be_bytes());
         bytes.extend_from_slice(&self.lifetime.as_secs().to_be_bytes());
+        bytes.extend_from_slice(&self.lifetime_hint.as_secs().to_be_bytes());
         self.peer_identity.encode(bytes);
     }
 
@@ -435,6 +439,7 @@ impl<'a> Codec<'a> for ClientSessionCommon {
             ticket: Arc::new(SizedPayload::read(r)?.into_owned()),
             epoch: u64::read(r)?,
             lifetime: Duration::from_secs(u64::read(r)?),
+            lifetime_hint: Duration::from_secs(u64::read(r)?),
             peer_identity: Arc::new(VerifiedIdentity::read(r)?.into_owned()),
         })
     }
