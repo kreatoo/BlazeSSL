@@ -8,7 +8,7 @@ use openssl_sys::{
 };
 use rustls::pki_types::CertificateDer;
 
-use crate::error::Error;
+use crate::error::{self, Error};
 use crate::evp_pkey::EvpPkey;
 
 /// Safe, owning wrapper around an OpenSSL `STACK_OF(X509)` object.
@@ -623,12 +623,64 @@ impl OwnedVerifyParam {
 
     /// Expect a certificate for `host`, which may also be an IP address. None expects no name.
     pub fn set_host(&self, host: Option<&CStr>) -> bool {
-        let host = host.map(CStr::as_ptr).unwrap_or_else(ptr::null);
+        // Forget both, also if only one of them is set again.
+        self.set_dns_name(None);
+        self.set_ip(None);
+        host.is_none() || self.set_ip(host) || self.set_dns_name(host)
+    }
+
+    /// Accept a certificate for `host` as well, which may be an IP address if there is none yet.
+    pub fn add_host(&self, host: Option<&CStr>) -> Result<(), Error> {
+        let Some(host) = host else {
+            return Ok(());
+        };
+        // SAFETY: libcrypto allocates what it returns, and we free it.
+        let (is_ip, has_ip) = unsafe {
+            let parsed = a2i_IPADDRESS(host.as_ptr());
+            ASN1_OCTET_STRING_free(parsed);
+            let old = match parsed.is_null() {
+                true => ptr::null_mut(),
+                false => X509_VERIFY_PARAM_get1_ip_asc(self.raw),
+            };
+            OPENSSL_free(old.cast());
+            (!parsed.is_null(), !old.is_null())
+        };
+        let added = match (is_ip, has_ip) {
+            (true, true) => return Err(Error::ssl(error::PASSED_INVALID_ARGUMENT)),
+            (true, false) => self.set_ip(Some(host)),
+            (false, _) => self.add_dns_name(host),
+        };
+        added.then_some(()).ok_or_else(Error::queued)
+    }
+
+    pub fn set_dns_name(&self, name: Option<&CStr>) -> bool {
+        let name = name.map_or(ptr::null(), CStr::as_ptr);
+        unsafe { X509_VERIFY_PARAM_set1_host(self.raw, name, 0) == 1 }
+    }
+
+    pub fn add_dns_name(&self, name: &CStr) -> bool {
+        unsafe { X509_VERIFY_PARAM_add1_host(self.raw, name.as_ptr(), 0) == 1 }
+    }
+
+    pub fn set_ip(&self, address: Option<&CStr>) -> bool {
+        match address {
+            Some(address) => unsafe {
+                X509_VERIFY_PARAM_set1_ip_asc(self.raw, address.as_ptr()) == 1
+            },
+            None => unsafe { X509_VERIFY_PARAM_set1_ip(self.raw, ptr::null(), 0) == 1 },
+        }
+    }
+
+    /// Accept a certificate for another IP address too, which OpenSSL can do from 4.0 on.
+    pub fn add_ip(&self, address: &CStr) -> bool {
+        #[cfg(ossl_abi = "4")]
         unsafe {
-            if !host.is_null() && X509_VERIFY_PARAM_set1_ip_asc(self.raw, host) == 1 {
-                return true;
-            }
-            X509_VERIFY_PARAM_set1_host(self.raw, host, 0) == 1
+            X509_VERIFY_PARAM_add1_ip_asc(self.raw, address.as_ptr()) == 1
+        }
+        #[cfg(not(ossl_abi = "4"))]
+        {
+            let _ = address;
+            false
         }
     }
 }
@@ -719,6 +771,21 @@ extern "C" {
         name: *const c_char,
         name_len: usize,
     ) -> c_int;
+    fn X509_VERIFY_PARAM_set1_ip(
+        param: *mut X509_VERIFY_PARAM,
+        ip: *const c_uchar,
+        len: usize,
+    ) -> c_int;
+    fn X509_VERIFY_PARAM_get1_ip_asc(param: *mut X509_VERIFY_PARAM) -> *mut c_char;
+    fn X509_VERIFY_PARAM_add1_host(
+        param: *mut X509_VERIFY_PARAM,
+        name: *const c_char,
+        len: usize,
+    ) -> c_int;
+    #[cfg(ossl_abi = "4")]
+    fn X509_VERIFY_PARAM_add1_ip_asc(param: *mut X509_VERIFY_PARAM, ip: *const c_char) -> c_int;
+    fn a2i_IPADDRESS(address: *const c_char) -> *mut c_void;
+    fn ASN1_OCTET_STRING_free(string: *mut c_void);
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509_VERIFY_PARAM, ip: *const c_char) -> c_int;
     fn X509_get0_pubkey(x: *const X509) -> *mut EVP_PKEY;
 }

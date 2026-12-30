@@ -122,6 +122,12 @@ fn key_match() {
     compare("key_match");
 }
 
+#[test]
+#[ignore]
+fn names() {
+    compare("names");
+}
+
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
 /// made for, and a late ticket stays with the connection that received it.
 #[test]

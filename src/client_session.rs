@@ -254,7 +254,7 @@ fn record_verified_names() -> Result<(), rustls::Error> {
     let ssl = working_ssl()?;
     let inner = ssl.get();
     if let Some(client) = &inner.session_state.client {
-        let names = expected_names(inner.verify_param.pointer(), client.names.sni.clone());
+        let names = expected_names(&inner, client.names.sni.clone());
         *lock(&client.received.verified) = Some(names);
     }
     Ok(())
@@ -372,10 +372,13 @@ fn identity() -> (Arc<dyn ServerCertVerifier>, Arc<dyn ResolvesClientCert>) {
         .clone()
 }
 
-/// The names that `param` checks certificates for.
-fn expected_names(param: *mut X509_VERIFY_PARAM, sni: Option<String>) -> Names {
+/// The names that `ssl` checks certificates for.
+fn expected_names(ssl: &Ssl, sni: Option<String>) -> Names {
+    let param = ssl.verify_param.pointer();
     let mut names = Names {
         sni,
+        // libcrypto only shows the first address, see below
+        expected: ssl.added_ips.clone(),
         ..Names::default()
     };
     unsafe {
@@ -478,7 +481,7 @@ pub(crate) fn client_config(
     }
 
     let names = expected_names(
-        ssl.verify_param.pointer(),
+        ssl,
         match &ssl.sni_server_name {
             Some(ServerName::DnsName(name)) => Some(name.as_ref().to_string()),
             _ => None,

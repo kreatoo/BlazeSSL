@@ -277,7 +277,7 @@
 | `SSL_accept`  |  |  |  | :white_check_mark: |
 | `SSL_accept_connection`  |  |  |  | :exclamation: [^stub] |
 | `SSL_accept_stream`  |  |  |  | :exclamation: [^stub] |
-| `SSL_add1_host`  |  |  |  | :exclamation: [^stub] |
+| `SSL_add1_host`  |  |  |  | :white_check_mark: |
 | `SSL_add1_to_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_add_client_CA`  |  |  |  | :white_check_mark: |
 | `SSL_add_dir_cert_subjects_to_stack`  |  |  |  | :white_check_mark: |

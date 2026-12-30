@@ -454,8 +454,59 @@ entry! {
             return Error::bad_data("invalid alpn protocols").raise().into();
         };
 
-        ctx.get_mut().set_alpn_offer(alpn);
+        ctx.get_mut().set_alpn_offer(alpn, slice);
         MysteriouslyOppositeReturnValue::Success
+    }
+}
+
+/// Give out a list that belongs to an object, or null if it is empty.
+fn write_list(list: &[u8], data: *mut *const c_uchar, len: *mut c_uint) {
+    let start = match list.is_empty() {
+        true => ptr::null(),
+        false => list.as_ptr(),
+    };
+    // SAFETY: the caller gives null or a place for each.
+    unsafe {
+        if !data.is_null() {
+            *data = start;
+        }
+        if !len.is_null() {
+            *len = list.len() as c_uint;
+        }
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_get0_alpn_protos(
+        ctx: *mut SSL_CTX,
+        protos: *mut *const c_uchar,
+        protos_len: *mut c_uint,
+    ) {
+        write_list(&[], protos, protos_len);
+        write_list(&try_clone_arc!(ctx).get().alpn_wire, protos, protos_len);
+    }
+}
+
+entry! {
+    pub fn _SSL_get0_alpn_protos(
+        ssl: *mut SSL,
+        protos: *mut *const c_uchar,
+        protos_len: *mut c_uint,
+    ) {
+        write_list(&[], protos, protos_len);
+        write_list(&try_clone_arc!(ssl).get().alpn_wire, protos, protos_len);
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_is_server(ctx: *const SSL_CTX) -> c_int {
+        !try_clone_arc!(ctx).get().method.server_versions.is_empty() as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_is_quic(_ctx: *const SSL_CTX) -> c_int {
+        0
     }
 }
 
@@ -852,7 +903,7 @@ entry! {
             return Error::bad_data("invalid alpn protocols").raise().into();
         };
 
-        ssl.get_mut().set_alpn_offer(alpn);
+        ssl.get_mut().set_alpn_offer(alpn, slice);
         MysteriouslyOppositeReturnValue::Success
     }
 }
@@ -925,13 +976,6 @@ entry! {
         // rustls sends key updates at once, so none is ever waiting.
         const SSL_KEY_UPDATE_NONE: c_int = -1;
         SSL_KEY_UPDATE_NONE
-    }
-}
-
-entry! {
-    pub fn _SSL_set1_host(ssl: *mut SSL, hostname: *const c_char) -> c_int {
-        let hostname = cstr_from_ptr(hostname);
-        try_clone_arc!(ssl).get().verify_param.set_host(hostname) as c_int
     }
 }
 
@@ -1723,6 +1767,7 @@ mod client_hello;
 mod ctrl;
 mod export;
 mod files;
+mod names;
 mod sessions;
 mod small;
 mod ssl_bio;

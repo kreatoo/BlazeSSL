@@ -638,6 +638,8 @@ pub struct SslContext {
     client_ca_names: Option<OwnedX509NameStack>,
     security_level: c_int,
     alpn: Vec<Vec<u8>>,
+    /// The same list as the application gave it.
+    alpn_wire: Vec<u8>,
     alpn_callback: callbacks::AlpnCallbackConfig,
     cert_callback: callbacks::CertCallbackConfig,
     client_cert_callback: entry::SSL_client_cert_cb_func,
@@ -698,6 +700,7 @@ impl SslContext {
             client_ca_names: Some(OwnedX509NameStack::empty()),
             security_level: DEFAULT_SECURITY_LEVEL,
             alpn: vec![],
+            alpn_wire: vec![],
             alpn_callback: callbacks::AlpnCallbackConfig::default(),
             cert_callback: callbacks::CertCallbackConfig::default(),
             client_cert_callback: None,
@@ -891,8 +894,9 @@ impl SslContext {
         self.verify_store.get_or_insert_with(Default::default)
     }
 
-    fn set_alpn_offer(&mut self, alpn: Vec<Vec<u8>>) {
+    fn set_alpn_offer(&mut self, alpn: Vec<Vec<u8>>, wire: &[u8]) {
         self.alpn = alpn;
+        self.alpn_wire = wire.to_vec();
     }
 
     fn set_alpn_select_cb(&mut self, cb: entry::SSL_CTX_alpn_select_cb_func, context: *mut c_void) {
@@ -1125,6 +1129,8 @@ struct Ssl {
     verify_mode: VerifyMode,
     verify_callback: entry::SSL_verify_cb,
     verify_param: OwnedVerifyParam,
+    /// From `SSL_add1_ipaddr`.
+    added_ips: Vec<Vec<u8>>,
     ca_names: Option<OwnedX509NameStack>,
     client_ca_names: Option<OwnedX509NameStack>,
     peer_ca_names: Option<OwnedX509NameStack>,
@@ -1133,6 +1139,8 @@ struct Ssl {
     chain_store: Option<OwnedX509Store>,
     security_level: c_int,
     alpn: Vec<Vec<u8>>,
+    /// The same list as the application gave it.
+    alpn_wire: Vec<u8>,
     alpn_callback: callbacks::AlpnCallbackConfig,
     cert_callback: callbacks::CertCallbackConfig,
     info_callback: callbacks::InfoCallbackConfig,
@@ -1219,6 +1227,7 @@ impl Ssl {
             verify_mode: inner.verify_mode,
             verify_callback: inner.verify_callback,
             verify_param: OwnedVerifyParam::inherit(&inner.verify_param),
+            added_ips: Vec::new(),
             ca_names: None,
             client_ca_names: None,
             peer_ca_names: None,
@@ -1227,6 +1236,7 @@ impl Ssl {
             chain_store: inner.chain_store.clone(),
             security_level: inner.security_level,
             alpn: inner.alpn.clone(),
+            alpn_wire: inner.alpn_wire.clone(),
             alpn_callback: inner.alpn_callback.clone(),
             cert_callback: inner.cert_callback.clone(),
             info_callback: inner.info_callback.clone(),
@@ -1595,8 +1605,9 @@ impl Ssl {
         self.info_callback.cb = cb;
     }
 
-    fn set_alpn_offer(&mut self, alpn: Vec<Vec<u8>>) {
+    fn set_alpn_offer(&mut self, alpn: Vec<Vec<u8>>, wire: &[u8]) {
         self.alpn = alpn;
+        self.alpn_wire = wire.to_vec();
     }
 
     fn set_client_mode(&mut self) {
