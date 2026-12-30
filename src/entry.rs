@@ -16,7 +16,7 @@ use openssl_sys::{
 };
 use rustls::pki_types::CertificateDer;
 
-use crate::bio::{Bio, BIO, BIO_METHOD};
+use crate::bio::{Bio, BIO};
 use crate::constants::{named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid};
 use crate::error::{self, ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
 use crate::evp_pkey::EvpPkey;
@@ -128,12 +128,6 @@ entry! {
     pub fn _SSL_alert_type_string_long(value: c_int) -> *const c_char {
         crate::constants::alert_level_to_long_string(u8::try_from(value).unwrap_or_default())
             .as_ptr() as *const c_char
-    }
-}
-
-entry! {
-    pub fn _BIO_f_ssl() -> *const BIO_METHOD {
-        &crate::bio::SSL_BIO_METHOD
     }
 }
 
@@ -1714,6 +1708,7 @@ mod export;
 mod files;
 mod sessions;
 mod small;
+mod ssl_bio;
 
 pub use export::*;
 pub use sessions::*;
@@ -1721,8 +1716,22 @@ pub use sessions::*;
 // things we support and should be able to implement to
 // some extent:
 
-entry_stub! {
-    pub fn _SSL_CTX_set_client_cert_cb(_ctx: *mut SSL_CTX, _cb: SSL_client_cert_cb_func);
+entry! {
+    pub fn _SSL_CTX_set_client_cert_cb(ctx: *mut SSL_CTX, cb: SSL_client_cert_cb_func) {
+        try_clone_arc!(ctx).get_mut().client_cert_callback = cb;
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_get_client_cert_cb(ctx: *mut SSL_CTX) -> SSL_client_cert_cb_func {
+        try_clone_arc!(ctx).get().client_cert_callback
+    }
+}
+
+impl From<Error> for SSL_client_cert_cb_func {
+    fn from(_: Error) -> Self {
+        None
+    }
 }
 
 pub type SSL_client_cert_cb_func = Option<

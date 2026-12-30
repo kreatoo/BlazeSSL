@@ -32,7 +32,7 @@ use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use openssl_sys::{OPENSSL_free, X509_VERIFY_PARAM};
+use openssl_sys::{EVP_PKEY_free, OPENSSL_free, X509_free, X509_VERIFY_PARAM};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{
     ClientSessionStore, ResolvesClientCert, Resumption, Tls12ClientSessionValue, Tls12Resumption,
@@ -43,7 +43,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, NamedGroup, Sig
 
 use crate::cache::{self, SessionStats, TimeBase};
 use crate::callbacks::{self, SslCallbackContext};
-use crate::entry::{SSL, SSL_SESSION};
+use crate::entry::{_SSL_use_PrivateKey, _SSL_use_certificate, SSL, SSL_SESSION};
 use crate::error::Error;
 use crate::ffi::clone_arc;
 use crate::not_thread_safe::{NotThreadSafe, Shared};
@@ -272,6 +272,40 @@ impl ResolvesClientCert for CurrentResolver {
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let ssl = working_ssl().ok()?;
         crate::entry::ca_lists::remember_peer_ca_names(ssl.as_ref(), root_hint_subjects);
+
+        // The application may set a certificate now, or only want to know that it was asked for.
+        let callback = ssl.get().cert_callback.clone();
+        if callback.invoke().is_err() {
+            // rustls cannot ask again later, so that is a failure too. See `Io::receive`.
+            ssl.get_mut().status.client_cert_failed = true;
+            return None;
+        }
+        Self::choose(&ssl, root_hint_subjects, sigschemes).or_else(|| {
+            match ask_for_certificate(&ssl) {
+                true => Self::choose(&ssl, root_hint_subjects, sigschemes),
+                false => None,
+            }
+        })
+    }
+
+    fn has_failed(&self) -> bool {
+        working_ssl().is_ok_and(|ssl| ssl.get().status.client_cert_failed)
+    }
+
+    /// Asked for while the `SSL` is borrowed. Saying yes only makes rustls keep the handshake
+    /// messages in case it has to sign them.
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+impl CurrentResolver {
+    /// Pick one of the certificates that the connection has.
+    fn choose(
+        ssl: &NotThreadSafe<Ssl>,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let resolver = {
             let inner = ssl.get();
             let extra_chain = inner
@@ -303,11 +337,30 @@ impl ResolvesClientCert for CurrentResolver {
         };
         resolver.resolve(root_hint_subjects, sigschemes)
     }
+}
 
-    /// Asked for while the `SSL` is borrowed. Saying yes only makes rustls keep the handshake
-    /// messages in case it has to sign them.
-    fn has_certs(&self) -> bool {
-        true
+/// Call `SSL_CTX_set_client_cert_cb`'s callback, and use the certificate that it returns.
+fn ask_for_certificate(ssl: &NotThreadSafe<Ssl>) -> bool {
+    let callback = ssl.get().ctx.get().client_cert_callback;
+    let Some(callback) = callback else {
+        return false;
+    };
+    let pointer = SslCallbackContext::ssl_ptr();
+    let (mut cert, mut key) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: the callback gives us a reference to each object, which we free. Nothing is borrowed.
+    unsafe {
+        let ret = callback(pointer, &mut cert, &mut key);
+        if ret < 0 {
+            ssl.get_mut().status.client_cert_failed = true;
+        }
+        let used = ret == 1
+            && !cert.is_null()
+            && !key.is_null()
+            && _SSL_use_certificate(pointer, cert) == 1
+            && _SSL_use_PrivateKey(pointer, key) == 1;
+        X509_free(cert);
+        EVP_PKEY_free(key);
+        used
     }
 }
 

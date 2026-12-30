@@ -120,6 +120,11 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<sign::CertifiedKey>>;
 
+    /// Return true if the last `resolve()` should end the handshake with an error.
+    fn has_failed(&self) -> bool {
+        false
+    }
+
     /// Return true if the client only supports raw public keys.
     ///
     /// See [RFC 7250](https://www.rfc-editor.org/rfc/rfc7250).

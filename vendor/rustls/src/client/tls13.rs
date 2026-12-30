@@ -1019,6 +1019,16 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             Some(certreq.context.0.clone()),
             compat_compressor,
         );
+        if self
+            .config
+            .client_auth_cert_resolver
+            .has_failed()
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("client certificate resolver failed".into()),
+            ));
+        }
 
         Ok(if self.offered_cert_compression {
             Box::new(ExpectCertificateOrCompressedCertificate {

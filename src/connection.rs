@@ -84,6 +84,8 @@ pub struct Status {
     pub role_chosen: bool,
     /// The handshake is finished, and all of our last message was sent.
     pub handshake_done: bool,
+    /// A callback for the client's certificate failed, or wants to be called again.
+    pub client_cert_failed: bool,
     /// The callbacks for the client hello are running.
     in_hello_callbacks: bool,
     /// How many of the callbacks for the client hello are done.
@@ -257,6 +259,9 @@ impl<'a> Io<'a> {
                 return Err(self.abort_resumption(reason));
             }
         }
+        if mem::take(&mut self.ssl.get_mut().status.client_cert_failed) {
+            return Err(self.abort(error::CALLBACK_FAILED));
+        }
         let Some(conn) = self.established() else {
             return Ok(());
         };
@@ -284,21 +289,27 @@ impl<'a> Io<'a> {
 
     /// End a handshake because of what resumption found. rustls has no way to be told.
     fn abort_resumption(&mut self, reason: c_int) -> Stop {
+        let has_encryption = self.established().is_some_and(|conn| {
+            // The server makes its tickets for TLS 1.3 after the handshake.
+            !conn.is_handshaking() && conn.protocol_version() == Some(ProtocolVersion::TLSv1_3)
+        });
+        if has_encryption {
+            return self.abort(reason);
+        }
+        self.refuse_client(AlertDescription::InternalError);
+        Stop::broken(Error::ssl(reason))
+    }
+
+    /// End the connection with an error that rustls does not know of.
+    fn abort(&mut self, reason: c_int) -> Stop {
         const ALERT: AlertDescription = AlertDescription::InternalError;
-        let is_quic = self.ssl.get().quic.is_some();
-        match self.established() {
-            // In TLS 1.3 this can happen when the server makes its tickets, with encryption on.
-            Some(conn)
-                if !is_quic
-                    && !conn.is_handshaking()
-                    && conn.protocol_version() == Some(ProtocolVersion::TLSv1_3) =>
-            {
-                conn.send_application_alert(ALERT);
-                self.tell_application(Info::AlertSent(ALERT));
-                // the peer may be gone, and we have an error to report already
-                let _ = self.send_and_flush();
-            }
-            _ => self.refuse_client(ALERT),
+        if self.ssl.get().quic.is_some() {
+            self.refuse_client(ALERT);
+        } else if let Some(conn) = self.established() {
+            conn.send_application_alert(ALERT);
+            self.tell_application(Info::AlertSent(ALERT));
+            // the peer may be gone, and we have an error to report already
+            let _ = self.send_and_flush();
         }
         Stop::broken(Error::ssl(reason))
     }

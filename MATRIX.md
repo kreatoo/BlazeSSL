@@ -1,11 +1,11 @@
 | Symbol | curl[^curl] | nginx[^nginx] | haproxy[^haproxy] | implemented? |
 |---|---|---|---|---|
 | `BIO_f_ssl`  | :white_check_mark: |  |  | :white_check_mark: |
-| `BIO_new_buffer_ssl_connect`  |  |  |  | :exclamation: [^stub] |
-| `BIO_new_ssl`  |  |  |  | :exclamation: [^stub] |
-| `BIO_new_ssl_connect`  |  |  |  | :exclamation: [^stub] |
-| `BIO_ssl_copy_session_id`  |  |  |  | :exclamation: [^stub] |
-| `BIO_ssl_shutdown`  |  |  |  | :exclamation: [^stub] |
+| `BIO_new_buffer_ssl_connect`  |  |  |  | :white_check_mark: |
+| `BIO_new_ssl`  |  |  |  | :white_check_mark: |
+| `BIO_new_ssl_connect`  |  |  |  | :white_check_mark: |
+| `BIO_ssl_copy_session_id`  |  |  |  | :white_check_mark: |
+| `BIO_ssl_shutdown`  |  |  |  | :white_check_mark: |
 | `DTLS_client_method`  |  |  |  | :exclamation: [^stub] |
 | `DTLS_get_data_mtu`  |  |  |  | :exclamation: [^stub] |
 | `DTLS_method`  |  |  |  | :exclamation: [^stub] |
@@ -97,7 +97,7 @@
 | `SSL_CTX_get_cert_store`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_get_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_get_client_cert_cb`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_get_client_cert_cb`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_default_passwd_cb`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_default_passwd_cb_userdata`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_domain_flags`  |  |  |  | :exclamation: [^stub] |
@@ -155,7 +155,7 @@
 | `SSL_CTX_set_cipher_list`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_ciphersuites`  | :white_check_mark: |  | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_set_client_cert_cb`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_set_client_cert_cb`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_client_cert_engine` [^engine] |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_client_hello_cb`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_cookie_generate_cb`  |  |  |  | :exclamation: [^stub] |

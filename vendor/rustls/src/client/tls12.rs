@@ -736,7 +736,7 @@ struct ExpectCertificateRequest<'a> {
 impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
     fn handle<'m>(
         mut self: Box<Self>,
-        _cx: &mut ClientContext<'_>,
+        cx: &mut ClientContext<'_>,
         m: Message<'m>,
     ) -> hs::NextStateOrError<'m>
     where
@@ -776,6 +776,16 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
             NO_CONTEXT,
             no_compression,
         );
+        if self
+            .config
+            .client_auth_cert_resolver
+            .has_failed()
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("client certificate resolver failed".into()),
+            ));
+        }
 
         Ok(Box::new(ExpectServerDone {
             config: self.config,

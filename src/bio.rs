@@ -1,4 +1,4 @@
-use core::ffi::{c_char, c_int, c_long, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_void};
 use core::{mem, ptr};
 use std::io;
 
@@ -449,24 +449,6 @@ impl Drop for Bio {
     }
 }
 
-static NAME: &CStr = c"ssl";
-const BIO_TYPE_SSL: i32 = 0x0200 | 7;
-
-pub static SSL_BIO_METHOD: bio_method_st = bio_method_st {
-    type_: BIO_TYPE_SSL,
-    name: NAME.as_ptr(),
-    bwrite: None,
-    bwrite_old: None,
-    bread: None,
-    bread_old: None,
-    bputs: None,
-    bgets: None,
-    ctrl: None,
-    create: None,
-    destroy: None,
-    callback_ctrl: None,
-};
-
 // This is a public interface between libcrypto and libssl, but is
 // defined in `internal/bio.h`.  Hmm.
 #[allow(non_camel_case_types)]
@@ -510,6 +492,9 @@ pub struct bio_method_st {
     pub destroy: Option<unsafe extern "C" fn(arg1: *mut BIO) -> c_int>,
     pub callback_ctrl:
         Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: c_int, arg3: BIO_info_cb) -> c_long>,
+    // These are new in 3.2, and not read before that.
+    pub bsendmmsg: Option<unsafe extern "C" fn()>,
+    pub brecvmmsg: Option<unsafe extern "C" fn()>,
 }
 
 unsafe impl Send for bio_method_st {}
