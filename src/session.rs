@@ -5,7 +5,7 @@
 //! OpenSSL shows, so those are read from their `Debug` output.
 
 use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
-use core::fmt;
+use core::fmt::{self, Write};
 use core::ptr;
 use core::sync::atomic::{compiler_fence, Ordering};
 use std::collections::{BTreeMap, HashMap};
@@ -480,6 +480,19 @@ pub(crate) fn decode_client(encoded: &[u8]) -> Option<(Option<SslSession>, usize
     Some((session, CLIENT_MAGIC.len() + 32))
 }
 
+/// Text up to the server's certificates, which come after what we need, and take long to format.
+struct UntilCertificates(String);
+
+impl Write for UntilCertificates {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text == "server_cert_chain" {
+            return Err(fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
 /// The session id and ticket in the `Debug` output of a rustls session value.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ValueFields {
@@ -490,7 +503,10 @@ pub struct ValueFields {
 
 impl ValueFields {
     pub fn read(value: &impl fmt::Debug) -> Self {
-        Self::parse(&format!("{value:?}"))
+        let mut out = UntilCertificates(String::new());
+        // An error only means that it stopped there.
+        let _ = write!(out, "{value:?}");
+        Self::parse(&out.0)
     }
 
     fn parse(debug: &str) -> Self {
@@ -552,6 +568,29 @@ mod tests {
                 lifetime_secs: 7200,
             }
         );
+    }
+
+    #[test]
+    fn stops_before_the_certificates() {
+        struct Value;
+        impl fmt::Debug for Value {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("ClientSessionCommon")
+                    .field("ticket", &format_args!("0a0b"))
+                    .field("lifetime_secs", &60)
+                    .field("server_cert_chain", &Never)
+                    .finish()
+            }
+        }
+        struct Never;
+        impl fmt::Debug for Never {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("formatted the certificates")
+            }
+        }
+        let fields = ValueFields::read(&Value);
+        assert_eq!(fields.ticket, [10, 11]);
+        assert_eq!(fields.lifetime_secs, 60);
     }
 
     #[test]

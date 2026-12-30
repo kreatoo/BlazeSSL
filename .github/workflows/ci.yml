@@ -58,10 +58,10 @@ jobs:
           components: rustfmt
 
       - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+        run: cargo fmt -- --check
 
       - name: Check src/entry.rs formatting
-        run: ./admin/format --all -- --check
+        run: ./admin/format -- --check
 
   c-format:
     name: C format
@@ -96,7 +96,7 @@ jobs:
           components: clippy
 
       - name: Run clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings -A unknown-lints
+        run: cargo clippy --locked --no-deps --all-targets -- -D warnings -A unknown-lints
 
   miri:
     name: Miri

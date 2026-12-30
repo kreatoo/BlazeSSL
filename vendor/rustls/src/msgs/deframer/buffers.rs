@@ -156,6 +156,9 @@ pub(crate) struct DeframerVecBuffer {
 
     /// What size prefix of `buf` is used.
     used: usize,
+
+    /// The peer is sending a lot, so read whole records and keep the buffer between them.
+    bulk: bool,
 }
 
 impl DeframerVecBuffer {
@@ -205,7 +208,20 @@ impl DeframerVecBuffer {
         // we get a message with a length field out of range here,
         // we do a zero length read.  That looks like an EOF to
         // the next layer up, which is fine.
-        let new_bytes = rd.read(&mut self.buf[self.used..])?;
+        let space = &mut self.buf[self.used..];
+        let space_len = space.len();
+        let new_bytes = match rd.read(space) {
+            Ok(new_bytes) => new_bytes,
+            Err(err) => {
+                // There is no more for now. Do not hold on to the memory while waiting.
+                if self.used == 0 && self.bulk {
+                    self.bulk = false;
+                    self.buf = Vec::new();
+                }
+                return Err(err);
+            }
+        };
+        self.bulk |= new_bytes == space_len;
         self.used += new_bytes;
         Ok(new_bytes)
     }
@@ -235,15 +251,22 @@ impl DeframerVecBuffer {
             return Err("message buffer full");
         }
 
-        // If we can and need to increase the buffer size to allow a 4k read, do so. After
+        // Small messages are read with a small buffer. Once a read fills that, make space for a
+        // whole record, and keep it while more data arrives.
+        let read_size = match self.bulk {
+            true => MAX_WIRE_SIZE,
+            false => READ_SIZE,
+        };
+
+        // If we can and need to increase the buffer size to allow such a read, do so. After
         // dealing with a large handshake message (exceeding `OutboundOpaqueMessage::MAX_WIRE_SIZE`),
         // make sure to reduce the buffer size again (large messages should be rare).
         // Also, reduce the buffer size if there are neither full nor partial messages in it,
         // which usually means that the other side suspended sending data.
-        let need_capacity = Ord::min(allow_max, self.used + READ_SIZE);
+        let need_capacity = Ord::min(allow_max, self.used + read_size);
         if need_capacity > self.buf.len() {
             self.buf.resize(need_capacity, 0);
-        } else if self.used == 0 || self.buf.len() > allow_max {
+        } else if (self.used == 0 && !self.bulk) || self.buf.len() > allow_max {
             self.buf.resize(need_capacity, 0);
             self.buf.shrink_to(need_capacity);
         }

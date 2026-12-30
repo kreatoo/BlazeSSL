@@ -28,3 +28,7 @@ unused_qualifications = "warn"
 [lints.clippy]
 manual_let_else = "warn"
 use_self = "warn"
+
+# With changes, see vendor/README.md.
+[patch.crates-io]
+rustls = { path = "vendor/rustls" }

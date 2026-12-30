@@ -42,6 +42,30 @@ What a profile shows about the two slow cases:
 - **Resuming with TLS 1.2 as a client.** We read the ticket out of rustls's debugging output, because it has no other
   way to get it, and that takes a third of the time.
 
+## After two improvements, December 2026
+
+The same machine and program, OpenSSL 3.5, medians of five rounds relative to OpenSSL. The changes:
+
+- Our copy of rustls reads whole records and keeps its buffer between them while much data arrives, see
+  [vendor/README.md](../vendor/README.md).
+- We stop formatting a session once we have its ticket, before the certificates.
+
+| | Before | After |
+|---|---:|---:|
+| Receive, TLS 1.3 AES-128-GCM | 0.73 | 0.85 |
+| Receive, TLS 1.3 AES-256-GCM | 0.78 | 0.88 |
+| Receive, TLS 1.3 ChaCha20 | 0.87 | 0.94 |
+| Receive, TLS 1.2 AES-256-GCM | 0.76 | 0.85 |
+| Receive, 1 KiB at a time | 0.69 | 0.67 |
+| Resumed with a ticket, TLS 1.2, client | 0.53 | 0.93 |
+| Resumed with a session id, TLS 1.2, client | 0.59 | 1.16 |
+
+Memory with 1000 connections and the speed of sending are the same as before. With sockets there are fewer system
+calls per record too, which this does not measure.
+
+What is left when receiving is mostly copying: rustls decrypts in its own buffer, moves the data to another one, and
+copies it to the application from there. Its unbuffered API could avoid that.
+
 ## Engines
 
 The same machine and program, OpenSSL 3.5, with our library built once for each engine. TLS 1.3 with AES-256-GCM,
