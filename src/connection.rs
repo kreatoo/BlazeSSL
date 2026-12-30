@@ -11,7 +11,7 @@
 use core::ffi::{c_int, c_ulong};
 use core::{mem, ptr};
 use std::ffi::CString;
-use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
 
 use openssl_sys::{
@@ -20,9 +20,10 @@ use openssl_sys::{
     SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN, SSL_MODE_AUTO_RETRY,
     SSL_MODE_ENABLE_PARTIAL_WRITE,
 };
+use rustls::enums::ProtocolVersion;
+use rustls::error::AlertDescription;
 use rustls::quic::Space;
-use rustls::server::AcceptedAlert;
-use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion, ServerConfig};
+use rustls::{HandshakeKind, ServerConfig, Tcp};
 
 use crate::bio::{self, Bio, Retry, BIO};
 use crate::cache::SingleServerCache;
@@ -32,6 +33,7 @@ use crate::ctrl_support;
 use crate::error::{self, Error};
 use crate::not_thread_safe::NotThreadSafe;
 use crate::quic::{self, Event, Quic, Transport};
+use crate::tls;
 use crate::{
     encode_alpn, ConnMode, ConnState, HandshakeState, ShutdownFlags, Ssl, SSL_IN_USE,
     SSL_OP_ENABLE_MIDDLEBOX_COMPAT,
@@ -183,7 +185,7 @@ impl<'a> Io<'a> {
         })
     }
 
-    fn established(&mut self) -> Option<&mut Connection> {
+    fn established(&mut self) -> Option<&mut tls::Connection<Tcp>> {
         match &mut self.conn {
             ConnState::Client(Transport::Tls(conn))
             | ConnState::Server(Transport::Tls(conn), _) => Some(conn),
@@ -191,7 +193,7 @@ impl<'a> Io<'a> {
         }
     }
 
-    fn both(&mut self) -> Result<(&mut Connection, &mut Bio), Stop> {
+    fn both(&mut self) -> Result<(&mut tls::Connection<Tcp>, &mut Bio), Stop> {
         match (&mut self.conn, &mut self.bio) {
             (
                 ConnState::Client(Transport::Tls(conn))
@@ -251,8 +253,8 @@ impl<'a> Io<'a> {
             return Ok(());
         }
 
-        let processed = conn.process_new_packets();
-        let kind = conn.handshake_kind();
+        let processed = conn.process();
+        let kind = conn.state().handshake_kind();
         if let ConnState::Server(_, cache) = &self.conn {
             let cache = cache.clone();
             if let Some(reason) = settle_resumption(&cache, kind) {
@@ -266,9 +268,9 @@ impl<'a> Io<'a> {
             return Ok(());
         };
         match processed {
-            Ok(state) => {
-                if state.peer_has_closed() {
-                    let is_tls13 = conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
+            Ok(closed) => {
+                if closed {
+                    let is_tls13 = conn.state().protocol_version() == Some(ProtocolVersion::TLSv1_3);
                     let mut ssl = self.ssl.get_mut();
                     ssl.shutdown_flags.set_received();
                     ssl.status.close_record_kept = is_tls13;
@@ -291,7 +293,8 @@ impl<'a> Io<'a> {
     fn abort_resumption(&mut self, reason: c_int) -> Stop {
         let has_encryption = self.established().is_some_and(|conn| {
             // The server makes its tickets for TLS 1.3 after the handshake.
-            !conn.is_handshaking() && conn.protocol_version() == Some(ProtocolVersion::TLSv1_3)
+            let state = conn.state();
+            !state.is_handshaking() && state.protocol_version() == Some(ProtocolVersion::TLSv1_3)
         });
         if has_encryption {
             return self.abort(reason);
@@ -306,7 +309,8 @@ impl<'a> Io<'a> {
         if self.ssl.get().quic.is_some() {
             self.refuse_client(ALERT);
         } else if let Some(conn) = self.established() {
-            conn.send_application_alert(ALERT);
+            // nothing is sent if the connection has failed already
+            let _ = conn.send_alert(ALERT);
             self.tell_application(Info::AlertSent(ALERT));
             // the peer may be gone, and we have an error to report already
             let _ = self.send_and_flush();
@@ -342,10 +346,8 @@ impl<'a> Io<'a> {
 
     /// Whether there is application data that was received but not read.
     fn has_plaintext(&mut self) -> bool {
-        self.established().is_some_and(|conn| {
-            let mut reader = conn.reader();
-            matches!(reader.fill_buf(), Ok([_, ..]))
-        })
+        self.established()
+            .is_some_and(|conn| !conn.unread().is_empty())
     }
 
     /// Send the alert for a handshake that failed before there was a rustls connection.
@@ -457,7 +459,7 @@ impl NotThreadSafe<Ssl> {
     }
 
     pub fn read(&self, buffer: &mut [u8]) -> Result<usize, c_int> {
-        self.operation(|| self.read_or_peek(buffer.is_empty(), |conn| conn.reader().read(buffer)))
+        self.operation(|| self.read_or_peek(buffer, true))
     }
 
     /// Like `read`, but the data stays there to be read again.
@@ -468,21 +470,11 @@ impl NotThreadSafe<Ssl> {
                 self.check_role()?;
                 return Err(Stop::Reported(0));
             }
-            self.read_or_peek(buffer.is_empty(), |conn| {
-                let mut reader = conn.reader();
-                let available = reader.fill_buf()?;
-                let len = available.len().min(buffer.len());
-                buffer[..len].copy_from_slice(&available[..len]);
-                Ok(len)
-            })
+            self.read_or_peek(buffer, false)
         })
     }
 
-    fn read_or_peek(
-        &self,
-        nothing_asked: bool,
-        mut take: impl FnMut(&mut Connection) -> io::Result<usize>,
-    ) -> Result<usize, Stop> {
+    fn read_or_peek(&self, buffer: &mut [u8], consume: bool) -> Result<usize, Stop> {
         self.check_role()?;
         if self.get().shutdown_flags.is_received() && !(self.get().status.failed && ABI_4) {
             return Err(Stop::Return(0));
@@ -494,13 +486,19 @@ impl NotThreadSafe<Ssl> {
 
         let mut io = Io::begin(self)?;
         loop {
-            if io.has_plaintext() {
-                if nothing_asked {
-                    return Err(Stop::Return(0));
-                }
-                if let Some(Ok(len @ 1..)) = io.established().map(&mut take) {
+            if let Some(conn) = io.established() {
+                let len = conn.unread().len().min(buffer.len());
+                if len > 0 {
+                    buffer[..len].copy_from_slice(&conn.unread()[..len]);
+                    if consume {
+                        conn.consume(len);
+                    }
                     self.get_mut().status.want = Want::Nothing;
                     return Ok(len);
+                }
+                if !conn.unread().is_empty() {
+                    // nothing was asked for
+                    return Err(Stop::Return(0));
                 }
             }
             if self.get().shutdown_flags.is_received() {
@@ -565,13 +563,11 @@ impl NotThreadSafe<Ssl> {
 
                 let end = data.len().min(written + MAX_FRAGMENT);
                 let (conn, _) = io.both()?;
-                let accepted = conn
-                    .writer()
-                    .write(&data[written..end])
+                conn.write(&data[written..end])
                     .map_err(|_| Stop::broken(Error::ssl(error::INTERNAL_ERROR)))?;
-                self.get_mut().status.unsent = accepted;
+                self.get_mut().status.unsent = end - written;
                 io.send()?;
-                written += accepted;
+                written = end;
 
                 if partial {
                     break;
@@ -633,7 +629,8 @@ impl NotThreadSafe<Ssl> {
             } else if !sent || self.get().status.close_unsent {
                 if !sent {
                     if let Some(conn) = io.established() {
-                        conn.send_close_notify();
+                        conn.send_close_notify()
+                            .map_err(|_| Stop::broken(Error::ssl(error::INTERNAL_ERROR)))?;
                     }
                     let mut ssl = self.get_mut();
                     ssl.shutdown_flags.set_sent();
@@ -647,7 +644,7 @@ impl NotThreadSafe<Ssl> {
                     if io.has_plaintext() {
                         // it is lost, so nothing may be left that looks readable
                         if let Some(conn) = io.established() {
-                            let _ = io::copy(&mut conn.reader(), &mut io::sink());
+                            conn.consume(usize::MAX);
                         }
                         return Err(Stop::broken(Error::ssl(
                             error::APPLICATION_DATA_AFTER_CLOSE_NOTIFY,
@@ -685,8 +682,8 @@ impl NotThreadSafe<Ssl> {
         };
         io.established()
             .and_then(|conn| {
-                let io_state = conn.process_new_packets().ok()?;
-                Some(io_state.plaintext_bytes_to_read())
+                conn.process().ok()?;
+                Some(conn.unread().len())
             })
             .unwrap_or_default()
     }
@@ -985,13 +982,11 @@ impl NotThreadSafe<Ssl> {
         loop {
             let sent = io.send_and_flush();
             let (conn, bio) = io.both()?;
-            if !conn.is_handshaking() {
+            if !conn.state().is_handshaking() {
                 return match sent {
                     // A client may close right after its last message, without waiting for the
                     // session tickets. It may have sent data before that.
-                    Err(Stop::Transport(_))
-                        if matches!(*conn, Connection::Server(_)) && bio.peer_is_gone() =>
-                    {
+                    Err(Stop::Transport(_)) if conn.is_server() && bio.peer_is_gone() => {
                         self.finished()
                     }
                     Err(stop) => Err(stop),
@@ -1052,12 +1047,13 @@ impl NotThreadSafe<Ssl> {
                 Ok(Some(accepted)) => break accepted,
                 Ok(None) => {}
                 Err((error, alert)) => {
-                    io.send_early_alert(&alert_record(alert));
+                    io.send_early_alert(&alert);
                     return Err(Stop::from_rustls(error));
                 }
             }
 
-            match acceptor.read_tls(&mut Tee { from: bio, seen }) {
+            let len = bio.allowance();
+            match acceptor.read_tls(&mut Tee { from: bio, seen }, len) {
                 Ok(0) => return Err(Stop::Eof),
                 Ok(_) => {}
                 Err(err) => return Err(Stop::from_read(err)),
@@ -1099,7 +1095,7 @@ impl NotThreadSafe<Ssl> {
                     ConnState::Accepted(accepted) => accepted
                         .client_hello()
                         .server_name()
-                        .and_then(|sni| CString::new(sni.as_bytes()).ok()),
+                        .and_then(|sni| CString::new(sni.as_ref()).ok()),
                     _ => None,
                 };
             }
@@ -1156,8 +1152,7 @@ impl NotThreadSafe<Ssl> {
             match hello {
                 None => accepted
                     .into_connection(config.clone())
-                    .map(|conn| Connection::from(conn).into())
-                    .map_err(|(error, alert)| (error, alert_record(alert))),
+                    .map(Transport::from),
                 Some((hello, params)) => accept_quic(config.clone(), &hello, params),
             }
         };
@@ -1178,8 +1173,8 @@ impl NotThreadSafe<Ssl> {
                     }
                 }
             }
-            // This is what rustls says when it asked us for a certificate, and we had none to offer.
-            Err((rustls::Error::General(text), _)) if text.contains("no server certificate") => {
+            // rustls asked us for a certificate, and we had none to offer
+            Err((rustls::Error::NoSuitableCertificate, _)) => {
                 self.get_mut().conn = ConnState::Nothing;
                 // The server's OCSP callback fails the handshake by leaving us without one.
                 let error = Error::ssl(match self.get().status_failed {
@@ -1337,14 +1332,16 @@ impl NotThreadSafe<Ssl> {
             let mut rest = &records[..];
             let mut accepted = Ok(None);
             while !rest.is_empty() && matches!(accepted, Ok(None)) {
-                acceptor.read_tls(&mut rest).map_err(Stop::from_read)?;
+                acceptor
+                    .read_tls(&mut rest, MAX_FRAGMENT)
+                    .map_err(Stop::from_read)?;
                 accepted = acceptor.accept();
             }
             match accepted {
                 Ok(Some(accepted)) => io.conn = ConnState::Accepted(Box::new(accepted)),
                 Ok(None) => {}
                 Err((error, alert)) => {
-                    io.send_early_alert(&alert_record(alert));
+                    io.send_early_alert(&alert);
                     return Err(Stop::from_rustls(error));
                 }
             }
@@ -1374,11 +1371,14 @@ impl NotThreadSafe<Ssl> {
         let mut io = Io::begin(self)?;
         let (processed, alert, kind) = match &mut io.conn {
             ConnState::Client(Transport::Quic(conn))
-            | ConnState::Server(Transport::Quic(conn), _) => (
-                conn.read_hs_in_space(data, space),
-                conn.alert(),
-                conn.handshake_kind(),
-            ),
+            | ConnState::Server(Transport::Quic(conn), _) => {
+                let processed = conn.read_hs(data, space);
+                let alert = processed
+                    .as_ref()
+                    .err()
+                    .and_then(|error| AlertDescription::try_from(error).ok());
+                (processed, alert, conn.state().handshake_kind())
+            }
             _ => return Err(Stop::Refused(Error::ssl(error::UNINITIALIZED))),
         };
         if let ConnState::Server(_, cache) = &io.conn {
@@ -1453,12 +1453,13 @@ fn accept_quic(
 ) -> Result<Transport, (rustls::Error, Vec<u8>)> {
     let version = rustls::quic::Version::V1;
     let internal = AlertDescription::InternalError;
-    let mut conn = rustls::quic::ServerConnection::new(config, version, params)
+    let conn = rustls::Connection::new_quic(config, version, params)
         .map_err(|error| (error, plain_alert(internal).to_vec()))?;
-    match conn.read_hs_in_space(hello, Space::Initial) {
-        Ok(()) => Ok(rustls::quic::Connection::from(conn).into()),
+    let mut conn = tls::Connection::quic_server(conn);
+    match conn.read_hs(hello, Space::Initial) {
+        Ok(()) => Ok(conn.into()),
         Err(error) => {
-            let alert = conn.alert().unwrap_or(internal);
+            let alert = AlertDescription::try_from(&error).unwrap_or(internal);
             Err((error, plain_alert(alert).to_vec()))
         }
     }
@@ -1468,14 +1469,6 @@ fn accept_quic(
 fn plain_alert(alert: AlertDescription) -> [u8; 7] {
     const FATAL: u8 = 2;
     [21, 3, 3, 0, 2, FATAL, u8::from(alert)]
-}
-
-fn alert_record(mut alert: AcceptedAlert) -> Vec<u8> {
-    let mut record = Vec::new();
-    match alert.write_all(&mut record) {
-        Ok(()) => record,
-        Err(_) => Vec::new(),
-    }
 }
 
 /// Keeps a copy of what is read.

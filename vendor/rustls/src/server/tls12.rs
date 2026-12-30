@@ -528,7 +528,9 @@ impl State<ServerSide> for ExpectCertificate {
         trace!("certs {cert_chain:?}");
 
         match Identity::from_peer(cert_chain.0, CertificateType::X509)? {
-            None if mandatory => Err(PeerMisbehaved::NoCertificatesPresented.into()),
+            // `certificate_required` is new in TLS 1.3; `NoSuitableCertificate` maps to
+            // `handshake_failure` (see `AlertDescription::try_from(&Error)`).
+            None if mandatory => Err(Error::NoSuitableCertificate),
             None => {
                 debug!("client auth requested but no certificate supplied");
                 self.hs.transcript.abandon_client_auth();
@@ -1165,4 +1167,136 @@ impl From<Box<ExpectTraffic>> for ServerState {
 struct GroupAndKeyExchange {
     group: &'static dyn SupportedKxGroup,
     kx: Box<dyn ActiveKeyExchange>,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::conn::{ReceivePath, SendOutput};
+    use crate::crypto::test_provider::{KEY_EXCHANGE_GROUP, SHA256, TLS_TEST_SUITE};
+    use crate::crypto::{SelectedCredential, SignatureScheme, TEST_PROVIDER};
+    use crate::error::AlertDescription;
+    use crate::hash_hs::HandshakeHashBuffer;
+    use crate::server::danger::ClientVerifier;
+    use crate::server::{ClientHello, ServerCredentialResolver};
+    use crate::verify::{ClientIdentity, DistinguishedName, HandshakeSignatureValid};
+
+    #[derive(Debug)]
+    struct MandatoryClientVerifier;
+
+    impl ClientVerifier for MandatoryClientVerifier {
+        fn verify_identity<'a>(
+            &self,
+            _: &ClientIdentity<'a, '_>,
+        ) -> Result<VerifiedIdentity<'a>, Error> {
+            unreachable!()
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &SignatureVerificationInput<'_>,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            unreachable!()
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &SignatureVerificationInput<'_>,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            unreachable!()
+        }
+
+        fn root_hint_subjects(&self) -> Arc<[DistinguishedName]> {
+            Arc::from(Vec::new())
+        }
+
+        fn client_auth_mandatory(&self) -> bool {
+            true
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![]
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnusedResolver;
+
+    impl ServerCredentialResolver for UnusedResolver {
+        fn resolve(&self, _: &ClientHello<'_>) -> Result<SelectedCredential, Error> {
+            unreachable!()
+        }
+    }
+
+    struct NoOutput;
+
+    impl<'m> Output<'m> for NoOutput {
+        fn emit(&mut self, _: Event) {}
+        fn output(&mut self, _: OutputEvent<'_>) {}
+        fn send_msg(&mut self, _: Message<'_>, _: bool) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn start_traffic(&mut self) {
+            unreachable!()
+        }
+        fn receive(&mut self) -> &mut ReceivePath {
+            unreachable!()
+        }
+        fn send(&mut self) -> &mut dyn SendOutput {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn tls12_missing_mandatory_client_cert_sends_handshake_failure() {
+        let config = ServerConfig::builder(TEST_PROVIDER.clone().into())
+            .with_client_cert_verifier(Arc::new(MandatoryClientVerifier))
+            .with_server_credential_resolver(Arc::new(UnusedResolver))
+            .unwrap();
+        let state = ExpectCertificate {
+            hs: HandshakeState {
+                config: Arc::new(config),
+                transcript: HandshakeHashBuffer::new().start_hash(SHA256),
+                session_id: SessionId::empty(),
+                alpn_protocol: None,
+                sni: None,
+                resumption_data: Vec::new(),
+                using_ems: false,
+                send_ticket: false,
+            },
+            randoms: ConnectionRandoms {
+                client: [0; 32],
+                server: [0; 32],
+            },
+            suite: TLS_TEST_SUITE,
+            server_kx: GroupAndKeyExchange {
+                group: KEY_EXCHANGE_GROUP,
+                kx: KEY_EXCHANGE_GROUP.start().unwrap().into_single(),
+            },
+        };
+
+        let message = Message {
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::Certificate(CertificateChain(Vec::new())),
+            )),
+        };
+        let err = Box::new(state)
+            .handle(
+                Input {
+                    message,
+                    aligned_handshake: None,
+                },
+                &mut NoOutput,
+            )
+            .err().unwrap();
+        assert_eq!(err, Error::NoSuitableCertificate);
+        assert_eq!(
+            AlertDescription::try_from(&err),
+            Ok(AlertDescription::HandshakeFailure)
+        );
+    }
 }

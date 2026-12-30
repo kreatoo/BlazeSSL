@@ -11,7 +11,7 @@ use crate::common_state::{
 };
 use crate::crypto::VerifiedIdentity;
 use crate::crypto::cipher::{OutboundPlain, Payload};
-use crate::error::{ApiMisuse, Error};
+use crate::error::{AlertDescription, ApiMisuse, Error};
 use crate::kernel::KernelState;
 use crate::msgs::{Delocator, Message, Random, ServerExtensionsInput};
 use crate::quic::{self, QuicOutput};
@@ -268,6 +268,20 @@ impl<Side: SideData> Connection<Side, Tcp> {
     /// Does nothing if any `close_notify` or fatal alert was already sent.
     pub fn send_close_notify(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
         self.common.send_close_notify(tls)
+    }
+
+    /// Writes a fatal alert into `tls`, for an error that the application found.
+    ///
+    /// Does nothing if a fatal alert was already sent. A fatal alert is still
+    /// emitted after `close_notify`.
+    pub fn send_application_alert(
+        &mut self,
+        desc: AlertDescription,
+        tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.common
+            .send
+            .send_application_alert(desc, tls)
     }
 }
 
@@ -531,6 +545,11 @@ impl<Side: SideData> NeedsInput<Side> {
         tls: &mut Vec<u8>,
     ) -> Result<Side::Handshake, Error> {
         Side::Handshake::try_from(self.0.process(input, tls)?)
+    }
+
+    /// Leave the rest of the handshake to the [`Connection`], which calls the configured verifier.
+    pub fn into_connection(self) -> Connection<Side, Tcp> {
+        self.0
     }
 
     #[doc = include_str!("../doc/early_exporter.md")]

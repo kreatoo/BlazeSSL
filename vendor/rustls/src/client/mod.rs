@@ -11,7 +11,7 @@ use crate::crypto::cipher::Payload;
 use crate::crypto::kx::NamedGroup;
 use crate::crypto::{CipherSuite, CryptoProvider, SelectedCredential, SignatureScheme};
 use crate::enums::{ApplicationProtocol, CertificateType};
-use crate::error::{ApiMisuse, Error, InvalidMessage};
+use crate::error::{ApiMisuse, Error, InvalidMessage, OtherError};
 use crate::msgs::{
     CertificateChain, Codec, ExtensionType, MAX_TICKET_LIFETIME, MaybeEmpty,
     NewSessionTicketPayloadTls13, Reader, SessionId, SizedPayload,
@@ -497,6 +497,12 @@ impl ClientAuthDetails {
         auth_context_tls13: Option<Vec<u8>>,
         compressor: Option<&'static dyn compress::CertCompressor>,
     ) -> Result<Self, Error> {
+        if resolver.has_failed() {
+            return Err(Error::Other(OtherError::new(std::io::Error::other(
+                "client certificate resolver failed",
+            ))));
+        }
+
         let server_hello = CredentialRequest {
             negotiated_type,
             root_hint_subjects: root_hint_subjects.unwrap_or_default(),
@@ -529,6 +535,42 @@ mod tests {
 
     use super::*;
     use crate::crypto::{Identity, TEST_PROVIDER, tls12_suite};
+
+    #[derive(Debug)]
+    struct FailedResolver;
+
+    impl ClientCredentialResolver for FailedResolver {
+        fn resolve(&self, _: &CredentialRequest<'_>) -> Option<SelectedCredential> {
+            None
+        }
+
+        fn has_failed(&self) -> bool {
+            true
+        }
+
+        fn supported_certificate_types(&self) -> &'static [CertificateType] {
+            &[]
+        }
+
+        fn hash_config(&self, _: &mut dyn core::hash::Hasher) {}
+    }
+
+    #[test]
+    fn failed_client_cert_resolver_ends_handshake_with_internal_error() {
+        let err = ClientAuthDetails::resolve(
+            CertificateType::X509,
+            &FailedResolver,
+            None,
+            &[],
+            None,
+            None,
+        )
+        .err().unwrap();
+        assert_eq!(
+            crate::error::AlertDescription::try_from(&err),
+            Ok(crate::error::AlertDescription::InternalError)
+        );
+    }
 
     #[test]
     fn debug_of_session_types() {

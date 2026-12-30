@@ -16,7 +16,9 @@ use crate::error::{ApiMisuse, Error};
 use crate::msgs::ALL_KEY_EXCHANGE_ALGORITHMS;
 use crate::sync::Arc;
 #[cfg(feature = "webpki")]
-pub use crate::webpki::{verify_tls12_signature, verify_tls13_signature};
+pub use crate::webpki::{
+    verify_tls12_signature, verify_tls12_signature_with_raw_key, verify_tls13_signature,
+};
 #[cfg(doc)]
 use crate::{ClientConfig, ConfigBuilder, ServerConfig, client, crypto, server};
 use crate::{SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite, quic};

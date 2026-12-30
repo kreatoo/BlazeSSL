@@ -8,35 +8,46 @@
 //! kept as `Event`s, and the callbacks run when the connection is back in its place.
 
 use core::ffi::{c_int, c_uchar, c_void};
-use core::ops::{Deref, DerefMut};
+use core::ops::Deref;
 use core::{ptr, slice};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use rustls::quic::{self, KeyChange, Space};
-use rustls::{AlertDescription, CommonState, Connection, KeyLog};
+use rustls::error::AlertDescription;
+use rustls::quic::{self, KeyChange, QuicEvent, Space};
+use rustls::{CommonState, KeyLog, KeyingMaterialExporter, Tcp};
 
 use crate::entry::SSL;
 use crate::error::{self, Error};
 use crate::session::wipe;
+use crate::tls;
 
-/// A rustls connection, over TLS records or for QUIC.
+/// A connection, over TLS records or for QUIC.
 ///
 /// It is taken out of the `SSL` and put back by every call, so it must be small.
 pub enum Transport {
-    Tls(Box<Connection>),
-    Quic(Box<quic::Connection>),
+    Tls(Box<tls::Connection<Tcp>>),
+    Quic(Box<tls::Connection<quic::Quic>>),
 }
 
-impl From<Connection> for Transport {
-    fn from(conn: Connection) -> Self {
+impl Transport {
+    pub fn exporter(&mut self) -> Result<&KeyingMaterialExporter, rustls::Error> {
+        match self {
+            Self::Tls(conn) => conn.exporter(),
+            Self::Quic(conn) => conn.exporter(),
+        }
+    }
+}
+
+impl From<tls::Connection<Tcp>> for Transport {
+    fn from(conn: tls::Connection<Tcp>) -> Self {
         Self::Tls(Box::new(conn))
     }
 }
 
-impl From<quic::Connection> for Transport {
-    fn from(conn: quic::Connection) -> Self {
+impl From<tls::Connection<quic::Quic>> for Transport {
+    fn from(conn: tls::Connection<quic::Quic>) -> Self {
         Self::Quic(Box::new(conn))
     }
 }
@@ -46,17 +57,8 @@ impl Deref for Transport {
 
     fn deref(&self) -> &CommonState {
         match self {
-            Self::Tls(conn) => conn,
-            Self::Quic(conn) => conn,
-        }
-    }
-}
-
-impl DerefMut for Transport {
-    fn deref_mut(&mut self) -> &mut CommonState {
-        match self {
-            Self::Tls(conn) => conn,
-            Self::Quic(conn) => conn,
+            Self::Tls(conn) => conn.state(),
+            Self::Quic(conn) => conn.state(),
         }
     }
 }
@@ -385,8 +387,8 @@ impl Quic {
         }
     }
 
-    fn push_owed_secret(&mut self, conn: &quic::Connection, is_server: bool) {
-        if self.owes_read_secret && !conn.is_handshaking() {
+    fn push_owed_secret(&mut self, conn: &tls::Connection<quic::Quic>, is_server: bool) {
+        if self.owes_read_secret && !conn.state().is_handshaking() {
             self.owes_read_secret = false;
             self.push_secret(Level::Application, Direction::Read, is_server);
         }
@@ -395,38 +397,44 @@ impl Quic {
     /// Turn what rustls has produced into events, in the order in which OpenSSL tells them. The
     /// secret for writing always comes before the one for reading, so that the application can
     /// acknowledge what it reads.
-    pub fn collect(&mut self, conn: &mut quic::Connection) {
-        let is_server = matches!(conn, quic::Connection::Server(_));
+    pub fn collect(&mut self, conn: &mut tls::Connection<quic::Quic>) {
+        let is_server = conn.is_server();
 
         // Until then, a client that resumes a session has the parameters from back then.
         if !is_server && self.encrypted_extensions_read {
-            if let Some(params) = conn.quic_transport_parameters() {
+            if let Some(params) = conn.transport_parameters() {
                 self.tell_peer_params(params);
             }
         }
 
         self.push_owed_secret(conn, is_server);
-        loop {
-            let mut data = Vec::new();
-            let change = conn.write_hs(&mut data);
-            let nothing = data.is_empty() && change.is_none();
-            if !data.is_empty() {
-                self.events.push_back(Event::Send { data, sent: 0 });
-            }
-            match change {
-                Some(KeyChange::Handshake { .. }) => {
+        // messages up to the next change of keys
+        let mut flight = Vec::new();
+        for event in conn.events() {
+            match event {
+                QuicEvent::Message(message) => flight.extend_from_slice(&message),
+                QuicEvent::KeyChange(KeyChange::Handshake { .. }) => {
+                    self.push_flight(&mut flight);
                     self.push_secret(Level::Handshake, Direction::Write, is_server);
                     self.push_secret(Level::Handshake, Direction::Read, is_server);
                 }
-                Some(KeyChange::OneRtt { .. }) => {
+                QuicEvent::KeyChange(KeyChange::OneRtt { .. }) => {
+                    self.push_flight(&mut flight);
                     self.push_secret(Level::Application, Direction::Write, is_server);
                     self.owes_read_secret = true;
                 }
-                None if nothing => break,
-                None => {}
+                _ => {}
             }
         }
+        self.push_flight(&mut flight);
         self.push_owed_secret(conn, is_server);
+    }
+
+    fn push_flight(&mut self, flight: &mut Vec<u8>) {
+        if !flight.is_empty() {
+            let data = core::mem::take(flight);
+            self.events.push_back(Event::Send { data, sent: 0 });
+        }
     }
 }
 

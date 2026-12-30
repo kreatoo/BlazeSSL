@@ -397,7 +397,9 @@ impl SignatureScheme {
             | Self::RSA_PKCS1_SHA512
             | Self::RSA_PSS_SHA256
             | Self::RSA_PSS_SHA384
-            | Self::RSA_PSS_SHA512 => Some(SignatureAlgorithm::RSA),
+            | Self::RSA_PSS_SHA512
+            // `rsa_pss_pss_*`, for keys which are limited to PSS
+            | Self(0x0809..=0x080b) => Some(SignatureAlgorithm::RSA),
             Self::ECDSA_SHA1_Legacy
             | Self::ECDSA_NISTP256_SHA256
             | Self::ECDSA_NISTP384_SHA384
@@ -513,6 +515,16 @@ mod tests {
     fn test_enums() {
         test_enum8::<HashAlgorithm>(HashAlgorithm::NONE, HashAlgorithm::SHA512);
         test_enum8::<SignatureAlgorithm>(SignatureAlgorithm::Anonymous, SignatureAlgorithm::ECDSA);
+    }
+
+    #[test]
+    fn rsa_pss_pss_schemes_count_as_rsa() {
+        for scheme in 0x0809..=0x080b {
+            assert_eq!(
+                SignatureScheme::from(scheme).algorithm(),
+                Some(SignatureAlgorithm::RSA)
+            );
+        }
     }
 
     #[test]

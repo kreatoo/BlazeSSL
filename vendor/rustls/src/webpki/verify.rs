@@ -7,7 +7,9 @@ use super::anchors::RootCertStore;
 use super::pki_error;
 use crate::crypto::WebPkiSupportedAlgorithms;
 use crate::error::{ApiMisuse, Error, PeerMisbehaved};
-use crate::verify::{HandshakeSignatureValid, SignatureVerificationInput, SignerPublicKey};
+use crate::verify::{
+    DigitallySignedStruct, HandshakeSignatureValid, SignatureVerificationInput, SignerPublicKey,
+};
 
 /// Verify that the end-entity certificate `cert` is a valid server cert
 /// and chains to at least one of the trust anchors in the `roots` [`RootCertStore`].
@@ -111,6 +113,40 @@ pub fn verify_tls12_signature(
     let mut error = None;
     for alg in possible_algs {
         match cert.verify_signature(*alg, input.message, input.signature.signature()) {
+            Err(err @ webpki::Error::UnsupportedSignatureAlgorithmForPublicKey(_)) => {
+                error = Some(err);
+                continue;
+            }
+            Err(e) => return Err(pki_error(e)),
+            Ok(()) => return Ok(HandshakeSignatureValid::assertion()),
+        }
+    }
+
+    Err(match error {
+        Some(e) => pki_error(e),
+        None => Error::ApiMisuse(ApiMisuse::NoSignatureVerificationAlgorithms),
+    })
+}
+
+/// Verify a message signature using a raw public key and any TLS 1.2 compatible supported scheme.
+///
+/// This is [verify_tls12_signature] for a key taken from a certificate by other means.
+pub fn verify_tls12_signature_with_raw_key(
+    message: &[u8],
+    spki: &SubjectPublicKeyInfoDer<'_>,
+    dss: &DigitallySignedStruct,
+    supported_schemes: &WebPkiSupportedAlgorithms,
+) -> Result<HandshakeSignatureValid, Error> {
+    if dss.scheme.algorithm().is_none() {
+        return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    }
+
+    let possible_algs = supported_schemes.convert_scheme(dss.scheme)?;
+    let raw_key = webpki::RawPublicKeyEntity::try_from(spki).map_err(pki_error)?;
+
+    let mut error = None;
+    for alg in possible_algs {
+        match raw_key.verify_signature(*alg, message, dss.signature()) {
             Err(err @ webpki::Error::UnsupportedSignatureAlgorithmForPublicKey(_)) => {
                 error = Some(err);
                 continue;
@@ -235,6 +271,56 @@ mod tests {
             verify_tls13_signature(&input, &supported).unwrap_err(),
             Error::ApiMisuse(ApiMisuse::NoSignatureVerificationAlgorithms)
         );
+    }
+
+    #[derive(Debug)]
+    struct TestVerifyAlgorithm;
+
+    impl SignatureVerificationAlgorithm for TestVerifyAlgorithm {
+        fn public_key_alg_id(&self) -> pki_types::alg_id::AlgorithmIdentifier {
+            pki_types::alg_id::ECDSA_P256
+        }
+
+        fn signature_alg_id(&self) -> pki_types::alg_id::AlgorithmIdentifier {
+            pki_types::alg_id::ECDSA_SHA256
+        }
+
+        fn verify_signature(
+            &self,
+            _public_key: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<(), pki_types::InvalidSignature> {
+            if message == b"hello" && signature == b"good-sig" {
+                Ok(())
+            } else {
+                Err(pki_types::InvalidSignature)
+            }
+        }
+    }
+
+    #[test]
+    fn tls12_signature_with_raw_key() {
+        static ALG: &dyn SignatureVerificationAlgorithm = &TestVerifyAlgorithm;
+        static ALL: &[&dyn SignatureVerificationAlgorithm] = &[ALG];
+        static MAPPING: &[(SignatureScheme, &[&dyn SignatureVerificationAlgorithm])] =
+            &[(SignatureScheme::ECDSA_NISTP256_SHA256, &[ALG])];
+        let supported = WebPkiSupportedAlgorithms {
+            all: ALL,
+            mapping: MAPPING,
+        };
+        let sk =
+            graviola::signing::ecdsa::SigningKey::<graviola::signing::ecdsa::P256>::generate()
+                .unwrap();
+        let mut spki_buf = [0u8; 128];
+        let spki = SubjectPublicKeyInfoDer::from(sk.to_spki_der(&mut spki_buf).unwrap().to_vec());
+        let dss = DigitallySignedStruct::new(
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            b"good-sig".to_vec(),
+        );
+
+        assert!(verify_tls12_signature_with_raw_key(b"hello", &spki, &dss, &supported).is_ok());
+        assert!(verify_tls12_signature_with_raw_key(b"other", &spki, &dss, &supported).is_err());
     }
 
     #[test]

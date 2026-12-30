@@ -72,6 +72,21 @@ impl SendPath {
         Ok(len)
     }
 
+    /// Queues a fatal alert, for an error that the application found.
+    ///
+    /// Does nothing if a fatal alert was already sent. A fatal alert is still
+    /// emitted after `close_notify`.
+    pub(crate) fn send_application_alert(
+        &mut self,
+        desc: AlertDescription,
+        tls: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        if matches!(self.encrypt_state, EncryptionState::Retired) {
+            return Ok(());
+        }
+        self.send_alert(AlertLevel::Fatal, desc, tls)
+    }
+
     pub(crate) fn send_close_notify(&mut self, tls: &mut Vec<u8>) -> Result<(), Error> {
         if self.has_sent_close_notify {
             return Ok(());
@@ -490,6 +505,35 @@ mod tests {
 
     use super::*;
     use crate::crypto::test_provider::Tls13Cipher;
+
+    #[test]
+    fn send_application_alert_respects_closed_send_path() {
+        let mut send = SendPath::default();
+        let mut tls = Vec::new();
+        send.send_application_alert(AlertDescription::InternalError, &mut tls)
+            .unwrap();
+        assert_eq!(tls, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50]);
+        assert!(matches!(send.encrypt_state, EncryptionState::Retired));
+
+        tls.clear();
+        send.send_application_alert(AlertDescription::HandshakeFailure, &mut tls)
+            .unwrap();
+        assert!(tls.is_empty());
+
+        // An internal fatal alert is still possible after `close_notify`.
+        let mut send = SendPath::default();
+        let mut tls = Vec::new();
+        send.send_close_notify(&mut tls).unwrap();
+        tls.clear();
+        send.send_application_alert(AlertDescription::InternalError, &mut tls)
+            .unwrap();
+        assert_eq!(tls, [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50]);
+        assert!(matches!(send.encrypt_state, EncryptionState::Retired));
+        tls.clear();
+        send.send_application_alert(AlertDescription::UnexpectedMessage, &mut tls)
+            .unwrap();
+        assert!(tls.is_empty());
+    }
 
     #[test]
     fn encrypt_records_checks_limits_for_all_records() {

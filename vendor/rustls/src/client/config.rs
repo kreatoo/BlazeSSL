@@ -451,6 +451,11 @@ pub trait ClientCredentialResolver: fmt::Debug + Send + Sync + Any {
     /// [`Signer`]: crate::crypto::Signer
     fn resolve(&self, request: &CredentialRequest<'_>) -> Option<SelectedCredential>;
 
+    /// Return true if the last `resolve()` should end the handshake with an error.
+    fn has_failed(&self) -> bool {
+        false
+    }
+
     /// Returns which [`CertificateType`]s this resolver supports.
     ///
     /// Should return the empty slice if the resolver does not have any credentials to send.
