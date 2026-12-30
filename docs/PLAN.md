@@ -55,6 +55,14 @@ Phase 1:
 - [x] First benchmark, see [BENCHMARKS.md](BENCHMARKS.md)
 - [x] The choice of crypto library: AWS-LC, see [BENCHMARKS.md](BENCHMARKS.md#engines)
 
+Phase 2:
+
+- [ ] Password callbacks, and certificates and keys from files
+- [ ] Client CA lists
+- [ ] Key logging and export of keying material
+- [ ] `SSL_clear`, `SSL_get_fd` and other small functions
+- [ ] TLS tests of PostgreSQL, Redis, Valkey, memcached and MariaDB
+
 ## Filling the gaps in rustls
 
 Some of what rustls lacks is worth adding, on top of existing Rust code rather than from scratch: new handshake code is
@@ -83,6 +91,22 @@ where security bugs appear. The counts are packages that call the functions, in 
   RSA at least has to be added, upstream if they want it.
 - **OpenSSL's own QUIC connections** need about 40 functions for hardly any programs.
 - **SRP** is deprecated in OpenSSL and has only CBC and 3DES suites, which rustls refuses by design.
+
+## Moving to rustls 0.24
+
+0.24 is still a pre-release. We move to it when it is released, with a trial port once it is close. It is a large
+change for us, because most types and functions that we use have changed. What it should bring:
+
+- **Faster receiving.** We own the buffers, and decrypted data is copied once instead of twice. This is why we do not use
+  the unbuffered API of 0.23, which 0.24 removes. See [BENCHMARKS.md](BENCHMARKS.md#where-the-time-goes-when-receiving).
+- **A handshake in steps.** We choose the configuration after the client hello, also for QUIC, and a certificate can be
+  checked later, which `SSL_set_retry_verify` needs.
+- Fewer changes of our own in `vendor/rustls`.
+
+## Before the first release
+
+- Look at the crypto engine again.
+- Decide about HAProxy with HTTP/3, which needs a change in rustls.
 
 ## Design rules
 
