@@ -18,7 +18,8 @@ include!(concat!(env!("OUT_DIR"), "/unimplemented.rs"));
 /// callers take the result for "there is none" and go on. With OpenSSL 3, an error left behind
 /// would then make `SSL_get_error` report that the next operation on the connection failed.
 pub fn unsupported(name: &'static str) {
-    if name.contains("_get") {
+    const LOOKUPS: &[&str] = &["_get", "_is_", "_has_", "_waiting_for_"];
+    if LOOKUPS.iter().any(|part| name.contains(part)) {
         log::warn!("{name} is not supported");
     } else {
         let _ = Error::not_supported(name).raise();
@@ -80,6 +81,7 @@ mod tests {
         use openssl_sys::{ERR_clear_error, ERR_get_error};
         unsafe { ERR_clear_error() };
         unsupported("SSL_get0_something");
+        unsupported("SSL_ct_is_enabled");
         assert_eq!(unsafe { ERR_get_error() }, 0);
         unsupported("SSL_do_something");
         assert_ne!(unsafe { ERR_get_error() }, 0);

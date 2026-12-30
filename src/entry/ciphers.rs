@@ -230,9 +230,11 @@ entry! {
         const MINBITS: [i32; 6] = [0, 80, 112, 128, 192, 256];
         let minbits = MINBITS[level];
         let negotiated_tls13 = negotiated.map(|id| (u16::from(id) >> 8) == 0x13);
+        // As in OpenSSL, a PSK suite is disabled for a client without a client callback.
+        let psk_client = ssl.psk_client.client.is_some();
         let mut out: Option<CipherStack> = None;
         for cipher in ciphers {
-            if cipher.is_scsv() {
+            if cipher.is_scsv() || (cipher.is_psk() && !psk_client) {
                 continue;
             }
             let version_ok = match negotiated_tls13 {
@@ -463,9 +465,9 @@ entry! {
             return NID_undef;
         };
         match cipher.protocol_id() {
-            0xc02b | 0xc02f | 0x1301 => openssl_sys::NID_aes_128_gcm,
-            0xc02c | 0xc030 | 0x1302 => openssl_sys::NID_aes_256_gcm,
-            0xcca8 | 0xcca9 | 0x1303 => openssl_sys::NID_chacha20_poly1305,
+            0xc02b | 0xc02f | 0x1301 | 0x00a8 => openssl_sys::NID_aes_128_gcm,
+            0xc02c | 0xc030 | 0x1302 | 0x00a9 => openssl_sys::NID_aes_256_gcm,
+            0xcca8 | 0xcca9 | 0x1303 | 0xccab | 0xccac => openssl_sys::NID_chacha20_poly1305,
             _ => NID_undef,
         }
     }
@@ -493,8 +495,10 @@ entry! {
             return ptr::null();
         };
         let nid = match cipher.protocol_id() {
-            0xc02c | 0xc030 | 0x1302 => openssl_sys::NID_sha384,
-            0xc02b | 0xc02f | 0xcca8 | 0xcca9 | 0x1301 | 0x1303 => openssl_sys::NID_sha256,
+            0xc02c | 0xc030 | 0x1302 | 0x00a9 => openssl_sys::NID_sha384,
+            0xc02b | 0xc02f | 0xcca8 | 0xcca9 | 0x1301 | 0x1303 | 0x00a8 | 0xccab | 0xccac => {
+                openssl_sys::NID_sha256
+            }
             0x00ff | 0x5600 => openssl_sys::NID_md5,
             _ => return ptr::null(),
         };

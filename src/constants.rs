@@ -182,3 +182,6 @@ pub(super) const NID_AUTH_RSA: c_int = 1046;
 
 pub(super) const NID_KX_ANY: c_int = 1063;
 pub(super) const NID_KX_ECDHE: c_int = 1038;
+pub(super) const NID_KX_ECDHE_PSK: c_int = 1040;
+pub(super) const NID_KX_PSK: c_int = 1043;
+pub(super) const NID_AUTH_PSK: c_int = 1048;

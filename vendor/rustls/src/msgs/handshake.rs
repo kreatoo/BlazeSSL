@@ -1897,6 +1897,7 @@ impl<'a> CertificatePayloadTls13<'a> {
 /// Describes supported key exchange mechanisms.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
+#[allow(non_camel_case_types)]
 pub enum KeyExchangeAlgorithm {
     /// Diffie-Hellman Key exchange (with only known parameters as defined in [RFC 7919]).
     ///
@@ -1904,6 +1905,10 @@ pub enum KeyExchangeAlgorithm {
     DHE,
     /// Key exchange performed via elliptic curve Diffie-Hellman.
     ECDHE,
+    /// A TLS1.2 pre-shared key, without a key exchange (RFC 4279).
+    PSK,
+    /// A TLS1.2 pre-shared key, with an ECDHE key exchange (RFC 5489).
+    ECDHE_PSK,
 }
 
 pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
@@ -1950,14 +1955,18 @@ pub(crate) trait KxDecode<'a>: fmt::Debug + Sized {
 pub(crate) enum ClientKeyExchangeParams {
     Ecdh(ClientEcdhParams),
     Dh(ClientDhParams),
+    Psk(PskIdentityPayload),
+    EcdhePsk(PskIdentityPayload, ClientEcdhParams),
 }
 
 #[cfg(feature = "tls12")]
 impl ClientKeyExchangeParams {
+    /// The public key of the key exchange. A PSK without one has none.
     pub(crate) fn pub_key(&self) -> &[u8] {
         match self {
-            Self::Ecdh(ecdh) => &ecdh.public.0,
+            Self::Ecdh(ecdh) | Self::EcdhePsk(_, ecdh) => &ecdh.public.0,
             Self::Dh(dh) => &dh.public.0,
+            Self::Psk(_) => &[],
         }
     }
 
@@ -1965,6 +1974,11 @@ impl ClientKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.encode(buf),
             Self::Dh(dh) => dh.encode(buf),
+            Self::Psk(identity) => identity.encode(buf),
+            Self::EcdhePsk(identity, ecdh) => {
+                identity.encode(buf);
+                ecdh.encode(buf);
+            }
         }
     }
 }
@@ -1976,6 +1990,38 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ClientEcdhParams::read(r)?),
             DHE => Self::Dh(ClientDhParams::read(r)?),
+            PSK => Self::Psk(PskIdentityPayload::read(r)?),
+            ECDHE_PSK => Self::EcdhePsk(
+                PskIdentityPayload::read(r)?,
+                ClientEcdhParams::read(r)?,
+            ),
+        })
+    }
+}
+
+/// RFC4279: `opaque psk_identity<0..2^16-1>;`, which a `ClientKeyExchange` carries, or
+/// `opaque psk_identity_hint<0..2^16-1>;`, which a `ServerKeyExchange` carries.
+#[derive(Debug)]
+pub(crate) struct PskIdentityPayload {
+    pub(crate) identity: PayloadU16,
+}
+
+impl PskIdentityPayload {
+    pub(crate) fn new(identity: Vec<u8>) -> Self {
+        Self {
+            identity: PayloadU16::new(identity),
+        }
+    }
+}
+
+impl Codec<'_> for PskIdentityPayload {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.identity.encode(bytes);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
+        Ok(Self {
+            identity: PayloadU16::read(r)?,
         })
     }
 }
@@ -2108,6 +2154,8 @@ impl Codec<'_> for ServerDhParams {
 pub(crate) enum ServerKeyExchangeParams {
     Ecdh(ServerEcdhParams),
     Dh(ServerDhParams),
+    Psk(PskIdentityPayload),
+    EcdhePsk(PskIdentityPayload, ServerEcdhParams),
 }
 
 impl ServerKeyExchangeParams {
@@ -2115,15 +2163,17 @@ impl ServerKeyExchangeParams {
     pub(crate) fn new(kx: &dyn ActiveKeyExchange) -> Self {
         match kx.group().key_exchange_algorithm() {
             KeyExchangeAlgorithm::DHE => Self::Dh(ServerDhParams::new(kx)),
-            KeyExchangeAlgorithm::ECDHE => Self::Ecdh(ServerEcdhParams::new(kx)),
+            // Only the ECDHE and DHE groups exist, so the other algorithms are not made here.
+            _ => Self::Ecdh(ServerEcdhParams::new(kx)),
         }
     }
 
     #[cfg(feature = "tls12")]
     pub(crate) fn pub_key(&self) -> &[u8] {
         match self {
-            Self::Ecdh(ecdh) => &ecdh.public.0,
+            Self::Ecdh(ecdh) | Self::EcdhePsk(_, ecdh) => &ecdh.public.0,
             Self::Dh(dh) => &dh.dh_Ys.0,
+            Self::Psk(_) => &[],
         }
     }
 
@@ -2131,6 +2181,11 @@ impl ServerKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.encode(buf),
             Self::Dh(dh) => dh.encode(buf),
+            Self::Psk(hint) => hint.encode(buf),
+            Self::EcdhePsk(hint, ecdh) => {
+                hint.encode(buf);
+                ecdh.encode(buf);
+            }
         }
     }
 }
@@ -2142,6 +2197,11 @@ impl KxDecode<'_> for ServerKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ServerEcdhParams::read(r)?),
             DHE => Self::Dh(ServerDhParams::read(r)?),
+            PSK => Self::Psk(PskIdentityPayload::read(r)?),
+            ECDHE_PSK => Self::EcdhePsk(
+                PskIdentityPayload::read(r)?,
+                ServerEcdhParams::read(r)?,
+            ),
         })
     }
 }
@@ -2149,13 +2209,16 @@ impl KxDecode<'_> for ServerKeyExchangeParams {
 #[derive(Debug)]
 pub(crate) struct ServerKeyExchange {
     pub(crate) params: ServerKeyExchangeParams,
-    pub(crate) dss: DigitallySignedStruct,
+    /// The signature, which the PSK suites do not have.
+    pub(crate) dss: Option<DigitallySignedStruct>,
 }
 
 impl ServerKeyExchange {
     pub(crate) fn encode(&self, buf: &mut Vec<u8>) {
         self.params.encode(buf);
-        self.dss.encode(buf);
+        if let Some(dss) = &self.dss {
+            dss.encode(buf);
+        }
     }
 }
 
@@ -2192,10 +2255,12 @@ impl ServerKeyExchangePayload {
         if let Self::Unknown(unk) = self {
             let mut rd = Reader::init(unk.bytes());
 
-            let result = ServerKeyExchange {
-                params: ServerKeyExchangeParams::decode(&mut rd, kxa).ok()?,
-                dss: DigitallySignedStruct::read(&mut rd).ok()?,
+            let params = ServerKeyExchangeParams::decode(&mut rd, kxa).ok()?;
+            let dss = match kxa {
+                KeyExchangeAlgorithm::PSK | KeyExchangeAlgorithm::ECDHE_PSK => None,
+                _ => Some(DigitallySignedStruct::read(&mut rd).ok()?),
             };
+            let result = ServerKeyExchange { params, dss };
 
             if !rd.any_left() {
                 return Some(result);

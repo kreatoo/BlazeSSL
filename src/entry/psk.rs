@@ -1,7 +1,8 @@
-//! The pre-shared key functions of OpenSSL. The keys are used for TLS 1.3 only, by `crate::psk`.
+//! The pre-shared key functions of OpenSSL. The keys are used by `crate::psk`: for TLS 1.3 with
+//! external keys, and for TLS 1.2 with the PSK cipher suites.
 //!
-//! A connection that ends up with TLS 1.2 does not use them. The identity and hint getters return
-//! NULL, as OpenSSL does for TLS 1.3, which never sends an identity or a hint.
+//! The identity and hint getters give what the handshake of a TLS 1.2 PSK received. For TLS 1.3,
+//! and for any other connection, they give NULL, as OpenSSL does.
 
 use core::ffi::{c_char, c_int, c_uchar, c_uint};
 use core::ptr;
@@ -164,14 +165,22 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_get_psk_identity_hint(_ssl: *const SSL) -> *const c_char {
-        ptr::null()
+    pub fn _SSL_get_psk_identity_hint(ssl: *const SSL) -> *const c_char {
+        let Some(ssl) = clone_arc(ssl) else {
+            return ptr::null();
+        };
+        let mut ssl = ssl.get_mut();
+        ssl.psk_text_pointer(true)
     }
 }
 
 entry! {
-    pub fn _SSL_get_psk_identity(_ssl: *const SSL) -> *const c_char {
-        ptr::null()
+    pub fn _SSL_get_psk_identity(ssl: *const SSL) -> *const c_char {
+        let Some(ssl) = clone_arc(ssl) else {
+            return ptr::null();
+        };
+        let mut ssl = ssl.get_mut();
+        ssl.psk_text_pointer(false)
     }
 }
 

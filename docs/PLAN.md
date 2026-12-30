@@ -78,7 +78,7 @@ where security bugs appear. The counts are packages that call the functions, in 
 | 1 | Key logging | 33 | 35 | 2 | rustls's `KeyLog` |
 | 1 | Export of keying material | 23 | 31 | 2 | rustls's exporter |
 | 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`. Works in nginx, curl and libngtcp2, not yet in HAProxy |
-| 3 | External pre-shared keys, TLS 1.3 | 27 | 21 | 3 | A patched rustls, see [vendor/README.md](../vendor/README.md). TLS 1.2 PSK suites are not done |
+| 3 | External pre-shared keys, TLS 1.2 and 1.3 | 27 | 21 | 3 | A patched rustls, see [vendor/README.md](../vendor/README.md). The TLS 1.3 part is done |
 | 4 | DTLS 1.2 and 1.3 | 21 | 23 | 5 | [dimpl](https://github.com/algesten/dimpl) |
 | - | OpenSSL's own QUIC connections | 2 | 1 | Not planned | `quinn-proto` could do it |
 | - | SRP | 6 | 2 | Not planned | |
@@ -91,9 +91,10 @@ where security bugs appear. The counts are packages that call the functions, in 
   `vendor/rustls` and used by `SSL_set_psk_*_callback`, `SSL_set_psk_use_session_callback`,
   `SSL_set_psk_find_session_callback`, `SSL_SESSION_set1_master_key` and their `SSL_CTX_` versions. rustls has an open
   request (rustls/rustls#174) and an open pull request (rustls/rustls#3490). Carrying the patch means updating it with
-  every rustls release. TLS 1.2 PSK suites are separate work, and rustls has none. A connection that ends up with TLS 1.2
-  does not use a PSK and needs a certificate, also on a server that has a PSK callback. Before starting on TLS 1.2, look
-  again at what rustls has merged.
+  every rustls release. TLS 1.2 PSK suites (RFC 4279, RFC 5487, RFC 5489) are in the same patch: `TLS_PSK_WITH_AES_128_GCM_SHA256`,
+  `TLS_PSK_WITH_AES_256_GCM_SHA384`, `TLS_PSK_WITH_CHACHA20_POLY1305_SHA256` and `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`.
+  They use the same callbacks, and they are offered only with one. A TLS 1.2 PSK connection has no certificate and no
+  session resumption.
 - **DTLS.** dimpl is made for WebRTC: no RSA certificates, no session resumption, and it leaves certificate checks to us.
   RSA at least has to be added, upstream if they want it.
 - **OpenSSL's own QUIC connections** need about 40 functions for hardly any programs.
@@ -135,7 +136,7 @@ last version with 0.23. The aim is to receive at least as fast as OpenSSL.
 These fail cleanly instead of working, until [filled in](#filling-the-gaps-in-rustls):
 
 - TLS 1.0 and 1.1, CBC and static-RSA cipher suites, renegotiation, custom extensions (refused by design)
-- DTLS, SRP, pre-shared keys in TLS 1.2 (and 0-RTT with them), post-handshake client authentication, early data (0-RTT)
+- DTLS, SRP, the PSK suites of TLS 1.2 other than the four above (and 0-RTT with PSKs), post-handshake client authentication, early data (0-RTT)
 - Server-side Encrypted Client Hello (on the rustls roadmap)
 - OpenSSL's own QUIC connection API
 
@@ -150,8 +151,10 @@ Smaller differences in sessions:
   a session that the application gave one with `SSL_SESSION_set1_master_key`. For others the length is 0, and the printed
   key is empty.
 - With an external PSK, `SSL_get_session` returns the session of the handshake, not the session that held the key, as
-  OpenSSL does. `SSL_get_psk_identity` and `SSL_get_psk_identity_hint` return NULL, which is what OpenSSL returns for
-  TLS 1.3. A ticket offered with a PSK is not counted as used.
+  OpenSSL does. For TLS 1.3, `SSL_get_psk_identity` and `SSL_get_psk_identity_hint` return NULL, as OpenSSL does. A
+  ticket offered with a PSK is not counted as used.
+- A TLS 1.2 PSK connection does not resume, and makes no session that can be resumed: the server sends no session ID and
+  no ticket, and the client keeps none. OpenSSL makes a session object for it.
 - A client does not offer an external PSK whose hash fits none of its cipher suites. OpenSSL offers it, but no server
   can choose it. A session without a master key is refused as an external PSK, where OpenSSL uses the empty key.
 - A server's encoded session has our own format, not OpenSSL's.

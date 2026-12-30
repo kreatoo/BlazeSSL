@@ -124,18 +124,22 @@ struct SuiteRules {
 fn suite_rules(cipher: &SslCipher) -> Option<SuiteRules> {
     let id = cipher.protocol_id();
     let gcm = if CASE_INSENSITIVE { 0 } else { SSL_FIPS };
-    let (auth, enc, algo_strength, strength_bits) = match id {
-        0xc02b => (SSL_aECDSA, SSL_AES128GCM, SSL_HIGH | gcm, 128),
-        0xc02c => (SSL_aECDSA, SSL_AES256GCM, SSL_HIGH | gcm, 256),
-        0xcca9 => (SSL_aECDSA, SSL_CHACHA20, SSL_HIGH, 256),
-        0xc02f => (SSL_aRSA, SSL_AES128GCM, SSL_HIGH | gcm, 128),
-        0xc030 => (SSL_aRSA, SSL_AES256GCM, SSL_HIGH | gcm, 256),
-        0xcca8 => (SSL_aRSA, SSL_CHACHA20, SSL_HIGH, 256),
+    let (mkey, auth, enc, algo_strength, strength_bits) = match id {
+        0xc02b => (SSL_kECDHE, SSL_aECDSA, SSL_AES128GCM, SSL_HIGH | gcm, 128),
+        0xc02c => (SSL_kECDHE, SSL_aECDSA, SSL_AES256GCM, SSL_HIGH | gcm, 256),
+        0xcca9 => (SSL_kECDHE, SSL_aECDSA, SSL_CHACHA20, SSL_HIGH, 256),
+        0xc02f => (SSL_kECDHE, SSL_aRSA, SSL_AES128GCM, SSL_HIGH | gcm, 128),
+        0xc030 => (SSL_kECDHE, SSL_aRSA, SSL_AES256GCM, SSL_HIGH | gcm, 256),
+        0xcca8 => (SSL_kECDHE, SSL_aRSA, SSL_CHACHA20, SSL_HIGH, 256),
+        0x00a8 => (SSL_kPSK, SSL_aPSK, SSL_AES128GCM, SSL_HIGH | gcm, 128),
+        0x00a9 => (SSL_kPSK, SSL_aPSK, SSL_AES256GCM, SSL_HIGH | gcm, 256),
+        0xccab => (SSL_kPSK, SSL_aPSK, SSL_CHACHA20, SSL_HIGH, 256),
+        0xccac => (SSL_kECDHEPSK, SSL_aPSK, SSL_CHACHA20, SSL_HIGH, 256),
         _ => return None,
     };
     Some(SuiteRules {
         id: cipher.openssl_id(),
-        mkey: SSL_kECDHE,
+        mkey,
         auth,
         enc,
         mac: SSL_AEAD,
@@ -393,10 +397,12 @@ impl CipherConfig {
         self.stack.raw()
     }
 
-    pub(crate) fn rustls_suites(&self) -> Vec<rustls::SupportedCipherSuite> {
+    /// The suites that rustls gets, in order. The PSK suites are only among them if `psk` is set.
+    pub(crate) fn rustls_suites(&self, psk: bool) -> Vec<rustls::SupportedCipherSuite> {
         self.tls13
             .iter()
             .chain(self.tls12.iter())
+            .filter(|cipher| psk || !cipher.is_psk())
             .filter_map(|cipher| cipher.rustls_suite())
             .collect()
     }
@@ -968,7 +974,11 @@ mod tests {
                 "ECDHE-ECDSA-CHACHA20-POLY1305",
                 "ECDHE-RSA-CHACHA20-POLY1305",
                 "ECDHE-ECDSA-AES128-GCM-SHA256",
-                "ECDHE-RSA-AES128-GCM-SHA256"
+                "ECDHE-RSA-AES128-GCM-SHA256",
+                "ECDHE-PSK-CHACHA20-POLY1305",
+                "PSK-AES256-GCM-SHA384",
+                "PSK-CHACHA20-POLY1305",
+                "PSK-AES128-GCM-SHA256"
             ]
         );
     }
@@ -980,15 +990,18 @@ mod tests {
             [
                 "ECDHE-ECDSA-AES128-GCM-SHA256",
                 "ECDHE-RSA-AES128-GCM-SHA256",
+                "PSK-AES128-GCM-SHA256",
                 "ECDHE-ECDSA-AES256-GCM-SHA384",
-                "ECDHE-RSA-AES256-GCM-SHA384"
+                "ECDHE-RSA-AES256-GCM-SHA384",
+                "PSK-AES256-GCM-SHA384"
             ]
         );
         assert_eq!(
             parse_names("AES256:+AES128"),
             [
                 "ECDHE-ECDSA-AES256-GCM-SHA384",
-                "ECDHE-RSA-AES256-GCM-SHA384"
+                "ECDHE-RSA-AES256-GCM-SHA384",
+                "PSK-AES256-GCM-SHA384"
             ]
         );
         assert_eq!(
@@ -998,15 +1011,20 @@ mod tests {
                 "ECDHE-RSA-AES256-GCM-SHA384",
                 "ECDHE-ECDSA-CHACHA20-POLY1305",
                 "ECDHE-RSA-CHACHA20-POLY1305",
+                "ECDHE-PSK-CHACHA20-POLY1305",
+                "PSK-AES256-GCM-SHA384",
+                "PSK-CHACHA20-POLY1305",
                 "ECDHE-ECDSA-AES128-GCM-SHA256",
-                "ECDHE-RSA-AES128-GCM-SHA256"
+                "ECDHE-RSA-AES128-GCM-SHA256",
+                "PSK-AES128-GCM-SHA256"
             ]
         );
         assert_eq!(
             parse_names("AES128:AES256:-AES128"),
             [
                 "ECDHE-ECDSA-AES256-GCM-SHA384",
-                "ECDHE-RSA-AES256-GCM-SHA384"
+                "ECDHE-RSA-AES256-GCM-SHA384",
+                "PSK-AES256-GCM-SHA384"
             ]
         );
         assert_eq!(
@@ -1015,7 +1033,9 @@ mod tests {
                 "ECDHE-ECDSA-AES256-GCM-SHA384",
                 "ECDHE-RSA-AES256-GCM-SHA384",
                 "ECDHE-ECDSA-AES128-GCM-SHA256",
-                "ECDHE-RSA-AES128-GCM-SHA256"
+                "ECDHE-RSA-AES128-GCM-SHA256",
+                "PSK-AES256-GCM-SHA384",
+                "PSK-AES128-GCM-SHA256"
             ]
         );
         assert_eq!(
@@ -1023,8 +1043,10 @@ mod tests {
             [
                 "ECDHE-ECDSA-AES256-GCM-SHA384",
                 "ECDHE-RSA-AES256-GCM-SHA384",
+                "PSK-AES256-GCM-SHA384",
                 "ECDHE-ECDSA-AES128-GCM-SHA256",
-                "ECDHE-RSA-AES128-GCM-SHA256"
+                "ECDHE-RSA-AES128-GCM-SHA256",
+                "PSK-AES128-GCM-SHA256"
             ]
         );
     }
@@ -1048,7 +1070,19 @@ mod tests {
                 "ECDHE-ECDSA-AES256-GCM-SHA384",
                 "ECDHE-RSA-AES256-GCM-SHA384",
                 "ECDHE-ECDSA-CHACHA20-POLY1305",
-                "ECDHE-RSA-CHACHA20-POLY1305"
+                "ECDHE-RSA-CHACHA20-POLY1305",
+                "ECDHE-PSK-CHACHA20-POLY1305",
+                "PSK-AES256-GCM-SHA384",
+                "PSK-CHACHA20-POLY1305"
+            ]
+        );
+        assert_eq!(
+            parse_names("PSK"),
+            [
+                "ECDHE-PSK-CHACHA20-POLY1305",
+                "PSK-AES256-GCM-SHA384",
+                "PSK-CHACHA20-POLY1305",
+                "PSK-AES128-GCM-SHA256"
             ]
         );
         assert!(parse_names("SHA256").is_empty());

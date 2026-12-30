@@ -152,8 +152,22 @@ impl SupportedCipherSuite {
     pub(crate) fn key_exchange_algorithms(&self) -> &[KeyExchangeAlgorithm] {
         match self {
             #[cfg(feature = "tls12")]
-            Self::Tls12(tls12) => core::slice::from_ref(&tls12.kx),
+            Self::Tls12(tls12) => match tls12.kx {
+                // A plain PSK needs no key exchange group, so it needs none of the provider's.
+                KeyExchangeAlgorithm::PSK => &[],
+                KeyExchangeAlgorithm::ECDHE_PSK => &[KeyExchangeAlgorithm::ECDHE],
+                _ => core::slice::from_ref(&tls12.kx),
+            },
             Self::Tls13(_) => ALL_KEY_EXCHANGE_ALGORITHMS,
+        }
+    }
+
+    /// Whether this is a TLS1.2 cipher suite with a pre-shared key, which needs no certificate.
+    pub(crate) fn is_tls12_psk(&self) -> bool {
+        match self {
+            #[cfg(feature = "tls12")]
+            Self::Tls12(tls12) => tls12.is_psk(),
+            Self::Tls13(_) => false,
         }
     }
 
@@ -161,10 +175,15 @@ impl SupportedCipherSuite {
     ///
     /// TLS 1.3 cipher suites support all key exchange types, but TLS 1.2 suites
     /// support only one.
-    pub(crate) fn usable_for_kx_algorithm(&self, _kxa: KeyExchangeAlgorithm) -> bool {
+    pub(crate) fn usable_for_kx_algorithm(&self, kxa: KeyExchangeAlgorithm) -> bool {
         match self {
             #[cfg(feature = "tls12")]
-            Self::Tls12(tls12) => tls12.kx == _kxa,
+            Self::Tls12(tls12) => match tls12.kx {
+                // The ECDHE part of an ECDHE_PSK suite is an ECDHE key exchange.
+                KeyExchangeAlgorithm::ECDHE_PSK => kxa == KeyExchangeAlgorithm::ECDHE,
+                KeyExchangeAlgorithm::PSK => false,
+                kx => kx == kxa,
+            },
             Self::Tls13(_) => true,
         }
     }

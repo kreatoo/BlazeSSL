@@ -264,10 +264,10 @@ mod tests {
             payload: MessagePayload::handshake(HandshakeMessagePayload(
                 HandshakePayload::ServerKeyExchange(ServerKeyExchangePayload::Known(
                     ServerKeyExchange {
-                        dss: DigitallySignedStruct::new(
+                        dss: Some(DigitallySignedStruct::new(
                             SignatureScheme::ECDSA_SHA1_Legacy,
                             b"also does not matter".to_vec(),
-                        ),
+                        )),
                         params: ServerKeyExchangeParams::Ecdh(ServerEcdhParams {
                             curve_params: EcParameters {
                                 curve_type: ECCurveType::NamedCurve,

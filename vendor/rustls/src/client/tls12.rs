@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use pki_types::ServerName;
 pub(super) use server_hello::CompleteServerHelloHandling;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use super::client_conn::ClientConnectionData;
 use super::hs::ClientContext;
@@ -26,7 +27,8 @@ use crate::msgs::ccs::ChangeCipherSpecPayload;
 use crate::msgs::handshake::{
     CertificateChain, ClientDhParams, ClientEcdhParams, ClientKeyExchangeParams,
     HandshakeMessagePayload, HandshakePayload, NewSessionTicketPayload,
-    NewSessionTicketPayloadTls13, ServerKeyExchangeParams, SessionId,
+    NewSessionTicketPayloadTls13, PskIdentityPayload, ServerEcdhParams, ServerKeyExchangeParams,
+    SessionId,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -35,6 +37,7 @@ use crate::suites::{PartiallyExtractedSecrets, SupportedCipherSuite};
 use crate::sync::Arc;
 use crate::tls12::{self, ConnectionSecrets, Tls12CipherSuite};
 use crate::verify::{self, DigitallySignedStruct};
+use crate::version::TLS12;
 
 mod server_hello {
     use super::*;
@@ -146,6 +149,11 @@ mod server_hello {
                         return Err(PeerMisbehaved::ResumptionOfferedWithVariedCipherSuite.into());
                     }
 
+                    // A PSK session is never stored, so a PSK suite is never resumed.
+                    if suite.is_psk() {
+                        return Err(PeerMisbehaved::ResumptionOfferedWithVariedCipherSuite.into());
+                    }
+
                     // And about EMS support?
                     if resuming.extended_ms() != using_ems {
                         return Err(PeerMisbehaved::ResumptionOfferedWithVariedEms.into());
@@ -205,6 +213,18 @@ mod server_hello {
             }
 
             cx.common.handshake_kind = Some(HandshakeKind::Full);
+            if suite.is_psk() {
+                return Ok(Box::new(ExpectPskServerKx {
+                    config,
+                    session_id: server_hello.session_id,
+                    server_name,
+                    randoms: self.randoms,
+                    using_ems,
+                    transcript: self.transcript,
+                    suite,
+                    must_issue_new_ticket,
+                }));
+            }
             Ok(Box::new(ExpectCertificate {
                 config,
                 resuming_session: None,
@@ -487,6 +507,7 @@ impl State<ClientConnectionData> for ExpectServerKx<'_> {
                 ServerKeyExchangeParams::Dh(dhe) => {
                     debug!("DHE params are p = {:?}, g = {:?}", dhe.dh_p, dhe.dh_g)
                 }
+                ServerKeyExchangeParams::Psk(_) | ServerKeyExchangeParams::EcdhePsk(..) => {}
             }
         }
 
@@ -539,20 +560,11 @@ fn emit_certificate(
 
 fn emit_client_kx(
     transcript: &mut HandshakeHash,
-    kxa: KeyExchangeAlgorithm,
+    params: ClientKeyExchangeParams,
     common: &mut CommonState,
-    pub_key: &[u8],
 ) {
     let mut buf = Vec::new();
-    match kxa {
-        KeyExchangeAlgorithm::ECDHE => ClientKeyExchangeParams::Ecdh(ClientEcdhParams {
-            public: PayloadU8::new(pub_key.to_vec()),
-        }),
-        KeyExchangeAlgorithm::DHE => ClientKeyExchangeParams::Dh(ClientDhParams {
-            public: PayloadU16::new(pub_key.to_vec()),
-        }),
-    }
-    .encode(&mut buf);
+    params.encode(&mut buf);
     let pubkey = Payload::new(buf);
 
     let ckx = Message {
@@ -622,15 +634,347 @@ fn emit_finished(
 
 struct ServerKxDetails {
     kx_params: Vec<u8>,
-    kx_sig: DigitallySignedStruct,
+    /// Absent for the PSK suites, whose key exchange is not signed.
+    kx_sig: Option<DigitallySignedStruct>,
 }
 
 impl ServerKxDetails {
-    fn new(params: Vec<u8>, sig: DigitallySignedStruct) -> Self {
+    fn new(params: Vec<u8>, sig: Option<DigitallySignedStruct>) -> Self {
         Self {
             kx_params: params,
             kx_sig: sig,
         }
+    }
+}
+
+// --- The server's key exchange of a PSK suite, which has no certificate. Plain PSK sends one only
+// with a hint, and ECDHE_PSK always sends one. ---
+struct ExpectPskServerKx {
+    config: Arc<ClientConfig>,
+    session_id: SessionId,
+    server_name: ServerName<'static>,
+    randoms: ConnectionRandoms,
+    using_ems: bool,
+    transcript: HandshakeHash,
+    suite: &'static Tls12CipherSuite,
+    must_issue_new_ticket: bool,
+}
+
+impl State<ClientConnectionData> for ExpectPskServerKx {
+    fn handle<'m>(
+        mut self: Box<Self>,
+        cx: &mut ClientContext<'_>,
+        m: Message<'m>,
+    ) -> hs::NextStateOrError<'m>
+    where
+        Self: 'm,
+    {
+        match m.payload {
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::ServerKeyExchange(..)),
+                ..
+            } => {}
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::ServerHelloDone),
+                ..
+            } => {
+                return Box::new(ExpectPskServerDone {
+                    config: self.config,
+                    session_id: self.session_id,
+                    server_name: self.server_name,
+                    randoms: self.randoms,
+                    using_ems: self.using_ems,
+                    transcript: self.transcript,
+                    suite: self.suite,
+                    must_issue_new_ticket: self.must_issue_new_ticket,
+                    hint: None,
+                    server_ecdh: None,
+                })
+                .handle(cx, m);
+            }
+            payload => {
+                return Err(inappropriate_handshake_message(
+                    &payload,
+                    &[ContentType::Handshake],
+                    &[
+                        HandshakeType::ServerKeyExchange,
+                        HandshakeType::ServerHelloDone,
+                    ],
+                ));
+            }
+        }
+
+        let opaque_kx = require_handshake_msg!(
+            m,
+            HandshakeType::ServerKeyExchange,
+            HandshakePayload::ServerKeyExchange
+        )?;
+        self.transcript.add_message(&m);
+
+        let kx = opaque_kx
+            .unwrap_given_kxa(self.suite.kx)
+            .ok_or_else(|| {
+                cx.common.send_fatal_alert(
+                    AlertDescription::DecodeError,
+                    InvalidMessage::MissingKeyExchange,
+                )
+            })?;
+
+        let (hint, server_ecdh) = match kx.params {
+            ServerKeyExchangeParams::Psk(hint) => (hint, None),
+            ServerKeyExchangeParams::EcdhePsk(hint, ecdh) => (hint, Some(ecdh)),
+            _ => {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::InternalError,
+                    Error::General("key exchange does not match the cipher suite".to_owned()),
+                ));
+            }
+        };
+
+        // As in OpenSSL, an empty hint is no hint, and a hint longer than a PSK identity is refused.
+        let hint = hint.identity.0;
+        if hint.len() > tls12::PSK_MAX_IDENTITY_LEN {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::HandshakeFailure,
+                Error::General("PSK identity hint is too long".to_owned()),
+            ));
+        }
+
+        Ok(Box::new(ExpectPskServerDone {
+            config: self.config,
+            session_id: self.session_id,
+            server_name: self.server_name,
+            randoms: self.randoms,
+            using_ems: self.using_ems,
+            transcript: self.transcript,
+            suite: self.suite,
+            must_issue_new_ticket: self.must_issue_new_ticket,
+            hint: Some(hint).filter(|hint| !hint.is_empty()),
+            server_ecdh,
+        }))
+    }
+
+    fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
+        self
+    }
+}
+
+// --- The ServerHelloDone of a PSK suite: the client key exchange, with the PSK's identity ---
+struct ExpectPskServerDone {
+    config: Arc<ClientConfig>,
+    session_id: SessionId,
+    server_name: ServerName<'static>,
+    randoms: ConnectionRandoms,
+    using_ems: bool,
+    transcript: HandshakeHash,
+    suite: &'static Tls12CipherSuite,
+    must_issue_new_ticket: bool,
+    /// The PSK hint that the server sent, if it sent a non-empty one.
+    hint: Option<Vec<u8>>,
+    /// The server's ECDHE parameters, which an ECDHE_PSK suite always sends.
+    server_ecdh: Option<ServerEcdhParams>,
+}
+
+impl State<ClientConnectionData> for ExpectPskServerDone {
+    fn handle<'m>(
+        self: Box<Self>,
+        cx: &mut ClientContext<'_>,
+        m: Message<'m>,
+    ) -> hs::NextStateOrError<'m>
+    where
+        Self: 'm,
+    {
+        match m.payload {
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::ServerHelloDone),
+                ..
+            } => {}
+            payload => {
+                return Err(inappropriate_handshake_message(
+                    &payload,
+                    &[ContentType::Handshake],
+                    &[HandshakeType::ServerHelloDone],
+                ));
+            }
+        }
+
+        let mut st = *self;
+        st.transcript.add_message(&m);
+
+        cx.common.check_aligned_handshake()?;
+
+        // The PSK suite must be one that we offered, and the application must offer PSKs for it.
+        // The PSK authenticates the server, so no certificate is verified on this path.
+        let suite = st.suite;
+        let offerer = match st.config.external_psk.clone() {
+            Some(offerer) if suite.is_psk() && offerer.offers_tls12() => offerer,
+            _ => {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    Error::General("no PSK for this server".to_owned()),
+                ));
+            }
+        };
+
+        let ecdhe = match (st.server_ecdh.take(), suite.kx) {
+            (Some(ecdh), _) => {
+                let skxg = st
+                    .config
+                    .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2)
+                    .ok_or_else(|| {
+                        cx.common.send_fatal_alert(
+                            AlertDescription::IllegalParameter,
+                            PeerMisbehaved::SelectedUnofferedKxGroup,
+                        )
+                    })?;
+                cx.common.kx_state = KxState::Start(skxg);
+                Some((skxg.start()?, ecdh.public.0))
+            }
+            (None, KeyExchangeAlgorithm::ECDHE_PSK) => {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::DecodeError,
+                    InvalidMessage::MissingKeyExchange,
+                ));
+            }
+            (None, _) => None,
+        };
+
+        let psk = match offerer.tls12_psk(st.hint.as_deref()) {
+            Ok(Some(psk)) => psk,
+            Ok(None) => {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    Error::General("no PSK for this server".to_owned()),
+                ));
+            }
+            Err(_) => {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::InternalError,
+                    Error::General("external PSK callback failed".to_owned()),
+                ));
+            }
+        };
+
+        // As in OpenSSL: a PSK without a secret is no PSK, and the identity and the secret have limits.
+        if psk.identity().len() > tls12::PSK_MAX_IDENTITY_LEN {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("PSK identity is too long".to_owned()),
+            ));
+        }
+        if psk.secret().is_empty() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::HandshakeFailure,
+                Error::General("no PSK for this server".to_owned()),
+            ));
+        }
+        if psk.secret().len() > tls12::PSK_MAX_PSK_LEN {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::HandshakeFailure,
+                Error::General("PSK is too long".to_owned()),
+            ));
+        }
+
+        // The ClientKeyExchange carries the identity, and the ECDHE public key for ECDHE_PSK.
+        let identity = PskIdentityPayload::new(psk.identity().to_vec());
+        let client_kx_params = match &ecdhe {
+            Some((kx, _)) => ClientKeyExchangeParams::EcdhePsk(
+                identity,
+                ClientEcdhParams {
+                    public: PayloadU8::new(kx.pub_key().to_vec()),
+                },
+            ),
+            None => ClientKeyExchangeParams::Psk(identity),
+        };
+        let mut transcript = st.transcript;
+        emit_client_kx(&mut transcript, client_kx_params, cx.common);
+        // Note: EMS handshake hash only runs up to ClientKeyExchange.
+        let ems_seed = st
+            .using_ems
+            .then(|| transcript.current_hash());
+
+        // The premaster secret is the ECDHE secret, or as many zeros as the PSK, then the PSK.
+        let other = match ecdhe {
+            Some((kx, server_public)) => {
+                let shared = kx
+                    .complete_for_tls_version(&server_public, &TLS12)
+                    .map_err(|err| {
+                        cx.common
+                            .send_fatal_alert(AlertDescription::IllegalParameter, err)
+                    })?;
+                Zeroizing::new(shared.secret_bytes().to_vec())
+            }
+            None => Zeroizing::new(vec![0u8; psk.secret().len()]),
+        };
+        let premaster = tls12::psk_premaster_secret(&other, psk.secret()).map_err(|err| {
+            cx.common
+                .send_fatal_alert(AlertDescription::InternalError, err)
+        })?;
+        let secrets = ConnectionSecrets::from_premaster_secret(
+            &premaster,
+            ems_seed,
+            st.randoms,
+            suite,
+        );
+        if matches!(cx.common.kx_state, KxState::Start(_)) {
+            cx.common.kx_state.complete();
+        }
+
+        // An alert at this point is sent in plaintext, so the CCS comes after the key exchange.
+        emit_ccs(cx.common);
+
+        st.config.key_log.log(
+            "CLIENT_RANDOM",
+            &secrets.randoms.client,
+            &secrets.master_secret,
+        );
+        cx.common
+            .start_encryption_tls12(&secrets, Side::Client);
+        cx.common
+            .record_layer
+            .start_encrypting();
+        emit_finished(&secrets, &mut transcript, cx.common);
+
+        cx.common.external_psk_used = true;
+        cx.common.psk_identity = Some(psk.identity().to_vec());
+        cx.common.psk_hint = st.hint.take();
+
+        // The PSK authenticates the server, as it does in TLS1.3, so no certificate is verified.
+        let cert_verified = verify::ServerCertVerified::assertion();
+        let sig_verified = verify::HandshakeSignatureValid::assertion();
+
+        if st.must_issue_new_ticket {
+            Ok(Box::new(ExpectNewTicket {
+                config: st.config,
+                secrets,
+                resuming_session: None,
+                session_id: st.session_id,
+                server_name: st.server_name,
+                using_ems: st.using_ems,
+                transcript,
+                resuming: false,
+                cert_verified,
+                sig_verified,
+            }))
+        } else {
+            Ok(Box::new(ExpectCcs {
+                config: st.config,
+                secrets,
+                resuming_session: None,
+                session_id: st.session_id,
+                server_name: st.server_name,
+                using_ems: st.using_ems,
+                transcript,
+                ticket: None,
+                resuming: false,
+                cert_verified,
+                sig_verified,
+            }))
+        }
+    }
+
+    fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
+        self
     }
 }
 
@@ -867,6 +1211,14 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         debug!("Server DNS name is {:?}", st.server_name);
 
         let suite = st.suite;
+        // This path verifies a certificate, which a PSK suite does not have. The PSK path is
+        // `ExpectPskServerDone`.
+        if suite.is_psk() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("PSK suite on the certificate path".to_owned()),
+            ));
+        }
 
         // 1. Verify the cert chain.
         // 2. Verify that the top certificate signed their kx.
@@ -909,7 +1261,12 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         // It's ClientHello.random || ServerHello.random || ServerKeyExchange.params
         let sig_verified = {
             // Check the signature is compatible with the ciphersuite.
-            let sig = &st.server_kx.kx_sig;
+            let Some(sig) = st.server_kx.kx_sig.as_ref() else {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::DecodeError,
+                    InvalidMessage::MissingKeyExchange,
+                ));
+            };
             let Some(sig_alg) = sig.scheme.algorithm() else {
                 return Err(cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,
@@ -973,6 +1330,8 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
                     .find(|kxg| kxg.ffdhe_group() == Some(ffdhe_group))
                     .copied()
             }
+            // Only the PSK suites have these, and they do not reach this path.
+            ServerKeyExchangeParams::Psk(_) | ServerKeyExchangeParams::EcdhePsk(..) => None,
         };
         let Some(skxg) = maybe_skxg else {
             return Err(cx.common.send_fatal_alert(
@@ -985,7 +1344,21 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
 
         // 4b.
         let mut transcript = st.transcript;
-        emit_client_kx(&mut transcript, st.suite.kx, cx.common, kx.pub_key());
+        let client_kx_params = match st.suite.kx {
+            KeyExchangeAlgorithm::ECDHE => ClientKeyExchangeParams::Ecdh(ClientEcdhParams {
+                public: PayloadU8::new(kx.pub_key().to_vec()),
+            }),
+            KeyExchangeAlgorithm::DHE => ClientKeyExchangeParams::Dh(ClientDhParams {
+                public: PayloadU16::new(kx.pub_key().to_vec()),
+            }),
+            KeyExchangeAlgorithm::PSK | KeyExchangeAlgorithm::ECDHE_PSK => {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::InternalError,
+                    Error::General("PSK suite on the certificate path".to_owned()),
+                ));
+            }
+        };
+        emit_client_kx(&mut transcript, client_kx_params, cx.common);
         // Note: EMS handshake hash only runs up to ClientKeyExchange.
         let ems_seed = st
             .using_ems
@@ -1207,6 +1580,11 @@ struct ExpectFinished {
 impl ExpectFinished {
     // -- Waiting for their finished --
     fn save_session(&mut self, cx: &ClientContext<'_>) {
+        // A PSK session is not stored, and a ticket that the peer sent for it is not kept either.
+        if self.secrets.suite().is_psk() {
+            return;
+        }
+
         // Save a ticket.  If we got a new ticket, save that.  Otherwise, save the
         // original ticket again.
         let (mut ticket, lifetime) = match self.ticket.take() {

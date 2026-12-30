@@ -166,6 +166,12 @@ fn psk() {
 
 #[test]
 #[ignore]
+fn psk12() {
+    compare("psk12");
+}
+
+#[test]
+#[ignore]
 fn sigalgs() {
     compare("sigalgs");
 }

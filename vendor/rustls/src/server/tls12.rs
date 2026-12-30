@@ -1,3 +1,4 @@
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec;
@@ -11,10 +12,11 @@ use super::common::ActiveCertifiedKey;
 use super::hs::{self, ServerContext};
 use super::server_conn::{ProducesTickets, ServerConfig, ServerConnectionData};
 use crate::check::inappropriate_message;
-use crate::common_state::{CommonState, HandshakeFlightTls12, HandshakeKind, Side, State};
+use crate::common_state::{CommonState, HandshakeFlightTls12, HandshakeKind, KxState, Side, State};
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
 use crate::crypto::ActiveKeyExchange;
+use crate::psk::FindsExternalPsk;
 use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
 use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHash;
@@ -31,20 +33,22 @@ use crate::msgs::persist;
 use crate::suites::PartiallyExtractedSecrets;
 use crate::sync::Arc;
 use crate::tls12::{self, ConnectionSecrets, Tls12CipherSuite};
+use crate::version::TLS12;
 use crate::{ConnectionTrafficSecrets, verify};
+use zeroize::Zeroizing;
 
 mod client_hello {
     use pki_types::CertificateDer;
 
     use super::*;
     use crate::common_state::KxState;
-    use crate::crypto::SupportedKxGroup;
+    use crate::crypto::{KeyExchangeAlgorithm, SupportedKxGroup};
     use crate::enums::SignatureScheme;
     use crate::msgs::enums::{ClientCertificateType, Compression};
     use crate::msgs::handshake::{
         CertificateRequestPayload, CertificateStatus, ClientHelloPayload, ClientSessionTicket,
-        Random, ServerExtensionsInput, ServerHelloPayload, ServerKeyExchange,
-        ServerKeyExchangeParams, ServerKeyExchangePayload,
+        PskIdentityPayload, Random, ServerEcdhParams, ServerExtensionsInput, ServerHelloPayload,
+        ServerKeyExchange, ServerKeyExchangeParams, ServerKeyExchangePayload,
     };
     use crate::sign;
     use crate::verify::DigitallySignedStruct;
@@ -64,10 +68,10 @@ mod client_hello {
         pub(in crate::server) fn handle_client_hello(
             mut self,
             cx: &mut ServerContext<'_>,
-            server_key: ActiveCertifiedKey<'_>,
+            server_key: Option<ActiveCertifiedKey<'_>>,
             chm: &Message<'_>,
             client_hello: &ClientHelloPayload,
-            selected_kxg: &'static dyn SupportedKxGroup,
+            selected_kxg: Option<&'static dyn SupportedKxGroup>,
             sigschemes_ext: Vec<SignatureScheme>,
             tls13_enabled: bool,
         ) -> hs::NextStateOrError<'static> {
@@ -161,27 +165,57 @@ mod client_hello {
             }
 
             // Now we have chosen a ciphersuite, we can make kx decisions.
+            let psk_suite = self.suite.is_psk();
             let sigschemes = self
                 .suite
                 .resolve_sig_schemes(&sigschemes_ext);
 
-            if sigschemes.is_empty() {
+            // A PSK suite has no signature, so only the others need one.
+            if !psk_suite && sigschemes.is_empty() {
                 return Err(cx.common.send_fatal_alert(
                     AlertDescription::HandshakeFailure,
                     PeerIncompatible::NoSignatureSchemesInCommon,
                 ));
             }
 
-            let mut ocsp_response = server_key.get_ocsp();
+            // A PSK suite sends no CertificateStatus, so it does not acknowledge the OCSP request.
+            let mut ocsp_response = match psk_suite {
+                true => None,
+                false => server_key
+                    .as_ref()
+                    .and_then(|key| key.get_ocsp()),
+            };
 
-            // If we're not offered a ticket or a potential session ID, allocate a session ID.
-            if !self.config.session_storage.can_cache() {
+            // A PSK session is not stored, so it gets no session ID. Other sessions get one as before.
+            if psk_suite || !self.config.session_storage.can_cache() {
                 self.session_id = SessionId::empty();
             } else if self.session_id.is_empty() && !ticket_received {
                 self.session_id = SessionId::random(self.config.provider.secure_random)?;
             }
 
-            cx.common.kx_state = KxState::Start(selected_kxg);
+            // As in OpenSSL, an empty hint is no hint, and a hint longer than a PSK identity is refused.
+            let psk_hint = match psk_suite {
+                true => self
+                    .config
+                    .external_psk
+                    .as_ref()
+                    .and_then(|psk| psk.tls12_hint()),
+                false => None,
+            };
+            if psk_hint
+                .as_ref()
+                .is_some_and(|hint| hint.len() > tls12::PSK_MAX_IDENTITY_LEN)
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::InternalError,
+                    Error::General("PSK identity hint is too long".to_owned()),
+                ));
+            }
+            cx.common.psk_hint = psk_hint
+                .clone()
+                .filter(|hint| !hint.is_empty());
+
+            cx.common.kx_state = selected_kxg.map_or(KxState::None, KxState::Start);
             cx.common.handshake_kind = Some(HandshakeKind::Full);
 
             let mut flight = HandshakeFlightTls12::new(&mut self.transcript);
@@ -199,18 +233,35 @@ mod client_hello {
                 &self.randoms,
                 self.extra_exts,
             )?;
-            emit_certificate(&mut flight, server_key.get_cert());
-            if let Some(ocsp_response) = ocsp_response {
-                emit_cert_status(&mut flight, ocsp_response);
-            }
-            let server_kx = emit_server_kx(
-                &mut flight,
-                sigschemes,
-                selected_kxg,
-                server_key.get_key(),
-                &self.randoms,
-            )?;
-            let doing_client_auth = emit_certificate_req(&mut flight, &self.config)?;
+
+            // A PSK suite has no certificate, and it sends its own ServerKeyExchange, which may be
+            // absent for plain PSK. The other suites send the certificate and a signed key exchange.
+            let server_kx = match (psk_suite, server_key.as_ref(), selected_kxg) {
+                (true, _, _) => {
+                    emit_psk_server_kx(&mut flight, self.suite.kx, psk_hint, selected_kxg)?
+                }
+                (false, Some(server_key), Some(selected_kxg)) => {
+                    emit_certificate(&mut flight, server_key.get_cert());
+                    if let Some(ocsp_response) = ocsp_response {
+                        emit_cert_status(&mut flight, ocsp_response);
+                    }
+                    Some(emit_server_kx(
+                        &mut flight,
+                        sigschemes,
+                        selected_kxg,
+                        server_key.get_key(),
+                        &self.randoms,
+                    )?)
+                }
+                (false, _, _) => {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::AccessDenied,
+                        Error::General("no server certificate chain resolved".to_owned()),
+                    ));
+                }
+            };
+            // Only a suite with a certificate asks for the client's, which a PSK suite has none of.
+            let doing_client_auth = !psk_suite && emit_certificate_req(&mut flight, &self.config)?;
             emit_server_hello_done(&mut flight);
 
             flight.finish(cx.common);
@@ -335,6 +386,11 @@ mod client_hello {
         let mut ep = hs::ExtensionProcessing::new(extra_exts);
         ep.process_common(config, cx, ocsp_response, hello, resumedata)?;
         ep.process_tls12(config, hello, using_ems);
+        // A PSK session is not stored, so no ticket is issued for it, and none is acknowledged.
+        if suite.is_psk() {
+            ep.send_ticket = false;
+            ep.extensions.session_ticket_ack = None;
+        }
 
         let sh = HandshakeMessagePayload(HandshakePayload::ServerHello(ServerHelloPayload {
             legacy_version: ProtocolVersion::TLSv1_2,
@@ -389,7 +445,7 @@ mod client_hello {
 
         let skx = ServerKeyExchangePayload::from(ServerKeyExchange {
             params: kx_params,
-            dss: DigitallySignedStruct::new(sigscheme, sig),
+            dss: Some(DigitallySignedStruct::new(sigscheme, sig)),
         });
 
         flight.add(HandshakeMessagePayload(
@@ -432,9 +488,119 @@ mod client_hello {
         Ok(true)
     }
 
+    /// Makes the ServerKeyExchange of a PSK suite, which is not signed. Plain PSK sends one only
+    /// when there is a hint, even an empty one, as OpenSSL does. ECDHE_PSK always sends one, and
+    /// returns the key exchange that completes the ClientKeyExchange.
+    fn emit_psk_server_kx(
+        flight: &mut HandshakeFlightTls12<'_>,
+        kxa: KeyExchangeAlgorithm,
+        hint: Option<Vec<u8>>,
+        selected_group: Option<&'static dyn SupportedKxGroup>,
+    ) -> Result<Option<Box<dyn ActiveKeyExchange>>, Error> {
+        let (params, kx) = match kxa {
+            KeyExchangeAlgorithm::PSK => match hint {
+                Some(hint) => (ServerKeyExchangeParams::Psk(PskIdentityPayload::new(hint)), None),
+                None => return Ok(None),
+            },
+            KeyExchangeAlgorithm::ECDHE_PSK => {
+                let group = selected_group.ok_or_else(|| {
+                    Error::General("no key exchange group for ECDHE_PSK".to_owned())
+                })?;
+                let kx = group.start()?;
+                let hint = PskIdentityPayload::new(hint.unwrap_or_default());
+                let params = ServerKeyExchangeParams::EcdhePsk(hint, ServerEcdhParams::new(&*kx));
+                (params, Some(kx))
+            }
+            _ => return Err(Error::General("the cipher suite is not a PSK suite".to_owned())),
+        };
+
+        let skx = ServerKeyExchangePayload::from(ServerKeyExchange { params, dss: None });
+        flight.add(HandshakeMessagePayload(
+            HandshakePayload::ServerKeyExchange(skx),
+        ));
+        Ok(kx)
+    }
+
     fn emit_server_hello_done(flight: &mut HandshakeFlightTls12<'_>) {
         flight.add(HandshakeMessagePayload(HandshakePayload::ServerHelloDone));
     }
+}
+
+/// Makes the secrets of a PSK suite from the client's `ClientKeyExchange`, and returns the identity.
+///
+/// The PSK comes from the application's `find_tls12`. An identity that has none is refused with
+/// `unknown_psk_identity`, as OpenSSL does.
+fn psk_secrets(
+    common: &mut CommonState,
+    finder: Option<&Arc<dyn FindsExternalPsk>>,
+    kx: Option<Box<dyn ActiveKeyExchange>>,
+    params: &ClientKeyExchangeParams,
+    ems_seed: Option<crate::crypto::hash::Output>,
+    randoms: ConnectionRandoms,
+    suite: &'static Tls12CipherSuite,
+) -> Result<(ConnectionSecrets, Vec<u8>), Error> {
+    let (identity, shared) = match (params, kx) {
+        (ClientKeyExchangeParams::Psk(identity), None) => (identity, None),
+        (ClientKeyExchangeParams::EcdhePsk(identity, ecdh), Some(kx)) => {
+            let shared = kx
+                .complete_for_tls_version(&ecdh.public.0, &TLS12)
+                .map_err(|err| common.send_fatal_alert(AlertDescription::IllegalParameter, err))?;
+            (identity, Some(shared))
+        }
+        _ => {
+            return Err(common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("key exchange does not match the cipher suite".to_owned()),
+            ));
+        }
+    };
+    let identity = identity.identity.0.as_slice();
+    if identity.len() > tls12::PSK_MAX_IDENTITY_LEN {
+        return Err(common.send_fatal_alert(
+            AlertDescription::DecodeError,
+            Error::General("PSK identity is too long".to_owned()),
+        ));
+    }
+
+    let Some(finder) = finder else {
+        return Err(common.send_fatal_alert(
+            AlertDescription::InternalError,
+            Error::General("no external PSK is configured".to_owned()),
+        ));
+    };
+    let found = finder.find_tls12(identity).map_err(|_| {
+        common.send_fatal_alert(
+            AlertDescription::InternalError,
+            Error::General("external PSK callback failed".to_owned()),
+        )
+    })?;
+    let secret = match found {
+        Some(secret) if secret.len() > tls12::PSK_MAX_PSK_LEN => {
+            return Err(common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("PSK is too long".to_owned()),
+            ));
+        }
+        Some(secret) if !secret.is_empty() => Zeroizing::new(secret),
+        _ => {
+            return Err(common.send_fatal_alert(
+                AlertDescription::UnknownPSKIdentity,
+                Error::General("unknown PSK identity".to_owned()),
+            ));
+        }
+    };
+
+    let other = match shared {
+        Some(shared) => Zeroizing::new(shared.secret_bytes().to_vec()),
+        None => Zeroizing::new(vec![0u8; secret.len()]),
+    };
+    let premaster = tls12::psk_premaster_secret(&other, &secret)
+        .map_err(|err| common.send_fatal_alert(AlertDescription::InternalError, err))?;
+    let secrets = ConnectionSecrets::from_premaster_secret(&premaster, ems_seed, randoms, suite);
+    if matches!(common.kx_state, KxState::Start(_)) {
+        common.kx_state.complete();
+    }
+    Ok((secrets, identity.to_vec()))
 }
 
 // --- Process client's Certificate for client auth ---
@@ -445,7 +611,7 @@ struct ExpectCertificate {
     session_id: SessionId,
     suite: &'static Tls12CipherSuite,
     using_ems: bool,
-    server_kx: Box<dyn ActiveKeyExchange>,
+    server_kx: Option<Box<dyn ActiveKeyExchange>>,
     send_ticket: bool,
 }
 
@@ -527,7 +693,7 @@ struct ExpectClientKx<'a> {
     session_id: SessionId,
     suite: &'static Tls12CipherSuite,
     using_ems: bool,
-    server_kx: Box<dyn ActiveKeyExchange>,
+    server_kx: Option<Box<dyn ActiveKeyExchange>>,
     client_cert: Option<CertificateChain<'a>>,
     send_ticket: bool,
 }
@@ -558,18 +724,39 @@ impl State<ServerConnectionData> for ExpectClientKx<'_> {
             cx.common,
             client_kx.bytes(),
         )?;
-        let secrets = ConnectionSecrets::from_key_exchange(
-            self.server_kx,
-            peer_kx_params.pub_key(),
-            ems_seed,
-            self.randoms,
-            self.suite,
-        )
-        .map_err(|err| {
-            cx.common
-                .send_fatal_alert(AlertDescription::IllegalParameter, err)
-        })?;
-        cx.common.kx_state.complete();
+        let (secrets, psk_identity) = match self.suite.is_psk() {
+            true => psk_secrets(
+                cx.common,
+                self.config.external_psk.as_ref(),
+                self.server_kx,
+                &peer_kx_params,
+                ems_seed,
+                self.randoms,
+                self.suite,
+            )
+            .map(|(secrets, identity)| (secrets, Some(identity)))?,
+            false => {
+                let server_kx = self.server_kx.ok_or_else(|| {
+                    cx.common.send_fatal_alert(
+                        AlertDescription::InternalError,
+                        Error::General("no server key exchange".to_owned()),
+                    )
+                })?;
+                let secrets = ConnectionSecrets::from_key_exchange(
+                    server_kx,
+                    peer_kx_params.pub_key(),
+                    ems_seed,
+                    self.randoms,
+                    self.suite,
+                )
+                .map_err(|err| {
+                    cx.common
+                        .send_fatal_alert(AlertDescription::IllegalParameter, err)
+                })?;
+                cx.common.kx_state.complete();
+                (secrets, None)
+            }
+        };
 
         self.config.key_log.log(
             "CLIENT_RANDOM",
@@ -578,6 +765,10 @@ impl State<ServerConnectionData> for ExpectClientKx<'_> {
         );
         cx.common
             .start_encryption_tls12(&secrets, Side::Server);
+        if let Some(identity) = psk_identity {
+            cx.common.external_psk_used = true;
+            cx.common.psk_identity = Some(identity);
+        }
 
         match self.client_cert {
             Some(client_cert) => Ok(Box::new(ExpectCertificateVerify {

@@ -32,6 +32,10 @@ pub struct CommonState {
     pub(crate) negotiated_version: Option<ProtocolVersion>,
     pub(crate) handshake_kind: Option<HandshakeKind>,
     pub(crate) external_psk_used: bool,
+    /// The identity of the TLS1.2 PSK that authenticated the handshake.
+    pub(crate) psk_identity: Option<Vec<u8>>,
+    /// The hint of the TLS1.2 PSK, as the server sent it. An empty hint is no hint.
+    pub(crate) psk_hint: Option<Vec<u8>>,
     pub(crate) side: Side,
     pub(crate) record_layer: record_layer::RecordLayer,
     pub(crate) suite: Option<SupportedCipherSuite>,
@@ -77,6 +81,8 @@ impl CommonState {
             negotiated_version: None,
             handshake_kind: None,
             external_psk_used: false,
+            psk_identity: None,
+            psk_hint: None,
             side,
             record_layer: record_layer::RecordLayer::new(),
             suite: None,
@@ -222,6 +228,16 @@ impl CommonState {
     /// Such a handshake has no peer certificates.
     pub fn external_psk_used(&self) -> bool {
         self.external_psk_used
+    }
+
+    /// The identity of the TLS1.2 PSK that authenticated the handshake, if one did.
+    pub fn tls12_psk_identity(&self) -> Option<&[u8]> {
+        self.psk_identity.as_deref()
+    }
+
+    /// The hint that the server sent with the TLS1.2 PSK, if it sent a non-empty one.
+    pub fn tls12_psk_hint(&self) -> Option<&[u8]> {
+        self.psk_hint.as_deref()
     }
 
     pub(crate) fn is_tls13(&self) -> bool {

@@ -135,6 +135,14 @@ pub struct SslCipher {
 impl SslCipher {
     pub fn find_by_id(id: CipherSuite) -> Option<&'static Self> {
         match id {
+            CipherSuite::TLS_PSK_WITH_AES_128_GCM_SHA256 => Some(&TLS_PSK_WITH_AES_128_GCM_SHA256),
+            CipherSuite::TLS_PSK_WITH_AES_256_GCM_SHA384 => Some(&TLS_PSK_WITH_AES_256_GCM_SHA384),
+            CipherSuite::TLS_PSK_WITH_CHACHA20_POLY1305_SHA256 => {
+                Some(&TLS_PSK_WITH_CHACHA20_POLY1305_SHA256)
+            }
+            CipherSuite::TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256 => {
+                Some(&TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256)
+            }
             CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => {
                 Some(&TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
             }
@@ -191,6 +199,11 @@ impl SslCipher {
 
     pub fn is_tls13(&self) -> bool {
         (self.protocol_id >> 8) == 0x13
+    }
+
+    /// The TLS 1.2 suites whose key is a pre-shared key. Only a PSK callback allows them.
+    pub fn is_psk(&self) -> bool {
+        matches!(self.protocol_id, 0x00a8 | 0x00a9 | 0xccab | 0xccac)
     }
 
     pub fn is_scsv(&self) -> bool {
@@ -262,6 +275,50 @@ static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
     standard_name: c"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
     version: c"TLSv1.2",
     description: c"ECDHE-RSA-CHACHA20-POLY1305    TLSv1.2 Kx=ECDH     Au=RSA   Enc=CHACHA20/POLY1305(256) Mac=AEAD\n",
+};
+
+static TLS_PSK_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
+    protocol_id: 0x00a8,
+    auth: constants::NID_AUTH_PSK,
+    kx: constants::NID_KX_PSK,
+    bits: 128,
+    openssl_name: c"PSK-AES128-GCM-SHA256",
+    standard_name: c"TLS_PSK_WITH_AES_128_GCM_SHA256",
+    version: c"TLSv1.2",
+    description: c"PSK-AES128-GCM-SHA256          TLSv1.2 Kx=PSK      Au=PSK   Enc=AESGCM(128)            Mac=AEAD\n",
+};
+
+static TLS_PSK_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
+    protocol_id: 0x00a9,
+    auth: constants::NID_AUTH_PSK,
+    kx: constants::NID_KX_PSK,
+    bits: 256,
+    openssl_name: c"PSK-AES256-GCM-SHA384",
+    standard_name: c"TLS_PSK_WITH_AES_256_GCM_SHA384",
+    version: c"TLSv1.2",
+    description: c"PSK-AES256-GCM-SHA384          TLSv1.2 Kx=PSK      Au=PSK   Enc=AESGCM(256)            Mac=AEAD\n",
+};
+
+static TLS_PSK_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
+    protocol_id: 0xccab,
+    auth: constants::NID_AUTH_PSK,
+    kx: constants::NID_KX_PSK,
+    bits: 256,
+    openssl_name: c"PSK-CHACHA20-POLY1305",
+    standard_name: c"TLS_PSK_WITH_CHACHA20_POLY1305_SHA256",
+    version: c"TLSv1.2",
+    description: c"PSK-CHACHA20-POLY1305          TLSv1.2 Kx=PSK      Au=PSK   Enc=CHACHA20/POLY1305(256) Mac=AEAD\n",
+};
+
+static TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
+    protocol_id: 0xccac,
+    auth: constants::NID_AUTH_PSK,
+    kx: constants::NID_KX_ECDHE_PSK,
+    bits: 256,
+    openssl_name: c"ECDHE-PSK-CHACHA20-POLY1305",
+    standard_name: c"TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256",
+    version: c"TLSv1.2",
+    description: c"ECDHE-PSK-CHACHA20-POLY1305    TLSv1.2 Kx=ECDHEPSK Au=PSK   Enc=CHACHA20/POLY1305(256) Mac=AEAD\n",
 };
 
 static TLS13_AES_128_GCM_SHA256: SslCipher = SslCipher {
@@ -345,10 +402,16 @@ static ALL_CIPHERS: &[&SslCipher] = &[
     &TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     &TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     &TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS_PSK_WITH_AES_128_GCM_SHA256,
+    &TLS_PSK_WITH_AES_256_GCM_SHA384,
+    &TLS_PSK_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
     &TLS_EMPTY_RENEGOTIATION_INFO_SCSV,
     &TLS_FALLBACK_SCSV,
 ];
 
+/// OpenSSL's order for the default list: the PSK suites come after the ECDHE ones, and the suites
+/// with a plain PSK key exchange last.
 static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
     &TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     &TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
@@ -356,6 +419,10 @@ static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
     &TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     &TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     &TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_PSK_WITH_AES_256_GCM_SHA384,
+    &TLS_PSK_WITH_CHACHA20_POLY1305_SHA256,
+    &TLS_PSK_WITH_AES_128_GCM_SHA256,
 ];
 
 /// Backs a server-side SSL_SESSION object
@@ -1182,12 +1249,14 @@ struct Ssl {
     client_hello_callback: callbacks::ClientHelloCallbackConfig,
     psk_client: psk::ClientCallbacks,
     psk_server: psk::ServerCallbacks,
-    /// Kept as `SSL_use_psk_identity_hint` sets it. Only a TLS 1.2 PSK would send it, and that is
-    /// not implemented, so nothing reads it.
-    #[allow(dead_code)]
+    /// Kept as `SSL_use_psk_identity_hint` sets it. A TLS 1.2 PSK server sends it.
     psk_hint: Option<CString>,
     /// The offer that the next client connection makes, see `prepare_client_psk`.
     psk_offer: Option<Arc<dyn rustls::psk::OffersExternalPsk>>,
+    /// The identity and the hint of the last TLS 1.2 PSK handshake, copied when they are asked for,
+    /// see `psk_text_pointer`.
+    psk_identity_text: Option<CString>,
+    psk_hint_text: Option<CString>,
     sni_server_name: Option<ServerName<'static>>,
     server_name: Option<CString>,
     bio: Option<bio::Bio>,
@@ -1300,6 +1369,8 @@ impl Ssl {
             psk_server: inner.psk_server,
             psk_hint: inner.psk_hint.clone(),
             psk_offer: None,
+            psk_identity_text: None,
+            psk_hint_text: None,
             sni_server_name: None,
             server_name: None,
             bio: None,
@@ -1382,6 +1453,7 @@ impl Ssl {
             self.cert_flags = ctx.cert_flags;
             self.verify_store.clone_from(&ctx.verify_store);
             self.chain_store.clone_from(&ctx.chain_store);
+            self.psk_hint.clone_from(&ctx.psk_hint);
         }
         self.refused_settings.merge(&ctx.get().refused_settings);
     }
@@ -1407,10 +1479,35 @@ impl Ssl {
 
     /// Cipher suites in the order the connection should prefer them.
     fn cipher_suites(&self) -> Vec<rustls::SupportedCipherSuite> {
+        self.cipher_suites_for(self.psk_suites_allowed())
+    }
+
+    fn cipher_suites_for(&self, psk: bool) -> Vec<rustls::SupportedCipherSuite> {
         match &self.cipher_override {
-            Some(ciphers) => ciphers.rustls_suites(),
-            None => self.ctx.get().ciphers.rustls_suites(),
+            Some(ciphers) => ciphers.rustls_suites(psk),
+            None => self.ctx.get().ciphers.rustls_suites(psk),
         }
+    }
+
+    /// Whether this connection may use the PSK suites. As in OpenSSL, a client needs a client
+    /// callback, and a server a server callback. A role that is not known yet allows either.
+    fn psk_suites_allowed(&self) -> bool {
+        match self.mode {
+            ConnMode::Client => self.psk_client.client.is_some(),
+            ConnMode::Server => self.psk_server.server.is_some(),
+            ConnMode::Unknown => {
+                self.psk_client.client.is_some() || self.psk_server.server.is_some()
+            }
+        }
+    }
+
+    /// Whether the cipher list has nothing but PSK suites, which this connection may not use.
+    pub(crate) fn only_psk_suites(&self) -> bool {
+        let all = self.cipher_suites_for(true);
+        !all.is_empty()
+            && all.iter().all(|suite| {
+                SslCipher::find_by_id(suite.suite()).is_some_and(|cipher| cipher.is_psk())
+            })
     }
 
     /// The application made a client with a method for servers, or the other way around.
@@ -1896,6 +1993,15 @@ impl Ssl {
         let versions = self
             .versions
             .reduce_versions(self.method.server_versions, self.raw_options)?;
+        // Such as a list of PSK suites without a callback for them.
+        let has_suite = provider.cipher_suites.iter().any(|suite| {
+            versions
+                .iter()
+                .any(|version| version.version == suite.version().version)
+        });
+        if !has_suite {
+            return Err(error::Error::ssl(error::NO_SHARED_CIPHER));
+        }
 
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&versions)
@@ -1940,7 +2046,10 @@ impl Ssl {
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
         config.session_storage = cache.clone();
         // Without a certificate, a PSK is the only way to authenticate. See `psk::ServerCallbacks`.
-        config.external_psk = self.psk_server.finder(!self.auth_keys.has_certificate());
+        let hint = self.psk_hint.as_ref().map(|hint| hint.to_bytes().to_vec());
+        config.external_psk = self
+            .psk_server
+            .finder(!self.auth_keys.has_certificate(), hint);
         if let Some(log) = self.key_log() {
             config.key_log = log;
         }
@@ -1966,6 +2075,8 @@ impl Ssl {
         self.peer_groups.clear();
         self.peer_group_ids.clear();
         self.peer_ciphers = None;
+        self.psk_identity_text = None;
+        self.psk_hint_text = None;
         self.raw_client_ciphers.clear();
         self.hello_bytes.clear();
         self.certreq_sigalgs.clear();
@@ -2015,6 +2126,48 @@ impl Ssl {
         match &self.conn {
             ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
             _ => None,
+        }
+    }
+
+    /// `SSL_get_psk_identity` and `SSL_get_psk_identity_hint`. The text is copied once, so that the
+    /// pointer lives as long as the connection. Empty hints are NULL, as in OpenSSL.
+    fn psk_text_pointer(&mut self, hint: bool) -> *const c_char {
+        // OpenSSL's server does not keep the hint that it sent.
+        if hint && self.is_server() {
+            return ptr::null();
+        }
+        let text: Option<Vec<u8>> = self.conn().and_then(|conn| match hint {
+            true => conn.tls12_psk_hint().map(<[u8]>::to_vec),
+            false => conn.tls12_psk_identity().map(<[u8]>::to_vec),
+        });
+        let kept = match hint {
+            true => &self.psk_hint_text,
+            false => &self.psk_identity_text,
+        };
+        if let (None, Some(text)) = (kept, text) {
+            self.keep_psk_text(hint, &text);
+        }
+        let kept = match hint {
+            true => &self.psk_hint_text,
+            false => &self.psk_identity_text,
+        };
+        kept.as_ref().map_or(ptr::null(), |text| text.as_ptr())
+    }
+
+    /// Keep the identity or the hint of a TLS 1.2 PSK. The application's callback may ask for it
+    /// already, when the connection is not here to answer.
+    pub(crate) fn keep_psk_text(&mut self, hint: bool, bytes: &[u8]) {
+        // These are C strings, as OpenSSL keeps them.
+        let len = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
+        let text = CString::new(&bytes[..len])
+            .ok()
+            .filter(|text| !(hint && text.is_empty()));
+        match hint {
+            true => self.psk_hint_text = text,
+            false => self.psk_identity_text = text,
         }
     }
 

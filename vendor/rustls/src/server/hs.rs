@@ -450,9 +450,17 @@ impl ExpectClientHello {
             // only known once the cipher suite is chosen: `CompleteClientHelloHandling` decides.
             certkey
         };
-        if certkey.is_none()
-            && (self.config.external_psk.is_none() || version != ProtocolVersion::TLSv1_3)
-        {
+        // Without a certificate, a PSK must authenticate: an external PSK in TLS1.3, and in TLS1.2 one
+        // only when `accepts_tls12` allows it. `choose_suite_and_kx_group` then chooses only PSK suites.
+        let psk_accepted = self
+            .config
+            .external_psk
+            .as_ref()
+            .is_some_and(|psk| match version {
+                ProtocolVersion::TLSv1_3 => true,
+                _ => psk.accepts_tls12(),
+            });
+        if certkey.is_none() && !psk_accepted {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::AccessDenied,
                 Error::General("no server certificate chain resolved".to_owned()),
@@ -497,7 +505,7 @@ impl ExpectClientHello {
 
         debug!("decided upon suite {suite:?}");
         cx.common.suite = Some(suite);
-        cx.common.kx_state = KxState::Start(skxg);
+        cx.common.kx_state = skxg.map_or(KxState::None, KxState::Start);
 
         // Start handshake hash.
         let starting_hash = suite.hash_provider();
@@ -526,24 +534,37 @@ impl ExpectClientHello {
         // does not carry it, but the random is made before the request is decided.
         cx.common.server_random = randoms.server;
         match suite {
-            SupportedCipherSuite::Tls13(suite) => tls13::CompleteClientHelloHandling {
-                config: self.config,
-                transcript,
-                suite,
-                randoms,
-                previous_hello: self.previous_hello,
-                send_tickets: self.send_tickets,
-                extra_exts: self.extra_exts,
-            }
-            .handle_client_hello(cx, certkey, m, client_hello, skxg, sig_schemes),
-            #[cfg(feature = "tls12")]
-            SupportedCipherSuite::Tls12(suite) => {
-                let certkey = certkey.ok_or_else(|| {
+            SupportedCipherSuite::Tls13(suite) => {
+                let skxg = skxg.ok_or_else(|| {
                     cx.common.send_fatal_alert(
-                        AlertDescription::AccessDenied,
-                        Error::General("no server certificate chain resolved".to_owned()),
+                        AlertDescription::HandshakeFailure,
+                        PeerIncompatible::NoKxGroupsInCommon,
                     )
                 })?;
+                tls13::CompleteClientHelloHandling {
+                    config: self.config,
+                    transcript,
+                    suite,
+                    randoms,
+                    previous_hello: self.previous_hello,
+                    send_tickets: self.send_tickets,
+                    extra_exts: self.extra_exts,
+                }
+                .handle_client_hello(cx, certkey, m, client_hello, skxg, sig_schemes)
+            }
+            #[cfg(feature = "tls12")]
+            SupportedCipherSuite::Tls12(suite) => {
+                // A PSK suite needs no certificate, and the others need one.
+                let certkey = match certkey {
+                    Some(certkey) => Some(certkey),
+                    None if suite.is_psk() => None,
+                    None => {
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::AccessDenied,
+                            Error::General("no server certificate chain resolved".to_owned()),
+                        ));
+                    }
+                };
                 tls12::CompleteClientHelloHandling {
                     config: self.config,
                     transcript,
@@ -574,7 +595,7 @@ impl ExpectClientHello {
         protocol: Protocol,
         client_groups: &[NamedGroup],
         client_suites: &[CipherSuite],
-    ) -> Result<(SupportedCipherSuite, &'static dyn SupportedKxGroup), PeerIncompatible> {
+    ) -> Result<(SupportedCipherSuite, Option<&'static dyn SupportedKxGroup>), PeerIncompatible> {
         // Determine which `KeyExchangeAlgorithm`s are theoretically possible, based
         // on the offered and supported groups.
         let mut ecdhe_possible = false;
@@ -600,6 +621,8 @@ impl ExpectClientHello {
                 KeyExchangeAlgorithm::ECDHE => {
                     ecdhe_possible |= supported.is_some();
                 }
+                // Groups are never PSK, so there is nothing to count.
+                KeyExchangeAlgorithm::PSK | KeyExchangeAlgorithm::ECDHE_PSK => {}
             }
 
             if let Some(&supported) = supported {
@@ -622,7 +645,15 @@ impl ExpectClientHello {
             None
         };
 
-        if !ecdhe_possible && !ffdhe_possible {
+        // A TLS1.2 PSK suite needs neither a group nor a certificate, when the application accepts it.
+        let psk_accepted = selected_version == ProtocolVersion::TLSv1_2
+            && self
+                .config
+                .external_psk
+                .as_ref()
+                .is_some_and(|psk| psk.accepts_tls12());
+
+        if !ecdhe_possible && !ffdhe_possible && !psk_accepted {
             return Err(PeerIncompatible::NoKxGroupsInCommon);
         }
 
@@ -632,15 +663,21 @@ impl ExpectClientHello {
             .cipher_suites
             .iter()
             .filter(|suite| {
-                // Reduce our supported ciphersuites by the certified key's algorithm.
-                suite.usable_for_signature_algorithm(sig_key_algorithm)
+                // Reduce our supported ciphersuites by the certified key's algorithm. A PSK suite is
+                // authenticated by its PSK instead, and only when the application accepts it.
+                let authenticated = match suite.is_tls12_psk() {
+                    true => psk_accepted,
+                    false => suite.usable_for_signature_algorithm(sig_key_algorithm),
+                };
+                authenticated
                 // And version
                 && suite.version().version == selected_version
                 // And protocol
                 && suite.usable_for_protocol(protocol)
-                // And support one of key exchange groups
-                && (ecdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::ECDHE)
-                || ffdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE))
+                // And support one of key exchange groups, or need none
+                && (suite.key_exchange_algorithms().is_empty()
+                    || ecdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::ECDHE)
+                    || ffdhe_possible && suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE))
             });
 
         // RFC 7919 (https://datatracker.ietf.org/doc/html/rfc7919#section-4) requires us to send
@@ -707,19 +744,23 @@ impl ExpectClientHello {
 
         let skxg = preferred_group.or(supported_groups.first().copied());
         if selected_version == ProtocolVersion::TLSv1_3 {
-            // This unwrap is structurally guaranteed by the early return for `!ffdhe_possible && !ecdhe_possible`
-            return Ok((*suite, skxg.unwrap()));
+            // TLS1.3 suites always have a group, since `!ffdhe_possible && !ecdhe_possible` returned.
+            return skxg
+                .map(|skxg| (*suite, Some(skxg)))
+                .ok_or(PeerIncompatible::NoKxGroupsInCommon);
         }
 
         // For TLS1.2, the server can unilaterally choose a DHE group if it has one and
         // there was no better option.
         match skxg {
-            Some(skxg) => Ok((*suite, skxg)),
+            Some(skxg) => Ok((*suite, Some(skxg))),
+            // A plain PSK suite needs no group.
+            None if suite.key_exchange_algorithms().is_empty() => Ok((*suite, None)),
             None if suite.usable_for_kx_algorithm(KeyExchangeAlgorithm::DHE) => {
                 // If kx for the selected cipher suite is DHE and no DHE groups are specified in the extension,
                 // the server is free to choose DHE params, we choose the first DHE kx group of the provider.
                 if let Some(server_selected_ffdhe_skxg) = first_supported_dhe_kxg {
-                    Ok((*suite, *server_selected_ffdhe_skxg))
+                    Ok((*suite, Some(*server_selected_ffdhe_skxg)))
                 } else {
                     Err(PeerIncompatible::NoKxGroupsInCommon)
                 }

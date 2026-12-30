@@ -1294,11 +1294,12 @@ entry! {
                 1
             }
             SSL_CTRL_GET_PEER_TMP_KEY | SSL_CTRL_GET_TMP_KEY => {
-                Error::not_supported("ephemeral key export").raise();
+                // Without an error: a program that only shows it would take that for a failed read.
+                log::warn!("ephemeral key export is not supported");
                 0
             }
             SSL_CTRL_GET_EC_POINT_FORMATS => {
-                Error::not_supported("peer ec_point_formats").raise();
+                log::warn!("peer ec_point_formats is not supported");
                 0
             }
             SSL_CTRL_GET_CLIENT_CERT_REQUEST

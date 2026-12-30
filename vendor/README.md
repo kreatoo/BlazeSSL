@@ -35,5 +35,20 @@
   error only when no PSK is chosen. `CommonState::external_psk_used` says whether a PSK authenticated the handshake.
   A client with ECH refuses an external PSK, which has no key schedule with ECH.
 
+- `src/psk.rs`, `src/msgs/handshake.rs`, `src/msgs/handshake_test.rs`, `src/tls12/mod.rs`, `src/suites.rs`,
+  `src/builder.rs`, `src/common_state.rs`, `src/crypto/aws_lc_rs/{mod,tls12}.rs`, `src/crypto/ring/{mod,tls12}.rs`,
+  `src/client/{hs,tls12}.rs`, `src/client/test.rs`, `src/server/{hs,tls12}.rs`: TLS1.2 pre-shared keys, as in RFC 4279
+  (`TLS_PSK_WITH_*`), RFC 5489 (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`) and RFC 7905 (ChaCha20 for PSK). The
+  suites are in `crypto::{aws_lc_rs,ring}::cipher_suite` and in no default list, so the application must list them. A
+  client offers them only when `OffersExternalPsk::offers_tls12` is true, and a server chooses them only when
+  `FindsExternalPsk::accepts_tls12` is true, and then needs no certificate. The PSK is `Tls12Psk` on the client, and
+  `find_tls12` on the server; the premaster secret is built as in RFC 4279 section 2. A PSK suite sends no
+  `Certificate`, `CertificateRequest` or `CertificateVerify`, and its `ServerKeyExchange` is unsigned. No PSK session is
+  stored and no ticket is issued for it. `CommonState::external_psk_used`, `tls12_psk_identity` and `tls12_psk_hint`
+  say what happened. The `ServerKeyExchange` and `ClientKeyExchange` carry `KeyExchangeAlgorithm::PSK` and `ECDHE_PSK`
+  parameters. The certificate path refuses a PSK suite, and the PSK path creates the `ServerCertVerified` and
+  `HandshakeSignatureValid` assertions only after it has checked that the suite is a PSK suite that was offered.
+  `ServerKeyExchange::dss` is `None` for PSK suites.
+
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.

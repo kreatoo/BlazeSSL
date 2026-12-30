@@ -984,7 +984,7 @@ fn sample_ecdhe_server_key_exchange_payload() -> ServerKeyExchangePayload {
             },
             public: PayloadU8::new(vec![1, 2, 3]),
         }),
-        dss: DigitallySignedStruct::new(SignatureScheme::RSA_PSS_SHA256, vec![1, 2, 3]),
+        dss: Some(DigitallySignedStruct::new(SignatureScheme::RSA_PSS_SHA256, vec![1, 2, 3])),
     })
 }
 
@@ -995,7 +995,7 @@ fn sample_dhe_server_key_exchange_payload() -> ServerKeyExchangePayload {
             dh_g: PayloadU16::new(vec![2]),
             dh_Ys: PayloadU16::new(vec![1, 2]),
         }),
-        dss: DigitallySignedStruct::new(SignatureScheme::RSA_PSS_SHA256, vec![1, 2, 3]),
+        dss: Some(DigitallySignedStruct::new(SignatureScheme::RSA_PSS_SHA256, vec![1, 2, 3])),
     })
 }
 

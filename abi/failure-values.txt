@@ -3,7 +3,8 @@
 # NAME VALUE [out=ARGS] [refuse=ctx|ssl]  # reason
 #
 # Every unimplemented function pushes a "not supported" error and returns 0 or NULL unless it is
-# listed here. Those that only look something up ("_get" in the name) push no error. Covers the names exported by OpenSSL 3.6.5 and 4.1.1 (647 in total).
+# listed here. Those that only look something up ("_get", "_is_", "_has_" or
+# "_waiting_for_" in the name) push no error. Covers the names exported by OpenSSL 3.6.5 and 4.1.1 (647 in total).
 #
 # VALUE   what the caller sees as failure, when that is not 0 or NULL
 # out     arguments (counted from 1) that callers may read even after a failure; they are set to

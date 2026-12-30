@@ -34,6 +34,7 @@ pub fn cipher_suite(id: CipherSuite) -> Option<SupportedCipherSuite> {
     backend::CIPHER_SUITES
         .iter()
         .copied()
+        .chain(backend::psk_cipher_suites())
         .find(|suite| suite.suite() == id)
 }
 
@@ -54,10 +55,24 @@ mod tests {
 
     #[test]
     fn suites_are_known_to_us() {
-        for suite in backend::CIPHER_SUITES {
+        let suites = backend::CIPHER_SUITES
+            .iter()
+            .copied()
+            .chain(backend::psk_cipher_suites());
+        for suite in suites {
             let id = suite.suite();
             let cipher = SslCipher::find_by_id(id).unwrap_or_else(|| panic!("{id:?}"));
             assert_eq!(cipher.rustls_suite().unwrap().suite(), id);
+        }
+    }
+
+    #[test]
+    fn has_the_pre_shared_key_suites() {
+        for id in [
+            CipherSuite::TLS_PSK_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+        ] {
+            assert!(cipher_suite(id).is_some(), "{id:?}");
         }
     }
 

@@ -1,9 +1,10 @@
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::common_state::{CommonState, Side};
 use crate::conn::ConnectionRandoms;
@@ -71,6 +72,16 @@ impl Tls12CipherSuite {
     }
 }
 
+impl Tls12CipherSuite {
+    /// Whether this suite authenticates with a pre-shared key, so that it has no certificate.
+    pub(crate) fn is_psk(&self) -> bool {
+        matches!(
+            self.kx,
+            KeyExchangeAlgorithm::PSK | KeyExchangeAlgorithm::ECDHE_PSK
+        )
+    }
+}
+
 impl From<&'static Tls12CipherSuite> for SupportedCipherSuite {
     fn from(s: &'static Tls12CipherSuite) -> Self {
         Self::Tls12(s)
@@ -135,6 +146,38 @@ impl ConnectionSecrets {
             )?;
 
         Ok(ret)
+    }
+
+    /// Makes the secrets from a premaster secret that is not a key exchange's, as for a PSK suite.
+    pub(crate) fn from_premaster_secret(
+        premaster: &[u8],
+        ems_seed: Option<hash::Output>,
+        randoms: ConnectionRandoms,
+        suite: &'static Tls12CipherSuite,
+    ) -> Self {
+        let mut ret = Self {
+            randoms,
+            suite,
+            master_secret: [0u8; 48],
+        };
+
+        let (label, seed) = match ems_seed {
+            Some(seed) => ("extended master secret", Seed::Ems(seed)),
+            None => (
+                "master secret",
+                Seed::Randoms(join_randoms(&ret.randoms.client, &ret.randoms.server)),
+            ),
+        };
+
+        // As in `from_key_exchange`, `label` and `seed` are non-empty.
+        suite.prf_provider.for_secret(
+            &mut ret.master_secret,
+            premaster,
+            label.as_bytes(),
+            seed.as_ref(),
+        );
+
+        ret
     }
 
     pub(crate) fn new_resume(
@@ -334,6 +377,33 @@ pub(crate) fn decode_kx_params<'a, T: KxDecode<'a>>(
             InvalidMessage::InvalidDhParams,
         )),
     }
+}
+
+/// The longest PSK identity, which OpenSSL also allows (`PSK_MAX_IDENTITY_LEN`).
+pub(crate) const PSK_MAX_IDENTITY_LEN: usize = 256;
+
+/// The longest PSK, which OpenSSL also allows (`PSK_MAX_PSK_LEN`).
+pub(crate) const PSK_MAX_PSK_LEN: usize = 512;
+
+/// Makes the premaster secret of a PSK suite (RFC 4279 section 2, RFC 5489 section 2): `other`
+/// with its 2 byte length, then the PSK with its 2 byte length.
+///
+/// For plain PSK, `other` is as many zero bytes as the PSK is long. For ECDHE_PSK it is the ECDHE
+/// shared secret.
+pub(crate) fn psk_premaster_secret(
+    other: &[u8],
+    psk: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let too_long = || Error::General("PSK premaster secret is too long".to_owned());
+    let other_len = u16::try_from(other.len()).map_err(|_| too_long())?;
+    let psk_len = u16::try_from(psk.len()).map_err(|_| too_long())?;
+
+    let mut premaster = Vec::with_capacity(4 + other.len() + psk.len());
+    premaster.extend_from_slice(&other_len.to_be_bytes());
+    premaster.extend_from_slice(other);
+    premaster.extend_from_slice(&psk_len.to_be_bytes());
+    premaster.extend_from_slice(psk);
+    Ok(Zeroizing::new(premaster))
 }
 
 pub(crate) const DOWNGRADE_SENTINEL: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];

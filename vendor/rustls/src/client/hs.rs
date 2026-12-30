@@ -362,10 +362,16 @@ fn emit_client_hello_for_retry(
     // but they also need to keep the same order as the previous ClientHello
     exts.order_seed = input.hello.extension_order_seed;
 
+    // The TLS1.2 PSK suites are offered only when the application offers TLS1.2 PSKs.
+    let offers_tls12_psk = config
+        .external_psk
+        .as_ref()
+        .is_some_and(|psk| psk.offers_tls12());
     let mut cipher_suites: Vec<_> = config
         .provider
         .cipher_suites
         .iter()
+        .filter(|cs| offers_tls12_psk || !cs.is_tls12_psk())
         .filter_map(|cs| match cs.usable_for_protocol(cx.common.protocol) {
             true => Some(cs.suite()),
             false => None,

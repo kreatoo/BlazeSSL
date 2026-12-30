@@ -27,6 +27,7 @@ pub const BAD_KEY_SHARE: c_int = 108;
 pub const BAD_EXTENSION: c_int = 110;
 pub const DATA_LENGTH_TOO_LONG: c_int = 146;
 pub const BAD_PSK: c_int = 219;
+pub const PSK_IDENTITY_NOT_FOUND: c_int = 223;
 pub const MISSING_SIGALGS_EXTENSION: c_int = 112;
 pub const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
 pub const TOO_MANY_KEY_UPDATES: c_int = 132;
@@ -41,6 +42,7 @@ pub const HTTPS_PROXY_REQUEST: c_int = 155;
 pub const HTTP_REQUEST: c_int = 156;
 pub const LENGTH_MISMATCH: c_int = 159;
 pub const NO_CERTIFICATE_ASSIGNED: c_int = 177;
+pub const NO_CIPHERS_AVAILABLE: c_int = 181;
 pub const NO_PRIVATE_KEY_ASSIGNED: c_int = 190;
 pub const NO_PROTOCOLS_AVAILABLE: c_int = 191;
 pub const NO_SHARED_CIPHER: c_int = 193;
@@ -247,7 +249,26 @@ impl Error {
         match err {
             rustls::Error::AlertReceived(alert) => Self::from_alert(alert),
             // A callback refused, and put its own error on the queue already.
-            rustls::Error::General(ref text) if text == crate::psk::REFUSED => Self::queued(),
+            rustls::Error::General(ref text)
+                if [
+                    crate::psk::REFUSED,
+                    crate::psk::NO_PSK,
+                    crate::psk::UNKNOWN_IDENTITY,
+                ]
+                .contains(&text.as_str()) =>
+            {
+                Self::queued()
+            }
+            // Lengths that rustls checks: OpenSSL's reasons for them, not a generic one.
+            rustls::Error::General(ref text)
+                if text == "PSK identity is too long"
+                    || text == "PSK identity hint is too long" =>
+            {
+                Self::ssl(DATA_LENGTH_TOO_LONG)
+            }
+            rustls::Error::General(ref text) if text == "PSK is too long" => {
+                Self::ssl(INTERNAL_ERROR)
+            }
             _ => Self {
                 lib: Lib::Ssl,
                 reason: Reason::Ssl(reason_for(&err)),

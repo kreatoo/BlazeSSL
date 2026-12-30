@@ -467,6 +467,10 @@ pub(crate) fn client_config(
         .versions
         .reduce_versions(method_versions, ssl.raw_options)?;
     let provider = ssl.client_crypto_provider();
+    // As in OpenSSL, a list with only PSK suites has no ciphers for a client without a callback.
+    if provider.cipher_suites.is_empty() && ssl.only_psk_suites() {
+        return Err(Error::ssl(crate::error::NO_CIPHERS_AVAILABLE));
+    }
     let schemes = ServerCertVerifier::supported_verify_schemes(&*ssl.verifier(provider.clone()));
     let (verifier, resolver) = identity();
 

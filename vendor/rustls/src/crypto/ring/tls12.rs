@@ -100,6 +100,66 @@ pub static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SupportedCipherSuite =
         prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA384),
     });
 
+/// The TLS1.2 ciphersuite TLS_PSK_WITH_AES_128_GCM_SHA256, which needs a PSK from the application's `FindsExternalPsk`
+/// and which no default cipher suite list has.
+pub static TLS_PSK_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_PSK_WITH_AES_128_GCM_SHA256,
+            hash_provider: &super::hash::SHA256,
+            confidentiality_limit: 1 << 24,
+        },
+        kx: KeyExchangeAlgorithm::PSK,
+        sign: &[],
+        aead_alg: &AES128_GCM,
+        prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
+    });
+
+/// The TLS1.2 ciphersuite TLS_PSK_WITH_AES_256_GCM_SHA384, which needs a PSK from the application's `FindsExternalPsk`
+/// and which no default cipher suite list has.
+pub static TLS_PSK_WITH_AES_256_GCM_SHA384: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_PSK_WITH_AES_256_GCM_SHA384,
+            hash_provider: &super::hash::SHA384,
+            confidentiality_limit: 1 << 24,
+        },
+        kx: KeyExchangeAlgorithm::PSK,
+        sign: &[],
+        aead_alg: &AES256_GCM,
+        prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA384),
+    });
+
+/// The TLS1.2 ciphersuite TLS_PSK_WITH_CHACHA20_POLY1305_SHA256, which needs a PSK from the application's `FindsExternalPsk`
+/// and which no default cipher suite list has.
+pub static TLS_PSK_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_PSK_WITH_CHACHA20_POLY1305_SHA256,
+            hash_provider: &super::hash::SHA256,
+            confidentiality_limit: u64::MAX,
+        },
+        kx: KeyExchangeAlgorithm::PSK,
+        sign: &[],
+        aead_alg: &ChaCha20Poly1305,
+        prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
+    });
+
+/// The TLS1.2 ciphersuite TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, which needs a PSK from the application's `FindsExternalPsk`
+/// and which no default cipher suite list has.
+pub static TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
+            hash_provider: &super::hash::SHA256,
+            confidentiality_limit: u64::MAX,
+        },
+        kx: KeyExchangeAlgorithm::ECDHE_PSK,
+        sign: &[],
+        aead_alg: &ChaCha20Poly1305,
+        prf_provider: &PrfUsingHmac(&super::hmac::HMAC_SHA256),
+    });
+
 static TLS12_ECDSA_SCHEMES: &[SignatureScheme] = &[
     SignatureScheme::ED25519,
     SignatureScheme::ECDSA_NISTP521_SHA512,
