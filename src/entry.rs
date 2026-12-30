@@ -177,7 +177,7 @@ entry! {
 
 entry! {
     pub fn _SSL_get_ssl_method(ssl: *const SSL) -> *const SSL_METHOD {
-        let method: *const SSL_METHOD = try_clone_arc!(ssl).get().ctx.get().method;
+        let method: *const SSL_METHOD = try_clone_arc!(ssl).get().method;
         method
     }
 }
@@ -1767,7 +1767,9 @@ mod client_hello;
 mod ctrl;
 mod export;
 mod files;
+mod info;
 mod names;
+mod session_text;
 mod sessions;
 mod small;
 mod ssl_bio;
@@ -2052,14 +2054,6 @@ entry_stub! {
 
 entry_stub! {
     pub fn _SSL_get_client_random(_ssl: *const SSL, _out: *mut c_uchar, _outlen: usize) -> usize;
-}
-
-entry_stub! {
-    pub fn _SSL_SESSION_get_master_key(
-        _sess: *const SSL_SESSION,
-        _out: *mut c_uchar,
-        _outlen: usize,
-    ) -> usize;
 }
 
 entry_stub! {

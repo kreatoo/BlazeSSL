@@ -549,48 +549,87 @@ entry! {
     }
 }
 
+/// `d2i_SSL_SESSION`, which `PEM_read_*` also use.
+pub(crate) fn decode_session(
+    a: *mut *mut SSL_SESSION,
+    pp: *mut *const c_uchar,
+    length: c_long,
+) -> *mut SSL_SESSION {
+    if !a.is_null() && !unsafe { ptr::read(a) }.is_null() {
+        return Error::not_supported("d2i_SSL_SESSION into an existing object")
+            .raise()
+            .into();
+    }
+
+    if pp.is_null() {
+        return Error::bad_data("d2i_SSL_SESSION with pp == NULL")
+            .raise()
+            .into();
+    }
+
+    let Ok(length) = usize::try_from(length) else {
+        return Error::bad_data("d2i_SSL_SESSION with negative length")
+            .raise()
+            .into();
+    };
+
+    let ptr = unsafe { ptr::read(pp) };
+    let slice = try_slice!(ptr, length);
+
+    let decoded = match session::decode_client(slice) {
+        Some((sess, consumed)) => sess.map(|sess| (sess, consumed)),
+        None => SSL_SESSION::decode(slice).map(|(sess, rest)| (sess, slice.len() - rest.len())),
+    };
+    let Some((sess, consumed_bytes)) = decoded else {
+        return Error::bad_data("cannot decode SSL_SESSION").raise().into();
+    };
+
+    let sess = new_session(sess);
+    if !sess.is_null() {
+        // move along *pp
+        unsafe { ptr::write(pp, ptr.add(consumed_bytes)) };
+        out(a, sess);
+    }
+    sess
+}
+
 entry! {
     pub fn _d2i_SSL_SESSION(
         a: *mut *mut SSL_SESSION,
         pp: *mut *const c_uchar,
         length: c_long,
     ) -> *mut SSL_SESSION {
-        if !a.is_null() && !unsafe { ptr::read(a) }.is_null() {
-            return Error::not_supported("d2i_SSL_SESSION into an existing object")
-                .raise()
-                .into();
-        }
+        decode_session(a, pp, length)
+    }
+}
 
-        if pp.is_null() {
-            return Error::bad_data("d2i_SSL_SESSION with pp == NULL")
-                .raise()
-                .into();
-        }
+// The library context and property query only matter for fetching algorithms, which the
+// encoding does not use.
+entry! {
+    pub fn _d2i_SSL_SESSION_ex(
+        a: *mut *mut SSL_SESSION,
+        pp: *mut *const c_uchar,
+        length: c_long,
+        _libctx: *mut c_void,
+        _propq: *const c_char,
+    ) -> *mut SSL_SESSION {
+        decode_session(a, pp, length)
+    }
+}
 
-        let Ok(length) = usize::try_from(length) else {
-            return Error::bad_data("d2i_SSL_SESSION with negative length")
-                .raise()
-                .into();
-        };
-
-        let ptr = unsafe { ptr::read(pp) };
-        let slice = try_slice!(ptr, length);
-
-        let decoded = match session::decode_client(slice) {
-            Some((sess, consumed)) => sess.map(|sess| (sess, consumed)),
-            None => SSL_SESSION::decode(slice).map(|(sess, rest)| (sess, slice.len() - rest.len())),
-        };
-        let Some((sess, consumed_bytes)) = decoded else {
-            return Error::bad_data("cannot decode SSL_SESSION").raise().into();
-        };
-
-        let sess = new_session(sess);
-        if !sess.is_null() {
-            // move along *pp
-            unsafe { ptr::write(pp, ptr.add(consumed_bytes)) };
-            out(a, sess);
-        }
-        sess
+/// `i2d_SSL_SESSION` of `sess`, or None if it cannot be encoded.
+pub(crate) fn encode_session(sess: &Arc<Shared<crate::SslSession>>) -> Option<Vec<u8>> {
+    let (is_client, encodable) = {
+        let sess = sess.get();
+        (sess.extra.is_client, sess.is_encodable())
+    };
+    if !encodable {
+        return None;
+    }
+    match is_client {
+        // rustls cannot serialise what a client needs to resume, so this only works here.
+        true => session::encode_client(sess),
+        false => Some(sess.get().encode()),
     }
 }
 
@@ -599,19 +638,7 @@ entry! {
         let Some(sess) = clone_arc(sess) else {
             return 0;
         };
-        let (is_client, encodable) = {
-            let sess = sess.get();
-            (sess.extra.is_client, sess.is_encodable())
-        };
-        if !encodable {
-            return 0;
-        }
-        let encoded = match is_client {
-            // rustls cannot serialise what a client needs to resume, so this only works here.
-            true => session::encode_client(&sess),
-            false => Some(sess.get().encode()),
-        };
-        let Some(mut encoded) = encoded else {
+        let Some(mut encoded) = encode_session(&sess) else {
             return 0;
         };
 
@@ -641,5 +668,72 @@ entry! {
         if let Some(sess) = donated_arc(sess) {
             session::release(sess);
         }
+    }
+}
+
+entry! {
+    pub fn _SSL_has_matching_session_id(
+        ssl: *const SSL,
+        id: *const c_uchar,
+        id_len: c_uint,
+    ) -> c_int {
+        let Some(ssl) = clone_arc(ssl) else {
+            return 0;
+        };
+        let Some(id) = short_bytes(id, c_uint_into_usize(id_len), MAX_ID_LENGTH) else {
+            return 0;
+        };
+        // OpenSSL also compares the version, which an SSL only has once its handshake has
+        // started. Before that, no session matches.
+        let version = ssl.get().conn().and_then(|conn| conn.protocol_version());
+        let Some(version) = version else {
+            return 0;
+        };
+        let storage = ssl.get().session_ctx.get().caches.server_storage();
+        let same_version = c_int::from(u16::from(version));
+        storage
+            .find_by_id(id)
+            .is_some_and(|sess| sess.get().extra.version == same_version) as c_int
+    }
+}
+
+entry! {
+    pub fn _SSL_SESSION_get_master_key(
+        sess: *const SSL_SESSION,
+        out: *mut c_uchar,
+        outlen: usize,
+    ) -> usize {
+        let sess = try_clone_arc!(sess, 0);
+        let Some(mut master) = sess.get().master_key() else {
+            return 0;
+        };
+        let length = match outlen {
+            0 => master.len(),
+            _ if out.is_null() => {
+                Error::null_pointer().raise();
+                0
+            }
+            _ => {
+                let copied = master.len().min(outlen);
+                unsafe { ptr::copy_nonoverlapping(master.as_ptr(), out, copied) };
+                copied
+            }
+        };
+        session::wipe(&mut master);
+        length
+    }
+}
+
+entry! {
+    pub fn _SSL_SESSION_get0_ticket_appdata(
+        sess: *const SSL_SESSION,
+        data: *mut *mut c_void,
+        len: *mut usize,
+    ) -> c_int {
+        try_clone_arc!(sess);
+        // Nothing can be set, so there is none.
+        out(data, ptr::null_mut());
+        out(len, 0);
+        C_INT_SUCCESS
     }
 }

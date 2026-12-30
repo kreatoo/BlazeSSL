@@ -87,6 +87,9 @@ pub struct SessionExtra {
     pub is_client: bool,
     /// What names it in the encoding of a client's session.
     pub token: Option<[u8; 32]>,
+    /// Whether a client's TLS 1.2 session used the extended master secret. A server's is in its
+    /// encoding, where `extended_master_secret` reads it.
+    pub extended_ms: bool,
 }
 
 impl Default for SessionExtra {
@@ -109,6 +112,7 @@ impl Default for SessionExtra {
             fresh: false,
             is_client: false,
             token: None,
+            extended_ms: false,
         }
     }
 }
@@ -123,6 +127,24 @@ impl SslSession {
         !self.extra.not_resumable
             && (!self.id.is_empty() || !self.extra.ticket.is_empty())
             && !self.extra.client.as_ref().is_some_and(ClientValue::spent)
+    }
+
+    /// The TLS 1.2 master secret, which OpenSSL calls the master key. Only a server's session has
+    /// it: rustls keeps a client's secret where nothing can read it.
+    pub(crate) fn master_key(&self) -> Option<Vec<u8>> {
+        if self.extra.is_client {
+            return None;
+        }
+        let parsed = ServerValue::parse(&self.value);
+        let is_tls12 = c_int::from(parsed.version) == TLS1_2;
+        (is_tls12 && !parsed.master_secret.is_empty()).then(|| parsed.master_secret.to_vec())
+    }
+
+    pub(crate) fn extended_master_secret(&self) -> bool {
+        match self.extra.is_client {
+            true => self.extra.extended_ms,
+            false => ServerValue::parse(&self.value).extended_ms,
+        }
     }
 
     /// Everything but the application's data.
@@ -156,6 +178,7 @@ impl SslSession {
             fresh: extra.fresh,
             is_client: extra.is_client,
             token: None,
+            extended_ms: extra.extended_ms,
         };
         copy
     }
@@ -237,6 +260,8 @@ struct ServerValue<'a> {
     sni: Option<&'a [u8]>,
     version: u16,
     cipher: u16,
+    master_secret: &'a [u8],
+    extended_ms: bool,
     client_certificates: Vec<&'a [u8]>,
     alpn: &'a [u8],
 }
@@ -256,8 +281,8 @@ impl<'a> ServerValue<'a> {
         }
         self.version = r.number(2)? as u16;
         self.cipher = r.number(2)? as u16;
-        let _master_secret = r.vector(1)?;
-        let _extended_ms = r.number(1)?;
+        self.master_secret = r.vector(1)?;
+        self.extended_ms = r.number(1)? == 1;
         if r.number(1)? == 1 {
             let mut chain = Reader(r.vector(3)?);
             while !chain.0.is_empty() {
@@ -499,6 +524,7 @@ pub struct ValueFields {
     pub session_id: Vec<u8>,
     pub ticket: Vec<u8>,
     pub lifetime_secs: u32,
+    pub extended_ms: bool,
 }
 
 impl ValueFields {
@@ -525,6 +551,7 @@ impl ValueFields {
             lifetime_secs: field("lifetime_secs: ")
                 .and_then(|text| text.parse().ok())
                 .unwrap_or_default(),
+            extended_ms: field("extended_ms: ") == Some("true"),
         }
     }
 }
@@ -566,6 +593,7 @@ mod tests {
                 session_id: vec![],
                 ticket: vec![1, 2, 255],
                 lifetime_secs: 7200,
+                extended_ms: false,
             }
         );
     }
@@ -603,6 +631,7 @@ mod tests {
                 session_id: vec![0xaa, 0xbb, 0xcc],
                 ticket: vec![],
                 lifetime_secs: 0,
+                extended_ms: true,
             }
         );
     }
@@ -626,6 +655,8 @@ mod tests {
                 sni: Some(b"a"),
                 version: 0x0303,
                 cipher: 0xc02f,
+                master_secret: &[9, 9],
+                extended_ms: true,
                 client_certificates: vec![&[7, 8]],
                 alpn: b"h2",
             }

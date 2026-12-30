@@ -139,8 +139,9 @@ Smaller differences in sessions:
 
 - A client's session works only inside the process that made it, because rustls 0.23 cannot serialise it.
   `i2d_SSL_SESSION` writes a name for a copy kept in memory, which `d2i_SSL_SESSION` accepts in the same process until
-  the session expires, or until 20480 later ones were encoded. `PEM_read_bio_SSL_SESSION` and its relatives are
-  refused, as is `SSL_SESSION_get_master_key`.
+  the session expires, or until 20480 later ones were encoded. `PEM_write_bio_SSL_SESSION` writes the same name.
+- `SSL_SESSION_get_master_key` and `SSL_SESSION_print` know the master key only for a server's TLS 1.2 session. For
+  others the length is 0, and the printed key is empty.
 - A server's encoded session has our own format, not OpenSSL's.
 - A client offers a session only for the host names, address, email and host flags that its certificate was checked
   for. A ticket that arrives after `SSL_set_session` still belongs to the connection that received it.
@@ -153,8 +154,9 @@ Smaller differences in sessions:
 - A server that verifies clients but has no session id context sends no tickets, as OpenSSL 4.1. Older releases send
   them, and refuse them later.
 - The server's session cache holds as many sessions as its size says. OpenSSL holds one fewer.
-- There is no early data, no session callback for external pre-shared keys, and `SSL_CTX_sessions`,
-  `SSL_SESSION_print` and ticket application data are refused.
+- There is no early data, no session callback for external pre-shared keys, and `SSL_CTX_sessions` and setting ticket
+  application data or a master key are refused.
+- An application cannot choose session ids, or decide during a handshake that its session may not be resumed.
 
 Smaller differences in other functions:
 
@@ -162,6 +164,9 @@ Smaller differences in other functions:
 - Parameters for finite-field Diffie-Hellman are accepted without effect, because there are no such cipher suites.
 - `SSL_get_client_random` and `SSL_get_server_random` are refused.
 - A client's callback for its certificate cannot ask to be called again later. That fails the handshake.
+- `SSL_CTX_new_ex` refuses a property query, because providers do not supply our algorithms.
+- `SSL_rstate_string` always says "read header", and `SSL_set_read_ahead` only stores its value.
+- There are no compression methods. OpenSSL lists zlib where it was built with it, but does not use it by default.
 - An empty `EVP_PKEY` is refused as a private key. OpenSSL takes it, and only `SSL_CTX_check_private_key` fails.
 - A `BIO` with an `SSL` cannot be copied with `BIO_dup_chain`, because there is no `SSL_dup` yet.
 - A TLS 1.3 client never sends the names set with `SSL_set0_CA_list`. With `SSL_CERT_FLAG_TLS_STRICT`, a client does not

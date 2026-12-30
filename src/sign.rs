@@ -293,6 +293,50 @@ impl CertifiedKeySet {
         item.promote()
     }
 
+    /// `SSL_CTX_use_cert_and_key` and `SSL_use_cert_and_key`. Without a key, the certificate's own
+    /// public key stands in for it, as OpenSSL does; signing then fails at the handshake.
+    pub fn use_cert_and_key(
+        &mut self,
+        cert: &OwnedX509,
+        key: Option<EvpPkey>,
+        chain: Option<Vec<CertificateDer<'static>>>,
+        replace: bool,
+    ) -> Result<(), error::Error> {
+        let public = cert.public_key().ok_or_else(error::Error::queued)?;
+        let key = match key {
+            Some(key) => {
+                match_parameters(&key, &public)?;
+                if unsafe { EVP_PKEY_eq(key.borrow_ref(), public.borrow_ref()) } != 1 {
+                    return Err(error::Error::ssl(error::PRIVATE_KEY_MISMATCH));
+                }
+                key
+            }
+            None => public.clone(),
+        };
+        let alg = slot(&public)?;
+        if !replace && self.item(alg).is_some_and(KeySetItem::occupied) {
+            return Err(error::Error::ssl(error::NOT_REPLACING_CERTIFICATE));
+        }
+
+        // Replaces the whole item, which is what OpenSSL's chain and key assignments amount to.
+        let mut item = KeySetItem {
+            cert_end_entity: Some(CertificateDer::from(cert.der_bytes())),
+            key: Some(key),
+            ..KeySetItem::default()
+        };
+        item.set_chain_tail(chain);
+        item.promote()?;
+        self.by_algorithm.insert(u8::from(alg), item);
+        self.last_algorithm = Some(alg);
+        self.pending_cert_chain_tail = None;
+        Ok(())
+    }
+
+    /// `SSL_certs_clear`: every certificate, key and chain.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// For `SSL_check_private_key`
     pub fn check_private_key(&self) -> Result<(), error::Error> {
         let item = self.last_algorithm.and_then(|alg| self.item(alg));
@@ -416,6 +460,11 @@ pub struct KeySetItem {
 }
 
 impl KeySetItem {
+    /// Whether a certificate, key or chain is set, which `use_cert_and_key` refuses to replace.
+    fn occupied(&self) -> bool {
+        self.cert_end_entity.is_some() || self.key.is_some() || self.cert_chain_tail.is_some()
+    }
+
     fn certificate(&self) -> Option<OwnedX509> {
         OwnedX509::parse_der(self.cert_end_entity.as_ref()?.as_ref())
     }
@@ -697,6 +746,33 @@ fn slot(key: &EvpPkey) -> Result<SignatureAlgorithm, error::Error> {
 }
 
 const RSA_PSS_SLOT: SignatureAlgorithm = SignatureAlgorithm::Unknown(9);
+
+extern "C" {
+    fn EVP_PKEY_eq(a: *const EVP_PKEY, b: *const EVP_PKEY) -> core::ffi::c_int;
+    fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> core::ffi::c_int;
+    fn EVP_PKEY_copy_parameters(to: *mut EVP_PKEY, from: *const EVP_PKEY) -> core::ffi::c_int;
+}
+
+/// Fill in the parameters that one of two keys lacks, such as an EC group, from the other, as
+/// `ssl_set_cert_and_key` does. The C truth values are kept: a negative return is not a failure.
+fn match_parameters(key: &EvpPkey, public: &EvpPkey) -> Result<(), error::Error> {
+    let (key, public) = (key.borrow_ref(), public.borrow_ref());
+    unsafe {
+        if EVP_PKEY_missing_parameters(key) != 0 {
+            if EVP_PKEY_missing_parameters(public) != 0 {
+                return Err(error::Error::ssl(error::MISSING_PARAMETERS));
+            }
+            if EVP_PKEY_copy_parameters(key, public) == 0 {
+                return Err(error::Error::ssl(error::COPY_PARAMETERS_FAILED));
+            }
+        } else if EVP_PKEY_missing_parameters(public) != 0
+            && EVP_PKEY_copy_parameters(public, key) == 0
+        {
+            return Err(error::Error::ssl(error::COPY_PARAMETERS_FAILED));
+        }
+    }
+    Ok(())
+}
 
 fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
     match key {

@@ -206,7 +206,16 @@ impl<'a> Io<'a> {
     }
 
     fn tell_application(&self, info: Info) {
-        let callback = self.ssl.get().info_callback.clone();
+        let callback = {
+            let ssl = self.ssl.get();
+            let own = ssl.info_callback.clone();
+            if own.cb.is_some() {
+                own
+            } else {
+                let from_ctx = ssl.ctx.get().info_callback.clone();
+                from_ctx
+            }
+        };
         callback.invoke(info);
     }
 

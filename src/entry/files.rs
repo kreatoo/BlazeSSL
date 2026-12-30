@@ -1,6 +1,9 @@
 //! Certificates and keys from files, and the password for them.
 
+use openssl_sys::RSA;
+
 use super::*;
+use crate::callbacks;
 use crate::files;
 
 impl From<Error> for pem_password_cb {
@@ -136,5 +139,186 @@ entry! {
         let result = files::private_key(file, file_type, password)
             .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_use_PrivateKey_ASN1(
+        key_type: c_int,
+        object: *mut SSL_CTX,
+        der: *const c_uchar,
+        len: c_long,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result = files::private_key_asn1(key_type, der, len)
+            .and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_use_PrivateKey_ASN1(
+        key_type: c_int,
+        object: *mut SSL,
+        der: *const c_uchar,
+        len: c_long,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result = files::private_key_asn1(key_type, der, len)
+            .and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+// The argument order differs: the certificate takes the length first here, and the
+// SSL one takes it last, as OpenSSL does.
+entry! {
+    pub fn _SSL_CTX_use_certificate_ASN1(
+        object: *mut SSL_CTX,
+        len: c_int,
+        der: *const c_uchar,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result = files::certificate_asn1(der, c_long::from(len))
+            .and_then(|cert| object.get_mut().stage_certificate_end_entity(cert));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_use_certificate_ASN1(object: *mut SSL, der: *const c_uchar, len: c_int) -> c_int {
+        let object = try_clone_arc!(object);
+        let result = files::certificate_asn1(der, c_long::from(len))
+            .and_then(|cert| object.get_mut().stage_certificate_end_entity(cert));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_use_RSAPrivateKey(object: *mut SSL_CTX, rsa: *mut RSA) -> c_int {
+        let object = try_clone_arc!(object);
+        let result =
+            files::key_from_rsa(rsa).and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_use_RSAPrivateKey(object: *mut SSL, rsa: *mut RSA) -> c_int {
+        let object = try_clone_arc!(object);
+        let result =
+            files::key_from_rsa(rsa).and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_use_RSAPrivateKey_ASN1(
+        object: *mut SSL_CTX,
+        der: *const c_uchar,
+        len: c_long,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result =
+            files::rsa_key_asn1(der, len).and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_use_RSAPrivateKey_ASN1(
+        object: *mut SSL,
+        der: *const c_uchar,
+        len: c_long,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result =
+            files::rsa_key_asn1(der, len).and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_use_RSAPrivateKey_file(
+        object: *mut SSL_CTX,
+        file: *const c_char,
+        file_type: c_int,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let file = try_cstr!(file);
+        let password = object.get().password;
+        let result = files::rsa_private_key(file, file_type, password)
+            .and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_use_RSAPrivateKey_file(
+        object: *mut SSL,
+        file: *const c_char,
+        file_type: c_int,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let file = try_cstr!(file);
+        let password = object.get().password;
+        let result = files::rsa_private_key(file, file_type, password)
+            .and_then(|key| object.get_mut().commit_private_key(key));
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_use_cert_and_key(
+        object: *mut SSL_CTX,
+        x509: *mut X509,
+        pkey: *mut EVP_PKEY,
+        chain: *mut stack_st_X509,
+        override_: c_int,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result = files::cert_and_key_args(x509, pkey, chain).and_then(|(cert, key, chain)| {
+            object
+                .get_mut()
+                .auth_keys
+                .use_cert_and_key(&cert, key, chain, override_ != 0)
+        });
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+entry! {
+    pub fn _SSL_use_cert_and_key(
+        object: *mut SSL,
+        x509: *mut X509,
+        pkey: *mut EVP_PKEY,
+        chain: *mut stack_st_X509,
+        override_: c_int,
+    ) -> c_int {
+        let object = try_clone_arc!(object);
+        let result = files::cert_and_key_args(x509, pkey, chain).and_then(|(cert, key, chain)| {
+            object
+                .get_mut()
+                .auth_keys
+                .use_cert_and_key(&cert, key, chain, override_ != 0)
+        });
+        result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
+    }
+}
+
+// Like OpenSSL, a null SSL is ignored without an error on the queue.
+entry! {
+    pub fn _SSL_certs_clear(object: *mut SSL) {
+        if let Some(object) = clone_arc(object) {
+            object.get_mut().auth_keys.clear();
+        }
+    }
+}
+
+entry! {
+    pub fn _SSL_set_cert_cb(object: *mut SSL, cb: SSL_CTX_cert_cb_func, arg: *mut c_void) {
+        if let Some(object) = clone_arc(object) {
+            object.get_mut().cert_callback = callbacks::CertCallbackConfig { cb, context: arg };
+        }
     }
 }

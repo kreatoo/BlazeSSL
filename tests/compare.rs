@@ -52,6 +52,12 @@ fn files() {
 
 #[test]
 #[ignore]
+fn load_keys() {
+    compare("load_keys");
+}
+
+#[test]
+#[ignore]
 fn quic() {
     compare("quic");
 }
@@ -78,6 +84,12 @@ fn client_session() {
 #[ignore]
 fn server_session() {
     compare("server_session");
+}
+
+#[test]
+#[ignore]
+fn session_text() {
+    compare("session_text");
 }
 
 #[test]
@@ -126,6 +138,12 @@ fn key_match() {
 #[ignore]
 fn names() {
     compare("names");
+}
+
+#[test]
+#[ignore]
+fn info() {
+    compare("info");
 }
 
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was

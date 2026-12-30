@@ -323,7 +323,7 @@ impl CurrentResolver {
                 inner.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
                 inner.local_sig.clone(),
             );
-            let method_versions = inner.ctx.get().method.client_versions;
+            let method_versions = inner.method.client_versions;
             policy.version = inner
                 .versions
                 .reduce_versions(method_versions, inner.raw_options)
@@ -455,7 +455,7 @@ pub(crate) fn client_config(
     let (method_versions, timeout, stats) = {
         let ctx = ssl.session_ctx.get();
         (
-            ssl.ctx.get().method.client_versions,
+            ssl.method.client_versions,
             ctx.caches.get_timeout(),
             ctx.caches.stats(),
         )
@@ -860,6 +860,7 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
 }
 
 fn fill_tls12(session: &mut SslSession, value: Tls12ClientSessionValue, fields: ValueFields) {
+    session.extra.extended_ms = fields.extended_ms;
     // OpenSSL names a session with a ticket after the ticket.
     session.id = match fields.ticket.is_empty() {
         true => fields.session_id,

@@ -61,6 +61,11 @@ pub const UNEXPECTED_EOF_WHILE_READING: c_int = 294;
 pub const RECORD_LAYER_FAILURE: c_int = 313;
 pub const WRONG_SIGNATURE_TYPE: c_int = 370;
 pub const CERT_CB_ERROR: c_int = 377;
+pub const COPY_PARAMETERS_FAILED: c_int = 296;
+pub const EE_KEY_TOO_SMALL: c_int = 399;
+pub const MISSING_PARAMETERS: c_int = 290;
+pub const NOT_REPLACING_CERTIFICATE: c_int = 289;
+pub const PRIVATE_KEY_MISMATCH: c_int = 288;
 pub const BAD_VALUE: c_int = 384;
 pub const UNKNOWN_CMD_NAME: c_int = 386;
 pub const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
@@ -78,6 +83,7 @@ pub const LIB_SYS: c_int = 2;
 pub const LIB_BUF: c_int = 7;
 pub const LIB_PEM: c_int = 9;
 pub const LIB_ASN1: c_int = 13;
+pub const LIB_EVP: c_int = 6;
 
 /// The reason code `ERR_R_*_LIB`: something in this other library failed.
 pub const fn from_lib(lib: c_int) -> c_int {

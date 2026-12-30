@@ -443,7 +443,7 @@ impl ServerSessionStorage {
         }
     }
 
-    fn find_by_id(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
+    pub fn find_by_id(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
         self.tick();
 
         if let Ok(items) = self.items.lock() {

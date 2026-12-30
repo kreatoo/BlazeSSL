@@ -1,4 +1,4 @@
-use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
 use core::{fmt, mem, ptr};
 use std::ffi::CString;
 use std::sync::Arc;
@@ -372,7 +372,7 @@ impl SslSession {
     ///
     /// Aims to avoid confusion with other SSL_SESSION encodings (eg, from openssl).
     /// We are not compatible with these.
-    const MAGIC: &'static [u8] = b"rustlsv2";
+    const MAGIC: &'static [u8] = b"rustlsv3";
 
     const MAX_ID_LEN: usize = 32;
 
@@ -465,6 +465,10 @@ impl SslSession {
             ret.extend_from_slice(&cert.len().to_le_bytes());
             ret.extend_from_slice(&cert);
         }
+        ret.extend_from_slice(&self.extra.max_early_data.to_le_bytes());
+        ret.extend_from_slice(&self.extra.ticket_lifetime_hint.to_le_bytes());
+        ret.extend_from_slice(&self.extra.ticket.len().to_le_bytes());
+        ret.extend_from_slice(&self.extra.ticket);
         ret
     }
 
@@ -548,6 +552,12 @@ impl SslSession {
         if session.extra.peer.is_some() {
             session.extra.peer_chain = Some(chain);
         }
+        let (max_early_data, slice) = split_at(slice, size_of::<u32>())?;
+        session.extra.max_early_data = u32::from_le_bytes(max_early_data.try_into().ok()?);
+        let (lifetime_hint, slice) = split_at(slice, size_of::<c_ulong>())?;
+        session.extra.ticket_lifetime_hint = c_ulong::from_le_bytes(lifetime_hint.try_into().ok()?);
+        let (ticket, slice) = blob(slice)?;
+        session.extra.ticket = ticket.to_vec();
         Some((session, slice))
     }
 
@@ -1109,6 +1119,8 @@ impl RefusedSettings {
 
 struct Ssl {
     ctx: ContextRef,
+    /// Set from the context by `SSL_new`, and by `SSL_set_ssl_method` afterwards.
+    method: &'static SslMethod,
     /// The context the `SSL` was made with. Its session cache, callbacks, counters and ticket
     /// keys are used even after `SSL_set_SSL_CTX`, as in OpenSSL.
     session_ctx: ContextRef,
@@ -1210,6 +1222,7 @@ impl Ssl {
         let inner = ctx.get();
         Self {
             ctx: ctx.clone(),
+            method: inner.method,
             session_ctx: ctx.clone(),
             ex_data: ex_data::ExData::default(),
             versions: inner.versions.clone(),
@@ -1239,7 +1252,8 @@ impl Ssl {
             alpn_wire: inner.alpn_wire.clone(),
             alpn_callback: inner.alpn_callback.clone(),
             cert_callback: inner.cert_callback.clone(),
-            info_callback: inner.info_callback.clone(),
+            // As in OpenSSL, the context's callback is used while this one is not set.
+            info_callback: callbacks::InfoCallbackConfig::default(),
             servername_callback: inner.servername_callback.clone(),
             client_hello_callback: inner.client_hello_callback.clone(),
             sni_server_name: None,
@@ -1353,7 +1367,7 @@ impl Ssl {
 
     /// The application made a client with a method for servers, or the other way around.
     fn method_lacks_role(&self) -> bool {
-        let method = self.ctx.get().method;
+        let method = self.method;
         match self.mode {
             ConnMode::Server => method.server_versions.is_empty(),
             ConnMode::Client => method.client_versions.is_empty(),
@@ -1365,7 +1379,7 @@ impl Ssl {
     fn server_version(&self) -> ProtocolVersion {
         let ours = self
             .versions
-            .reduce_versions(self.ctx.get().method.server_versions, self.raw_options);
+            .reduce_versions(self.method.server_versions, self.raw_options);
         let tls13 = self.hello.offers_tls13
             && ours.is_ok_and(|versions| {
                 versions
@@ -1566,7 +1580,7 @@ impl Ssl {
     }
 
     fn set_min_protocol_version(&mut self, ver: u16) {
-        if ver != 0 && self.ctx.get().method.fixed {
+        if ver != 0 && self.method.fixed {
             return;
         }
         self.versions.min = match ver {
@@ -1584,7 +1598,7 @@ impl Ssl {
     }
 
     fn set_max_protocol_version(&mut self, ver: u16) {
-        if ver != 0 && self.ctx.get().method.fixed {
+        if ver != 0 && self.method.fixed {
             return;
         }
         self.versions.max = match ver {
@@ -1833,7 +1847,7 @@ impl Ssl {
 
         let versions = self
             .versions
-            .reduce_versions(self.ctx.get().method.server_versions, self.raw_options)?;
+            .reduce_versions(self.method.server_versions, self.raw_options)?;
 
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&versions)

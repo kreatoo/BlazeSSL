@@ -14,9 +14,6 @@
 
 # Failure values
 DTLSv1_listen -1  # doc/man3/DTLSv1_listen.pod: 0 is non-fatal retry, <0 fatal error; ssl/d1_lib.c returns -1 on failure
-SSL_COMP_add_compression_method 1  # doc/man3/SSL_COMP_add_compression_method.pod: returns 0 on success, 1 on failure
-SSL_COMP_get_id -1  # doc/man3/SSL_COMP_add_compression_method.pod: returns -1 on error; ssl/ssl_ciph.c returns -1 without COMP
-SSL_CONF_cmd_argv -1  # doc/man3/SSL_CONF_cmd_argv.pod: 0/1/2 args processed on success, negative on error; ssl/ssl_conf.c returns -1 for fatal error
 SSL_CTX_set_tlsext_use_srtp 1  # doc/man3/SSL_CTX_set_tlsext_use_srtp.pod: returns 0 on success or 1 on error
 SSL_dane_tlsa_add -1  # doc/man3/SSL_CTX_dane_enable.pod: 0 means this TLSA record is unusable, which callers may skip; negative is a library failure
 SSL_ech_get1_status -103 out=2p,3p  # include/openssl/ech.h: SSL_ECH_STATUS_NOT_CONFIGURED; 0 would report a failed ECH attempt
@@ -44,7 +41,6 @@ SSL_CTX_get0_client_cert_type 0 out=2p,3p  # outputs only: callers may read them
 SSL_CTX_get0_server_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_CTX_get1_compressed_cert 0 out=3p,4p  # outputs only: callers may read them after a failure
 SSL_CTX_get_domain_flags 0 out=2p  # outputs only: callers may read them after a failure
-SSL_SESSION_get0_ticket_appdata 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_ech_get1_retry_config 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_get0_client_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_get0_server_cert_type 0 out=2p,3p  # outputs only: callers may read them after a failure
@@ -73,7 +69,6 @@ SSL_CTX_set_psk_use_session_callback 0 refuse=ctx  # returns void, so failure ca
 SSL_CTX_set_record_padding_callback 0 refuse=ctx  # returns void, so failure cannot be reported; hides message lengths
 SSL_CTX_set_security_callback 0 refuse=ctx  # returns void, so failure cannot be reported; adds the application's own security policy
 SSL_set_allow_early_data_cb 0 refuse=ssl  # returns void, so failure cannot be reported; decides whether replayable data is accepted
-SSL_set_cert_cb 0 refuse=ssl  # returns void, so failure cannot be reported; may reject the connection
 SSL_set_not_resumable_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; forbids resuming some sessions
 SSL_set_psk_client_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
 SSL_set_psk_find_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key

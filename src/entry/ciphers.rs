@@ -624,8 +624,3 @@ entry! {
         c"TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256".as_ptr()
     }
 }
-
-entry_stub! {
-    // nb: should return stack_st_SSL_COMP, but this isn't defined in openssl-sys
-    pub fn _SSL_COMP_get_compression_methods() -> *mut stack_st_void;
-}
