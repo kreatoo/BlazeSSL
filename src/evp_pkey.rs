@@ -1,3 +1,9 @@
+//! Private and public keys, as libcrypto's `EVP_PKEY` objects.
+//!
+//! [`EvpPkey`] owns one reference to an `EVP_PKEY`. It signs and verifies with the `EVP_DigestSign` and
+//! `EVP_DigestVerify` functions. The functions at the end of this module, such as [`rsa_pss_sha256`], give
+//! the signature scheme for a rustls scheme.
+
 use core::ffi::{c_char, c_int, c_long, CStr};
 use core::{fmt, ptr};
 use std::slice;

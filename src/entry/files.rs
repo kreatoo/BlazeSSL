@@ -170,9 +170,9 @@ entry! {
     }
 }
 
-// The argument order differs: the certificate takes the length first here, and the
-// SSL one takes it last, as OpenSSL does.
 entry! {
+    /// The argument order differs: the certificate takes the length first here, and the
+    /// SSL one takes it last, as OpenSSL does.
     pub fn _SSL_CTX_use_certificate_ASN1(
         object: *mut SSL_CTX,
         len: c_int,
@@ -306,8 +306,8 @@ entry! {
     }
 }
 
-// Like OpenSSL, a null SSL is ignored without an error on the queue.
 entry! {
+    /// Like OpenSSL, a null SSL is ignored without an error on the queue.
     pub fn _SSL_certs_clear(object: *mut SSL) {
         if let Some(object) = clone_arc(object) {
             object.get_mut().auth_keys.clear();

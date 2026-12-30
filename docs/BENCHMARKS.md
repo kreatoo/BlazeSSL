@@ -2,12 +2,12 @@
 
 ## First round, December 2026
 
-`openssl-bench` runs as one compiled program, with OpenSSL's libssl and then with ours. Release builds, commit
-`4a8fcf4`, in a virtual machine on a Xeon E-2246G (AES-NI and AVX2, no AVX-512), on one core. Medians of five
-rounds, which mostly differ by less than 5%. Client and server run in one process and pass data through memory, so
-system calls and the network are not measured.
+`openssl-bench` is one compiled program. It runs with OpenSSL's libssl, and then with BlazeSSL. The builds are release
+builds of commit `4a8fcf4`. They ran in a virtual machine on a Xeon E-2246G, with AES-NI and AVX2, and without
+AVX-512. They used one core. Each value is the median of five rounds. Most rounds differ by less than 5%. The client
+and the server run in one process. They pass data through memory. So system calls and the network are not measured.
 
-Relative speed, ours to OpenSSL. More than 1 means that ours is faster.
+The table shows the relative speed of BlazeSSL to OpenSSL. A value above 1 means that BlazeSSL is faster.
 
 | | OpenSSL 3.5 | OpenSSL 4.0 |
 |---|---:|---:|
@@ -30,25 +30,26 @@ Relative speed, ours to OpenSSL. More than 1 means that ours is faster.
 | Resumed with a ticket, TLS 1.2, server | 1.24 | 1.09 |
 | Resumed with a ticket, TLS 1.2, client | 0.53 | 0.46 |
 
-Peak memory of a process with 1000 connections is 57 MB with ours and 90 MB with OpenSSL.
+A process with 1000 connections peaks at 57 MB with BlazeSSL. With OpenSSL, it peaks at 90 MB.
 
-For resumption with TLS 1.3 the program was changed to use a new ticket each time, with both libraries.
+For resumption with TLS 1.3, the program uses a new ticket each time. It does this with both libraries.
 
-What a profile shows about the two slow cases:
+A profile shows these causes for the two slow cases:
 
-- **Receiving.** Encryption takes the same share of the time as when sending, so it is not the cause. rustls reads at
-  most 4 KiB at a time and grows its buffer for each record, and it copies the data once more than OpenSSL. With
-  sockets, this also means more system calls.
-- **Resuming with TLS 1.2 as a client.** We read the ticket out of rustls's debugging output, because it has no other
-  way to get it, and that takes a third of the time.
+- **Receiving.** Encryption takes the same share of the time as when sending. So it is not the cause. rustls reads at
+  most 4 KiB at a time. It grows its buffer for each record. It also copies the data one more time than OpenSSL does.
+  With sockets, this means more system calls.
+- **Resuming with TLS 1.2 as a client.** We read the ticket from rustls's debugging output. rustls has no other way to
+  give it to us. This step takes a third of the time.
 
 ## After two improvements, December 2026
 
-The same machine and program, OpenSSL 3.5, medians of five rounds relative to OpenSSL. The changes:
+The same machine and program were used, with OpenSSL 3.5. Each value is the median of five rounds, relative to
+OpenSSL. These were the changes:
 
-- Our copy of rustls reads whole records and keeps its buffer between them while much data arrives, see
-  [vendor/README.md](../vendor/README.md).
-- We stop formatting a session once we have its ticket, before the certificates.
+- Our copy of rustls reads whole records. It keeps its buffer between them while much data arrives. See
+  [vendor/README.md](https://github.com/kreatoo/BlazeSSL/blob/main/vendor/README.md).
+- We stop formatting a session when we have its ticket. This is before the certificates.
 
 | | Before | After |
 |---|---:|---:|
@@ -60,16 +61,16 @@ The same machine and program, OpenSSL 3.5, medians of five rounds relative to Op
 | Resumed with a ticket, TLS 1.2, client | 0.53 | 0.93 |
 | Resumed with a session id, TLS 1.2, client | 0.59 | 1.16 |
 
-Memory with 1000 connections and the speed of sending are the same as before. With sockets there are fewer system
-calls per record too, which this does not measure.
+Memory with 1000 connections and the speed of sending did not change. With sockets, each record needs fewer system
+calls too. This measurement does not show that.
 
-What is left when receiving is mostly copying: rustls decrypts in its own buffer, moves the data to another one, and
-copies it to the application from there. Its unbuffered API could avoid that.
+Most of the remaining time in receiving is copying. rustls decrypts into its own buffer. It moves the data to another
+buffer. Then it copies the data to the application. Its unbuffered API could avoid these copies.
 
 ## Where the time goes when receiving
 
-One `SSL_read` of a whole record, TLS 1.3, OpenSSL 3.5, medians of five rounds, on the same machine. This is a smaller
-program than `openssl-bench`, which measures nothing but the reads.
+This table shows one `SSL_read` of a whole record. The test uses TLS 1.3 and OpenSSL 3.5. Each value is the median of
+five rounds, on the same machine. The program is smaller than `openssl-bench`. It measures only the reads.
 
 | | OpenSSL | Ours before | Ours after |
 |---|---:|---:|---:|
@@ -80,22 +81,23 @@ program than `openssl-bench`, which measures nothing but the reads.
 | AES-256-GCM, 1 KiB | 622 ns | 914 ns | 695 ns |
 | AES-256-GCM, 100 bytes | 412 ns | 695 ns | 466 ns |
 
-What changed:
+These changes were made:
 
-- After each call we looked for new session tickets, and copied the host names even if there were none.
-- Each record was processed three times: after its header, after its body, and to see whether there is data.
-- The rustls connection was moved out of the `SSL` and back by value, now by pointer.
+- Each call used to look for new session tickets. It also copied the host names, even when there were none.
+- Each record was processed three times. The steps were: after its header, after its body, and a check for more data.
+- The rustls connection was moved out of the `SSL` and back by value. It now moves by pointer.
 - Release builds use link-time optimization.
 
-rustls on its own needs about 530 ns for 1 KiB with AES-256 when it is given a header and then a body, as we do. With large
-records it is about 10% slower than OpenSSL by itself, because it copies the data once more. Its unbuffered API does
-not, and is as fast as OpenSSL there.
+rustls on its own needs about 530 ns for 1 KiB with AES-256. It gets a header and then a body, as BlazeSSL gives it.
+With large records, rustls alone is about 10% slower than OpenSSL. It copies the data one more time. Its unbuffered
+API does not copy. It is as fast as OpenSSL there.
 
 ## New processes
 
-A program that makes one short connection, such as `curl` or `psql`, also pays for what a process does once. This is the
-whole time of a process that makes a client and a server context and connects them three times in memory, with TLS 1.3 and
-an ECDSA certificate. Medians of three rounds of 100 processes, on the same machine.
+A program that makes one short connection, such as `curl` or `psql`, also pays for one-time work of the process. The
+table shows the time of a whole process. The process makes a client context and a server context. It connects them
+three times in memory, with TLS 1.3 and an ECDSA certificate. Each value is the median of three rounds of 100
+processes, on the same machine.
 
 | | Time per process |
 |---|---:|
@@ -103,20 +105,21 @@ an ECDSA certificate. Medians of three rounds of 100 processes, on the same mach
 | Ours, with AWS-LC's defaults | 38.1 ms |
 | Ours | 7.2 ms |
 
-By default, AWS-LC seeds its random numbers from small differences in how long the CPU takes (jitter entropy), which costs
-30 ms before the first connection. `.cargo/config.toml` turns that off when AWS-LC is built. The seed then comes from the
-operating system, combined with the CPU's random number instruction if it has one. OpenSSL uses the operating system by
-default too.
+By default, AWS-LC seeds its random numbers from small differences in how long the CPU takes. This is called jitter
+entropy. It costs 30 ms before the first connection. `.cargo/config.toml` turns it off when AWS-LC is built. Then the
+seed comes from the operating system. The CPU's random number instruction is also used, if the CPU has one. OpenSSL
+uses the operating system by default too.
 
-Handshakes are faster as well, because AWS-LC no longer runs that slow CPU instruction for every request, only for a new
-seed. With TLS 1.3 and ECDSA, a server makes 5536 full handshakes a second instead of 4588, and a client 1832 instead of
-1570. OpenSSL made 2997 and 1664 in an earlier run on the same machine.
+Handshakes are faster too. AWS-LC no longer runs the slow CPU instruction for each request. It runs it only for a new
+seed. With TLS 1.3 and ECDSA, a server makes 5536 full handshakes a second. Before, it made 4588. A client makes 1832
+a second. Before, it made 1570. OpenSSL made 2997 and 1664 in an earlier run on the same machine.
 
 ## Engines
 
-The same machine and program, OpenSSL 3.5, with our library built once for each engine. TLS 1.3 with AES-256-GCM,
-X25519 and, for the handshakes, an ECDSA certificate. Medians of five rounds, relative to OpenSSL. Rind was measured
-in a second run, in which OpenSSL, AWS-LC and Graviola came out within 3% of the first.
+The same machine and program were used, with OpenSSL 3.5. BlazeSSL was built once for each engine. The test uses
+TLS 1.3 with AES-256-GCM and X25519. The handshakes use an ECDSA certificate. Each value is the median of five rounds,
+relative to OpenSSL. Rind was measured in a second run. In that run, OpenSSL, AWS-LC and Graviola came out within 3%
+of the first run.
 
 | | AWS-LC | Rind 0.5.0 | Graviola 0.4.6 | ring | RustCrypto | `rustls-openssl` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -126,9 +129,9 @@ in a second run, in which OpenSSL, AWS-LC and Graviola came out within 3% of the
 | Full handshake, client | 0.83 | 1.02 | 1.00 | 0.95 | 0.71 | 0.28 |
 | Failures in our 103 tests | 0 | 1 | 2 | 13 | 13 | 3 |
 
-The server signs with the system's libcrypto whatever the engine is. These handshakes use X25519 alone, because ring
-and RustCrypto have no post-quantum groups, so they do not compare with the first table.
+The server signs with the system's libcrypto, whatever the engine is. These handshakes use X25519 only. ring and
+RustCrypto have no post-quantum groups. So these results do not compare with the first table.
 
-We use AWS-LC: it is widely used and passes everything. It is C and assembly. Rind and Graviola have no C, but Rind is
-two months old, little known and not independently audited, and Graviola is slower with bulk data and needs a CPU with
-certain features. `src/engine.rs` says how to change the engine.
+BlazeSSL uses AWS-LC. It is widely used, and it passes all tests. It is written in C and assembly. Rind and Graviola
+have no C code. But Rind is two months old, is little known, and has no independent audit. Graviola is slower with
+bulk data. It also needs a CPU with certain features. [src/engine.rs](https://github.com/kreatoo/BlazeSSL/blob/main/src/engine.rs) says how to change the engine.

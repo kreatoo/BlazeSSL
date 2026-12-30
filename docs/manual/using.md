@@ -1,0 +1,108 @@
+# Using BlazeSSL
+
+This chapter is for people who run programs with BlazeSSL. It covers the build, the first run, the checks, logging and packages.
+
+## Requirements
+
+Install these before you build:
+
+- Rust 1.88 or later. `rust-version` in `Cargo.toml` sets the minimum.
+- `lld`. The build links with `-fuse-ld=lld`.
+- `pkg-config`.
+- The OpenSSL development headers, version 3.x or 4.x. The build reads the library version from these headers.
+- The build tools that `aws-lc-sys` needs. See its documentation.
+- `make`, and a C compiler for the test programs.
+
+The package list of the Ubuntu 26.10 container is in `ci/containers/ubuntu-26.10.Dockerfile`. It is a working set.
+
+BlazeSSL needs the system's libcrypto at run time. Do not remove it.
+
+## Build the library
+
+1. Install the requirements.
+2. Run `make` in the repository. It builds the library and the test programs.
+3. Find the library. A debug build is at `target/debug/libssl.so.N`, where `N` is `3` or `4`.
+
+For a release build, run `make PROFILE=release`. The library is then at `target/release/libssl.so.N`.
+
+Use `make` and not only `cargo build`. `make` copies the library to the name that the programs ask for. Cargo writes it as `libssl.so`.
+
+The debug profile compiles the C test programs with AddressSanitizer and UndefinedBehaviorSanitizer. It does not change the library.
+
+## Build for both ABIs
+
+The ABI is the major version of OpenSSL in the headers that `pkg-config` finds. OpenSSL 3.x gives `libssl.so.3`. OpenSSL 4.x gives `libssl.so.4`. The build stops if `BLAZESSL_ABI` does not match the headers.
+
+To build both libraries:
+
+1. Make `pkg-config` find the OpenSSL 3.x headers. Run `make`. The result is `libssl.so.3`.
+2. Run `make clean`.
+3. Make `pkg-config` find the OpenSSL 4.x headers. Run `make`. The result is `libssl.so.4`.
+
+The CI uses one container for each system in `ci/containers`. For example, `ubuntu-24.04` has OpenSSL 3.0, and `ubuntu-26.10` has OpenSSL 4.0.
+
+## Run a program with BlazeSSL
+
+A program that was built against OpenSSL asks the loader for `libssl.so.N`. Put the directory of BlazeSSL's library first in `LD_LIBRARY_PATH`. The loader then finds BlazeSSL's library before the system's library.
+
+```shell
+$ LD_LIBRARY_PATH=$PWD/target/debug ./my-program
+```
+
+Replace `./my-program` with your program. Use the `N` that matches your build.
+
+## Check that BlazeSSL runs
+
+Check the library that the loader opens. These checks need the glibc loader.
+
+Print the loader's search with `LD_DEBUG`:
+
+```shell
+$ LD_LIBRARY_PATH=$PWD/target/debug LD_DEBUG=libs ./my-program 2>&1 | grep libssl
+```
+
+The path of `libssl.so.N` must be the directory of BlazeSSL's library.
+
+Or print the libraries that the program uses with `ldd`:
+
+```shell
+$ LD_LIBRARY_PATH=$PWD/target/debug ldd ./my-program | grep libssl
+```
+
+`ci/load-test.sh` runs these checks for several programs. It takes the directory of the library as its argument.
+
+## Logging
+
+BlazeSSL uses `env_logger`. It reads the `RUST_LOG` variable. Logs go to standard error.
+
+- Without `RUST_LOG`, logging is off.
+- `RUST_LOG=warn` shows a message when a program calls a function that is not written yet. The message says that the function is not supported.
+- `RUST_LOG=trace` shows each entry point, with its arguments and its result. A debug build writes these lines. A release build does not.
+
+## The cryptography backend
+
+rustls uses AWS-LC for the cipher suites and the key exchange groups. The choice is in `src/engine.rs`. Session tickets, private keys and certificate chains use the system's libcrypto.
+
+To use another backend, add a module under `src/engine/`, and change the `backend` line in `src/engine.rs`. The results of each backend are in the [benchmarks](https://kreatoo.github.io/BlazeSSL/ssl/manual/benchmarks/index.html#engines) chapter.
+
+## Build notes
+
+`.cargo/config.toml` sets `AWS_LC_SYS_NO_JITTER_ENTROPY=1`. Cargo reads this file only when it runs in the repository. Without the setting, each new process loses about 30 ms in its first connection. `build.rs` prints a warning when the variable is not set.
+
+## Distribution packages
+
+`make package-deb` and `make package-rpm` build packages with `nfpm`. Set the `NFPM` variable if `nfpm` is not in `PATH`. The packages go to `target/dist`. `make package` builds both.
+
+The packages install the library in `/usr/lib/x86_64-linux-gnu/rustls-libssl/`, and the programs in `/usr/bin/`. These programs are in `dist/bin/`:
+
+- `with-rustls-libssl` sets `LD_LIBRARY_PATH` and runs the command that you give it.
+- `rustls-libssl-nginx` turns the library on or off for the nginx service. It uses a systemd drop-in file.
+
+`dist/nfpm.yaml` names the x86-64 library path. The `test-package-*` targets run the packages in containers, and need Docker.
+
+## Run the tests
+
+- `make test` runs the unit tests.
+- `make integration` runs the tests that need the built library.
+
+The [contributing](https://kreatoo.github.io/BlazeSSL/ssl/manual/contributing/index.html) chapter describes each kind of test.

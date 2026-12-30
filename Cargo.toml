@@ -4,6 +4,9 @@ version = "0.2.3"
 edition = "2021"
 build = "build.rs"
 rust-version = "1.88"
+description = "A drop-in replacement for OpenSSL's libssl.so.3 and libssl.so.4, built on rustls"
+repository = "https://github.com/kreatoo/BlazeSSL"
+documentation = "https://kreatoo.github.io/BlazeSSL/ssl/"
 
 [lib]
 name = "ssl"

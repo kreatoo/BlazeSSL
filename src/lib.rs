@@ -1,3 +1,73 @@
+//! BlazeSSL is a drop-in replacement for the `libssl.so.3` and `libssl.so.4` libraries of OpenSSL.
+//!
+//! A program built against OpenSSL can load BlazeSSL instead. It does not need to be rebuilt.
+//! rustls runs the TLS protocol. The system's libcrypto still checks certificates and handles private keys.
+//!
+//! The crate is a `cdylib` named `ssl`. Its exported functions have the names and symbol versions of the
+//! OpenSSL libssl that it replaces.
+//!
+//! # Status
+//!
+//! BlazeSSL is in early development. Do not use it for anything that matters yet.
+//! The source is at [github.com/kreatoo/BlazeSSL](https://github.com/kreatoo/BlazeSSL).
+//!
+//! # Manual
+//!
+//! - [`manual::using`]: build the library, run a program with it, and check that BlazeSSL runs.
+//! - [`manual::compatibility`]: what differs from OpenSSL, and what does not work.
+//! - [`manual::architecture`]: how the parts fit together.
+//! - [`manual::contributing`]: how to add a function, and how the tests work.
+//! - [`manual::functions`]: the table of functions.
+//! - [`manual::programs`]: the TLS tests of real programs.
+//! - [`manual::benchmarks`]: speed measurements.
+//! - [`manual::plan`]: targets, phases and status.
+//! - [`manual::libcrypto`]: the plan for libcrypto.
+//!
+//! # How it works
+//!
+//! Each function that BlazeSSL implements is an entry point. The entry points are in [`entry`] and its
+//! submodules. Each function that it does not implement is a stub from [`unimplemented`](mod@unimplemented). A stub
+//! reports that the feature is missing.
+//!
+//! An [`Ssl`] is an `SSL` object, and an [`SslContext`] is an `SSL_CTX`. An `SSL` runs one connection. The
+//! code that reads, writes and runs the handshake is in [`connection`]. It takes the connection out of the
+//! `SSL` while it works. So the application may call back into the library from one of its callbacks.
+//!
+//! rustls does the protocol work. [`bio`] reads and writes the application's `BIO` objects. Certificate
+//! checks, keys and session tickets use libcrypto. The cipher suites and key exchange groups come from
+//! [`engine`].
+//!
+//! # Modules by task
+//!
+//! | Task | Module |
+//! |---|---|
+//! | Entry points and their argument checks | [`entry`] |
+//! | Reading, writing and the handshake | [`connection`] |
+//! | Certificate checks | [`verifier`], [`x509`] |
+//! | Private keys and signatures | [`sign`], [`evp_pkey`] |
+//! | Certificate and key files | [`files`] |
+//! | Session tickets and session caches | [`ticket`], [`cache`], [`session`], [`client_session`] |
+//! | External pre-shared keys | [`psk`] |
+//! | QUIC handshakes | [`quic`] |
+//! | Calls to application callbacks | [`callbacks`] |
+//! | Byte streams (`BIO`) | [`bio`] |
+//! | The error queue | [`error`] |
+//! | Cipher strings and suites | [`cipher_list`], [`engine`] |
+//! | Settings with `SSL_CONF` | [`conf`] |
+//! | Settings with `SSL_ctrl` and `SSL_OP_` options | [`ctrl_support`] |
+//! | Names and numbers that OpenSSL reports | [`constants`] |
+//! | Client hello | [`client_hello`] |
+//! | Key logging | [`key_log`] |
+//! | Application data | [`ex_data`] |
+//! | Pointers from the application | [`ffi`], [`not_thread_safe`] |
+//! | Functions that are not written yet | [`unimplemented`](mod@unimplemented) |
+// The documentation always includes the private items, because nothing here is public in Rust.
+#![allow(rustdoc::private_intra_doc_links)]
+#![doc(
+    html_logo_url = "https://kreatoo.github.io/BlazeSSL/BlazeSSL-icon.svg",
+    html_favicon_url = "https://kreatoo.github.io/BlazeSSL/BlazeSSL-icon.svg"
+)]
+
 use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
 use core::{fmt, mem, ptr};
 use std::ffi::CString;
@@ -15,6 +85,9 @@ use rustls::{
 
 use not_thread_safe::Shared;
 use x509::{OwnedVerifyParam, OwnedX509NameStack, OwnedX509Stack, OwnedX509Store};
+
+#[cfg(doc)]
+pub mod manual;
 
 mod bio;
 mod cache;
@@ -425,7 +498,9 @@ static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
     &TLS_PSK_WITH_AES_128_GCM_SHA256,
 ];
 
-/// Backs a server-side SSL_SESSION object
+/// An `SSL_SESSION`: what a connection needs to resume a session later.
+///
+/// A server keeps these in its cache. A client keeps its rustls values in [`client_session`].
 pub struct SslSession {
     id: Vec<u8>,
     value: Vec<u8>,
@@ -683,6 +758,10 @@ impl fmt::Debug for SslSession {
     }
 }
 
+/// The state of one `SSL_CTX`.
+///
+/// It holds the settings that [`Ssl::new`] copies, the session cache and the ticket keys. Its
+/// users share it through a `Shared` cell from [`not_thread_safe`].
 pub struct SslContext {
     method: &'static SslMethod,
     ex_data: ex_data::ExData,
@@ -1201,6 +1280,9 @@ impl RefusedSettings {
     }
 }
 
+/// The state of one `SSL`: its settings, its `BIO` objects and its connection.
+///
+/// [`connection`] takes the connection out of this while a call uses it.
 struct Ssl {
     ctx: ContextRef,
     /// Set from the context by `SSL_new`, and by `SSL_set_ssl_method` afterwards.
@@ -1310,7 +1392,9 @@ struct Ssl {
     randoms: connection::Randoms,
 }
 
-/// Small, because every call takes it out of the `SSL` and puts it back.
+/// The connection of an `SSL`, in the state that the next call needs.
+///
+/// It is small, because every call takes it out of the `SSL` and puts it back.
 enum ConnState {
     Nothing,
     /// The connection is taken out by `connection::Io`, and application code may be running.

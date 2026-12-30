@@ -1,5 +1,9 @@
+//! Stand-ins for the libcrypto functions that the library calls, for Miri.
+//!
+//! Miri cannot run the C code of libcrypto. So these are Rust versions of the functions that the library
+//! calls, and Miri can check them. Only `cfg(miri)` builds include this module.
+
 use core::ptr;
-/// Shims for functions we call, written in rust so they are visible to miri.
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 pub struct X509_STORE(());

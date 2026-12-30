@@ -1,3 +1,9 @@
+//! The session cache of a server, and the view of it for one connection.
+//!
+//! Each `SSL_CTX` holds a [`SessionCaches`]. It keeps the sessions that the server stores in its
+//! [`ServerSessionStorage`]. Each server connection gets a [`SingleServerCache`], which applies the
+//! resumption settings of that connection. When the storage is full, it removes the oldest sessions.
+
 use core::ffi::c_int;
 use core::{mem, ptr};
 use std::collections::BTreeMap;

@@ -1,3 +1,9 @@
+//! Certificates, chains, names and stores, as libcrypto's `X509` objects.
+//!
+//! [`OwnedX509`] owns one reference to an `X509`. [`OwnedX509Stack`] owns a stack of them, and
+//! [`OwnedX509Store`] owns a trust store. [`OwnedX509NameStack`] holds a list of CA names. The types convert
+//! to and from the DER values that rustls uses.
+
 use core::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_void, CStr};
 use core::{ptr, slice};
 

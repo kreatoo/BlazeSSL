@@ -603,9 +603,9 @@ entry! {
     }
 }
 
-// The library context and property query only matter for fetching algorithms, which the
-// encoding does not use.
 entry! {
+    /// The library context and property query only matter for fetching algorithms, which the
+    /// encoding does not use.
     pub fn _d2i_SSL_SESSION_ex(
         a: *mut *mut SSL_SESSION,
         pp: *mut *const c_uchar,

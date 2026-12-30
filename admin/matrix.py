@@ -1,24 +1,55 @@
 #!/usr/bin/env python3
+"""Write the function matrix to MATRIX.md and to docs/manual/functions.md.
+
+The table lists every name that OpenSSL 3 or OpenSSL 4 exports from libssl. The chapter in
+docs/manual/functions.md shows the same table in the documentation site.
+"""
 
 from pathlib import Path
 import re
 
 root = Path(__file__).resolve().parent.parent
-lines = open(root / "abi" / "openssl-3.num", "r").readlines()
 
+
+def read_num(name):
+    items = {}
+    for l in open(root / "abi" / name, "r").readlines():
+        l = l.strip()
+        if not l or l[0] == "#":
+            continue
+        name_, ord, ver, flags = l.split()
+        exist, _, type, flags = flags.split(":")
+        flags = set(flags.strip().split(","))
+        flags.discard("")
+        assert type == "FUNCTION"
+        if exist == "EXIST":
+            items[name_] = flags
+    return items
+
+
+def read_pages():
+    pages = {}
+    for l in open(root / "abi" / "openssl-manpages.txt", "r").readlines():
+        l = l.strip()
+        if not l or l[0] == "#":
+            continue
+        name, page = l.split()
+        pages[name] = page
+    return pages
+
+
+num3 = read_num("openssl-3.num")
+num4 = read_num("openssl-4.num")
 items = {}
+for name in sorted(set(num3) | set(num4)):
+    items[name] = num4.get(name, num3.get(name, set()))
+libs = {}
+for name in items:
+    libs[name] = ", ".join(
+        lib for lib, num in (("3", num3), ("4", num4)) if name in num
+    )
 
-for l in lines:
-    l = l.strip()
-    if not l or l[0] == "#":
-        continue
-    name, ord, ver, flags = l.split()
-    exist, _, type, flags = flags.split(":")
-    flags = set(flags.strip().split(","))
-    flags.discard("")
-    assert type == "FUNCTION"
-    if exist == "EXIST":
-        items[name] = flags
+pages = read_pages()
 
 
 def flags(f):
@@ -28,21 +59,27 @@ def flags(f):
 
 
 def curl_p(name):
-    return ":white_check_mark:" if name in CURL else ""
+    return "✅" if name in CURL else ""
 
 
 def nginx_p(name):
-    return ":white_check_mark:" if name in NGINX else ""
+    return "✅" if name in NGINX else ""
 
 
 def haproxy_p(name):
-    return ":white_check_mark:" if name in HAPROXY else ""
+    return "✅" if name in HAPROXY else ""
 
 
 def impl_p(name):
     if impls.get(name):
-        return ":white_check_mark:"
-    return ":exclamation: [^stub]"
+        return "✅"
+    return "⚠️ [^stub]"
+
+
+def symbol(name):
+    if name in pages:
+        return "[`%s`](https://docs.openssl.org/master/man3/%s/)" % (name, pages[name])
+    return "`%s`" % name
 
 
 def read_impls():
@@ -363,26 +400,18 @@ TLS_client_method
 TLS_server_method
 """.split())
 
-print("| Symbol | curl[^curl] | nginx[^nginx] | haproxy[^haproxy] | implemented? |")
-print("|---|---|---|---|---|")
-for i in sorted(items.keys()):
-    print(
-        "| `"
-        + i
-        + "` "
-        + flags(items[i])
-        + " | "
-        + curl_p(i)
-        + " | "
-        + nginx_p(i)
-        + " | "
-        + haproxy_p(i)
-        + " | "
-        + impl_p(i)
-        + " |"
-    )
 
-print("""
+TABLE_HEADER = "| Symbol | Libraries | curl[^curl] | nginx[^nginx] | haproxy[^haproxy] | implemented? |"
+
+INTRO = """The table lists every function that libssl exports in OpenSSL 3 or OpenSSL 4. The Libraries column
+says which of them exports it. A check mark in the implemented column means that BlazeSSL implements the function.
+A warning sign means that the function is a stub. A stub reports that the function is not supported.
+
+The curl, nginx and haproxy columns mark the functions that these programs need. The symbol links to the
+OpenSSL manual page for the function, where there is one.
+"""
+
+FOOTNOTES = """
 [^stub]: symbol exists, but just returns an error.
 [^deprecatedin_1_1_0]: deprecated in openssl 1.1.0
 [^deprecatedin_3_0]: deprecated in openssl 3.0
@@ -407,4 +436,36 @@ print("""
 [^engine]: openssl ENGINE-specific
 [^curl]: combined requirements of curl 7.81.0-1ubuntu1.15 (ubuntu 22.04), and curl 8.5.0 (ubuntu 24.04)
 [^nginx]: combined requirements of nginx 1.18.0-6ubuntu14.4 (ubuntu 22.04), and nginx 1.24.0 (ubuntu 24.04), and fedora nginx 1.26.1-1.fc40
-[^haproxy]: haproxy 2.8.5-1ubuntu3.3 (ubuntu 24.04)""")
+[^haproxy]: haproxy 2.8.5-1ubuntu3.3 (ubuntu 24.04)"""
+
+
+def table():
+    lines = [TABLE_HEADER, "|---|---|---|---|---|---|"]
+    for i in sorted(items.keys()):
+        lines.append(
+            "| "
+            + symbol(i)
+            + " | "
+            + libs[i]
+            + " | "
+            + curl_p(i)
+            + " | "
+            + nginx_p(i)
+            + " | "
+            + haproxy_p(i)
+            + " | "
+            + impl_p(i)
+            + " |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def body():
+    # A blank line between the definitions keeps each one a separate paragraph.
+    footnotes = FOOTNOTES.replace("\n[^", "\n\n[^")
+    return INTRO + "\n" + table() + footnotes + "\n"
+
+
+if __name__ == "__main__":
+    (root / "MATRIX.md").write_text("# Function matrix\n\n" + body())
+    (root / "docs" / "manual" / "functions.md").write_text("# Function matrix\n\n" + body())

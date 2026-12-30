@@ -1,3 +1,9 @@
+//! Certified keys: the certificates and private keys that a server or a client offers.
+//!
+//! The application adds them with functions such as `SSL_CTX_use_certificate` and
+//! `SSL_CTX_use_PrivateKey`. [`CertifiedKeySet`] keeps them by signature algorithm. A resolver then picks
+//! the key that matches the algorithms that the peer accepts.
+
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Mutex};

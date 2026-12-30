@@ -1,3 +1,10 @@
+//! Calls from the library to the application's callbacks.
+//!
+//! The application sets its callbacks with functions such as `SSL_CTX_set_info_callback`. This module
+//! stores them and calls them. [`SslCallbackContext`] records the `SSL` pointer of the current call, in a
+//! thread-local value. A callback may call the library on the same `SSL`. So no borrow of the `SSL` may
+//! be held while a callback runs. See [`crate::not_thread_safe`].
+
 use core::cell::RefCell;
 use core::ffi::{c_int, c_uchar, c_void};
 use core::{ptr, slice};
@@ -62,7 +69,7 @@ thread_local! {
     static SSL_CALLBACK_CONTEXT: RefCell<Option<*mut SSL>> = const { RefCell::new(None) };
 }
 
-/// Configuration needed to call [`invoke_alpn_callback`] later
+/// The application's ALPN callback, and its argument.
 #[derive(Debug, Clone)]
 pub struct AlpnCallbackConfig {
     pub cb: SSL_CTX_alpn_select_cb_func,
@@ -116,7 +123,7 @@ impl Default for AlpnCallbackConfig {
     }
 }
 
-/// Configuration needed to call [`invoke_cert_callback`] later
+/// The application's certificate callback, and its argument.
 #[derive(Debug, Clone)]
 pub struct CertCallbackConfig {
     pub cb: SSL_CTX_cert_cb_func,
@@ -152,7 +159,7 @@ impl Default for CertCallbackConfig {
     }
 }
 
-/// Configuration needed to call [`invoke_servername_callback`] later
+/// The application's server name callback, and its argument.
 #[derive(Debug, Clone)]
 pub struct ServerNameCallbackConfig {
     pub cb: SSL_CTX_servername_callback_func,

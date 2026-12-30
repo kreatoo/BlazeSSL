@@ -1,7 +1,8 @@
 # Programs' own TLS tests
 
-These programs were built on arm64, and their own TLS tests were run with OpenSSL and then with our library, on
-30 December 2026. Each time it was checked which library was in use. The scripts are in [ci/programs](../ci/programs).
+These programs were built on arm64. Their own TLS tests ran with OpenSSL, and then with BlazeSSL. The runs took
+place on 30 December 2026. Each run checked which library was in use. The scripts are in
+[ci/programs](https://github.com/kreatoo/BlazeSSL/blob/main/ci/programs).
 
 ## OpenSSL 3
 
@@ -31,31 +32,32 @@ Ubuntu 26.10 with OpenSSL 4.0.3, `libssl.so.4`.
 | Redis 7.4.12 | 3463 pass | 2 tests fail, 3456 checks pass | `ac6f9ff` |
 | Valkey 8.0.14 | 4127 pass | 2 tests fail, 4114 checks pass | `ac6f9ff` |
 
-- What fails with OpenSSL itself, in PostgreSQL and in MariaDB's `main.ssl_crl`, expects the words of an error message that
-  OpenSSL 4 changed.
-- The Tcl client of Redis and Valkey used Debian 13's OpenSSL 3, because it does not exist for OpenSSL 4 and Tcl 8.6. Their
-  servers used `libssl.so.4`.
-- MariaDB counts variants of a test separately here, so the numbers differ from those above.
+- The failures with OpenSSL itself, in PostgreSQL and in MariaDB's `main.ssl_crl`, come from an error message
+  that OpenSSL 4 changed. These tests expect the words of the old message.
+- The Tcl client of Redis and Valkey used Debian 13's OpenSSL 3, because the client does not exist for OpenSSL 4 and
+  Tcl 8.6. Their servers used `libssl.so.4`.
+- MariaDB counts the variants of a test separately here. So its numbers differ from the numbers above.
 
-The numbers of checks for Redis and Valkey vary from run to run: a test of replication cuts connections at random for 20
-seconds, and counts each cut. The logs with OpenSSL 4 were compared by name. The same tests ran, except for the two below.
+The numbers of checks for Redis and Valkey vary from run to run. A replication test cuts connections at random
+for 20 seconds, and counts each cut. The logs with OpenSSL 4 were compared by name. The same tests ran, except
+for the two tests below.
 
 ## What fails
 
-All of these need cipher suites with CBC and static RSA, which rustls does not have on purpose:
+All of these tests need cipher suites with CBC and static RSA. rustls does not have these suites, by design.
 
-- Redis and Valkey: `TLS: Verify tls-ciphers behaves as expected` and `TLS: Verify tls-prefer-server-ciphers behaves as
-  expected` use `AES128-SHA256` and `AES256-SHA256`. The first one ends the whole run, so the other checks were run with
-  `--skiptest` for these two.
+- Redis and Valkey: `TLS: Verify tls-ciphers behaves as expected` and `TLS: Verify tls-prefer-server-ciphers
+  behaves as expected` use `AES128-SHA256` and `AES256-SHA256`. The first test ends the whole run. So the other
+  checks ran with `--skiptest` for these two tests.
 - MariaDB: `main.ssl_cipher` uses `AES256-SHA`.
 
 ## What these tests found
 
-They found these mistakes, which are fixed and have tests in `tests/compare.rs`:
+These mistakes were found, and fixed. Each one has a test in `tests/compare.rs`:
 
 - Certificates of X.509 version 1 were refused.
 - Errors had codes but no text.
 - `SSL_CTX_check_private_key` always said yes.
-- A client did not call `SSL_CTX_set_cert_cb`'s callback.
-- `BIO_f_ssl` had no methods, which Tcl's TLS client needs.
+- A client did not call the callback of `SSL_CTX_set_cert_cb`.
+- `BIO_f_ssl` had no methods. Tcl's TLS client needs them.
 - RSA-PSS keys and `TLSv1_2_method` were missing.

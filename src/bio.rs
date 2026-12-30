@@ -1,3 +1,11 @@
+//! The `BIO` objects that carry the bytes of a connection.
+//!
+//! The application gives each `SSL` a read `BIO` and a write `BIO`, or a file descriptor. [`Bio`] reads and
+//! writes through them. It also keeps the `errno` of a failed call, and whether a record is only partly read.
+//!
+//! This module declares the `BIO` types. `openssl_sys` does not declare the internal type of `BIO_METHOD`.
+//! [`Bio`] releases the references it owns on drop.
+
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::{mem, ptr};
 use std::io;

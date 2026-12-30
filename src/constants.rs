@@ -1,3 +1,8 @@
+//! Names and numbers that OpenSSL reports, for rustls's values.
+//!
+//! The functions here map rustls's alert descriptions, named groups and signature schemes to the names
+//! and numbers that OpenSSL uses.
+
 use core::ffi::{c_int, CStr};
 use openssl_sys::{
     NID_X9_62_id_ecPublicKey, NID_X9_62_prime256v1, NID_rsaEncryption, NID_rsassaPss,

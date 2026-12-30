@@ -1,3 +1,9 @@
+//! The error queue, and the codes and texts that OpenSSL reports.
+//!
+//! [`Error`] is what a failed function puts on the OpenSSL error queue. It holds a library, a reason and an
+//! optional text. Each reason is a code of libssl, a text from rustls, or an alert. [`load_strings`] gives
+//! the texts of the codes to libcrypto.
+
 use core::ffi::{c_int, c_long, c_ulong};
 use core::ptr;
 use std::ffi::{CStr, CString};
@@ -172,6 +178,7 @@ impl From<Reason> for c_int {
     }
 }
 
+/// An error on the OpenSSL error queue, and the value that a failed function returns.
 #[derive(Debug)]
 pub struct Error {
     lib: Lib,

@@ -44,6 +44,10 @@ test: all
 integration: all
 	${CARGO} test $(CARGOFLAGS) -- --ignored
 
+# The same command as the documentation job in CI. Warnings are errors.
+doc: check-openssl
+	RUSTDOCFLAGS="-D warnings" ${CARGO} doc --locked --no-deps --document-private-items
+
 target:
 	mkdir -p $@
 
@@ -148,4 +152,4 @@ test-package-fedora-40: package-rpm
 
 ALWAYS: ;
 
-.PHONY: all clean test integration format format-check package package-deb package-rpm ALWAYS test-package test-package-deb check-openssl
+.PHONY: all clean test integration doc format format-check package package-deb package-rpm ALWAYS test-package test-package-deb check-openssl

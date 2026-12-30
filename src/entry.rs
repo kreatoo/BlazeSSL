@@ -1,7 +1,15 @@
-//! This file contains all the libssl entrypoints that we implement.
+//! The exported functions of libssl.
 //!
-//! It should mainly be concerned with mapping these calls up to
-//! the safe APIs implemented elsewhere.
+//! Each function in this module, and in the submodules of `entry/`, is an entry point. The C code calls
+//! it with the name of the OpenSSL function. In this source, the name starts with `_`. The build script
+//! renames it to the name without `_`, and gives it the symbol version of OpenSSL. See the crate
+//! documentation.
+//!
+//! The entry points use the `entry!` macro. The `entry_stub!` macro is for the names that are not
+//! written. An entry point should only change its arguments into Rust values. Then it calls code in
+//! another module and returns the result. The submodules group the functions by topic.
+//!
+//! [`SSL`] and [`SSL_CTX`] are the Rust types of the C objects `SSL` and `SSL_CTX`.
 
 use core::{mem, ptr};
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_void};
@@ -31,10 +39,10 @@ use crate::verifier::{ssl_ex_data_index, ChainCallback};
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::{conf, quic, ContextRef, HandshakeState};
 
-/// Makes a entry function definition.
+/// Makes an entry function definition.
 ///
-/// The body is wrapped in `ffi_panic_boundary`, the name is `#[no_mangle]`,
-/// and is `extern "C"`.
+/// The macro wraps the body in `ffi_panic_boundary`. The function is `#[no_mangle]` and `extern "C"`.
+/// The macro copies the doc comments above the invocation to the function.
 ///
 /// See also `build.rs`:
 ///
@@ -42,7 +50,8 @@ use crate::{conf, quic, ContextRef, HandshakeState};
 ///   versioning happening there,
 /// - the name should appear in the list of all entry points there.
 macro_rules! entry {
-    (pub fn $name:ident($($aname:ident: $aty:ty),*$(,)?) $body:block) => {
+    ($(#[$doc:meta])* pub fn $name:ident($($aname:ident: $aty:ty),*$(,)?) $body:block) => {
+        $(#[$doc])*
         #[no_mangle]
         pub extern "C" fn $name($($aname: $aty),*) {
             ffi_panic_boundary! {
@@ -56,7 +65,8 @@ macro_rules! entry {
             }
         }
     };
-    (pub fn $name:ident($($aname:ident: $aty:ty),*$(,)?) -> $ret:ty $body:block) => {
+    ($(#[$doc:meta])* pub fn $name:ident($($aname:ident: $aty:ty),*$(,)?) -> $ret:ty $body:block) => {
+        $(#[$doc])*
         #[no_mangle]
         pub extern "C" fn $name($($aname: $aty),*) -> $ret {
             ffi_panic_boundary! {
@@ -1719,7 +1729,7 @@ impl Castable for SSL_CONF_CTX {
 
 /// Normal OpenSSL return value convention success indicator.
 ///
-/// Compare [`crate::ffi::MysteriouslyOppositeReturnValue`].
+/// Compare [`crate::error::MysteriouslyOppositeReturnValue`].
 const C_INT_SUCCESS: c_int = 1;
 
 const SSL_MAX_SID_CTX_LENGTH: usize = 32;

@@ -1,6 +1,10 @@
-//! Violently borrowed from rustls-ffi.
+//! Helpers that turn C pointers into Rust values, and back.
 //!
-//! TODO: undo that.
+//! Each exported C type has a Rust type, which implements [`Castable`]. The `Castable` type sets the kind of
+//! pointer that the application holds: a `Box`, an `Arc`, or a reference. The helpers convert between the
+//! pointer and the Rust value. They return nothing for a `NULL` pointer.
+//!
+//! Some of this code started as a copy of parts of rustls-ffi.
 
 use core::ffi::{c_char, CStr};
 use std::mem;
@@ -30,7 +34,7 @@ impl OwnershipMarker for OwnershipArc {}
 
 impl OwnershipMarker for OwnershipRef {}
 
-/// `Castable` represents the relationship between a snake case type (like [`client::rustls_client_config`])
+/// `Castable` represents the relationship between a snake case type (like `SSL`)
 /// and the corresponding Rust type (like [`rustls::ClientConfig`]), specified as the associated type
 /// `RustType`. Each `Castable` also has an associated type `Ownership` specifying one of the
 /// [`OwnershipMarker`] types, [`OwnershipBox`], [`OwnershipArc`] or [`OwnershipRef`].
@@ -263,7 +267,7 @@ where
 }
 
 /// If the provided pointer to a [`Castable`] is non-null, convert it to a mutable reference using
-/// [`try_from_mut`]. Otherwise, return [`rustls_result::NullParameter`], or an appropriate default
+/// [`try_from_mut`]. Otherwise, return an error, or an appropriate default
 /// (`false`, `0`, `NULL`) based on the context. See [`try_from_mut`] for more information.
 macro_rules! try_mut_from_ptr {
     ( $var:ident ) => {
@@ -305,13 +309,13 @@ macro_rules! try_ref_from_ptr {
 pub(crate) use try_ref_from_ptr;
 
 /// If the provided pointer to a [`Castable`] is non-null, convert it to a reference to an `Arc` over
-/// the underlying rust type using [`try_arc_from`].
+/// the underlying rust type using [`clone_arc`].
 ///
 /// Otherwise, raise and return a `crate::error::Error::null_pointer()` error.
 /// In the two-argument version, the error code returned can be specified to
 /// deal with inconsistent return value usages (eg. `SSL_read`).
 ///
-/// See [`try_arc_from`] for more information.
+/// See [`clone_arc`] for more information.
 macro_rules! try_clone_arc {
     ( $var:ident ) => {
         match $crate::ffi::clone_arc($var) {

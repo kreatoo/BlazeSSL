@@ -78,6 +78,31 @@ jobs:
       - name: Check C formatting
         run: make format-check
 
+  docs:
+    name: Documentation
+    runs-on: ubuntu-24.04
+    # The same image as the documentation site, see docs.yml.
+    container: ubuntu:26.10
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl libssl-dev lld make pkg-config
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build documentation
+        run: make doc
+
   clippy:
     name: Clippy
     runs-on: ubuntu-24.04

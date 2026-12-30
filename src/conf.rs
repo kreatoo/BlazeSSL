@@ -1,4 +1,7 @@
-/// Implementation of the `SSL_CONF_*` API functions.
+//! The `SSL_CONF_*` functions: named commands that change the settings of an `SSL_CTX` or `SSL`.
+//!
+//! [`SslConfigCtx`] holds the state of one `SSL_CONF_CTX`. A command name, such as a cipher list or a protocol
+//! version, sets one setting. A command that names a file reads it as `SSL_CTX_use_certificate_chain_file` does.
 use std::ffi::CString;
 use std::os::raw::{c_int, c_uint};
 use std::sync::Arc;

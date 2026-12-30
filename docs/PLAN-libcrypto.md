@@ -1,7 +1,7 @@
 # libcrypto plan
 
-BlazeSSL should replace all of OpenSSL, so it needs a drop-in `libcrypto.so.3` and `libcrypto.so.4` beside the
-two libssl libraries.
+BlazeSSL should replace all of OpenSSL. So it needs a drop-in `libcrypto.so.3` and `libcrypto.so.4` beside the two
+libssl libraries.
 
 ## How big it is
 
@@ -11,9 +11,10 @@ two libssl libraries.
 | Functions in OpenSSL 4.1.1 | 628 | 5,733 |
 | Common to both lines | 588 | 5,682 |
 
-We scanned every package that depends on OpenSSL in Debian 13 (916) and Arch (573). Leaving out OpenSSL's own
-packages, 880 Debian packages call libcrypto directly, and 418 of those do not use libssl at all. Together
-they use 2,954 libcrypto functions, about half of what it exports. The median package uses 28.
+We scanned every package that depends on OpenSSL. Debian 13 has 916 such packages, and Arch has 573. Leaving out
+OpenSSL's own packages, 880 Debian packages call libcrypto directly. Of these, 418 do not use libssl at all. Together,
+they use 2,954 libcrypto functions. That is about half of the functions that libcrypto exports. The median package
+uses 28.
 
 | Family | Exported by 4.1.1 | Used by packages |
 |---|---:|---:|
@@ -31,25 +32,25 @@ they use 2,954 libcrypto functions, about half of what it exports. The median pa
 | Big numbers | 201 | 109 |
 | Other | 89 | 18 |
 
-Data: `docs/research/program-usage.json`, made with `admin/scan-programs.py`.
+The data is in `docs/research/program-usage.json`. It was made with `admin/scan-programs.py`.
 
 ## Approach: forward first, then replace
 
-Our libcrypto exports every function from the start and passes each call to the original library, which it
-loads privately. Families of functions are then replaced with our own code, one at a time. Programs keep
-working throughout, because anything we have not written still reaches the original.
+From the start, our libcrypto exports every function. It passes each call to the original library, which it loads
+privately. Then we replace families of functions with our own code, one family at a time. Programs keep working
+throughout. Anything that we have not written still reaches the original.
 
-A prototype forwarding all 5,859 functions of Debian 13's library worked for the `openssl` command, curl, nginx,
-Python and ssh-keygen. Two findings from it are now rules:
+A prototype forwarded all 5,859 functions of the Debian 13 library. It worked for the `openssl` command, curl, nginx,
+Python and ssh-keygen. Two findings from the prototype are now rules:
 
-- Load the original with `RTLD_DEEPBIND`. Without it, 3,491 of its internal calls came back through our library,
-  where they would reach our replacements with the original's private objects. With it, none did.
-- Replace a type and every function that touches it together. An object made by our code must never reach the
-  original, and the other way round. Where a family boundary cuts through a type, our object keeps a matching
-  original object and the forwarding code swaps them.
+- Load the original with `RTLD_DEEPBIND`. Without it, 3,491 of its internal calls came back through our library. They
+  would reach our replacements with the original's private objects. With it, none did.
+- Replace a type, and every function that uses it, at the same time. An object that our code made must never reach
+  the original. The reverse is also true. Where a family boundary cuts through a type, our object keeps a matching
+  original object. The forwarding code swaps them.
 
-Algorithms come from AWS-LC, with RustCrypto for older ones it lacks. Parsing of certificates, keys and messages
-is written in Rust, which is where memory safety helps most.
+Algorithms come from AWS-LC. Older algorithms that AWS-LC lacks come from RustCrypto. Parsing of certificates, keys
+and messages is written in Rust. Memory safety helps most there.
 
 ## Stages
 
@@ -63,19 +64,19 @@ is written in Rust, which is where memory safety helps most.
 | C5. Containers | PKCS#7, PKCS#12, CMS, OCSP, timestamps, CT | Same |
 | C6. Standalone | Run without the original installed | Common packages work without it |
 
-Every replaced function is tested against the original in the same process, on the same inputs.
+C0 can start beside libssl phase 1. The two share no code. C1 follows when the libssl base is sound.
 
-C0 can start beside libssl phase 1, because it shares no code with it. C1 follows once the libssl base is sound.
+Every replaced function is tested against the original in the same process, on the same inputs.
 
 ## Limits
 
-- **Certification.** Our library is not a validated FIPS module. Systems that need one must keep the original.
-- **Plug-ins.** Hardware keys, TPMs and other providers and engines keep working only while the original is
-  installed. 73 Debian packages use provider functions and 74 use engine functions.
-- **System-wide use comes last.** apt, systemd, sudo and OpenSSH all load libcrypto, so a bug can lock people out of
-  a machine. Until C6 it is switched on per program.
+- **Certification.** BlazeSSL is not a validated FIPS module. Systems that need one must keep the original library.
+- **Plug-ins.** Hardware keys, TPMs and other providers and engines work only while the original is installed. 73
+  Debian packages use provider functions. 74 use engine functions.
+- **System-wide use comes last.** apt, systemd, sudo and OpenSSH all load libcrypto. So a bug can lock people out of a
+  machine. Until C6, users switch it on for one program at a time.
 
 ## Relation to libssl
 
-libssl keeps using only public libcrypto functions, so it works on the system's libcrypto or on ours, and each
-library can be adopted without the other.
+libssl uses only public libcrypto functions. So it works with the system's libcrypto, or with ours. Each library can be
+adopted without the other.

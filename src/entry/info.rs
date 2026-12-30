@@ -95,8 +95,8 @@ entry! {
     }
 }
 
-// OpenSSL does nothing here either.
 entry! {
+    /// OpenSSL does nothing here either.
     pub fn _SSL_set_debug(_ssl: *mut SSL, _debug: c_int) {}
 }
 

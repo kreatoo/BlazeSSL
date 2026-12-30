@@ -1,3 +1,7 @@
+//! Application data on an `SSL`, an `SSL_CTX` or an `SSL_SESSION`: the `CRYPTO_EX_DATA` API.
+//!
+//! [`ExData`] holds one `CRYPTO_EX_DATA` for the object that owns it. The owner is needed to free the data. [`ExData::set`] stores a pointer for an index, and [`ExData::get`] reads it back.
+
 use core::ffi::{c_int, c_void};
 use core::{mem, ptr};
 
