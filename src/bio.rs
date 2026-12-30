@@ -297,6 +297,11 @@ impl Bio {
         self.read
     }
 
+    /// How many bytes may be read now, up to the end of a record or of its header.
+    pub fn allowance(&self) -> usize {
+        self.record_limit.allowance()
+    }
+
     /// Returns `write`.
     ///
     /// See `SSL_get_wbio` docs for semantics, and confirmation
@@ -313,8 +318,7 @@ impl Bio {
 /// that).  Anything belonging to a later record stays in the underlying
 /// socket, so the caller's poll loop still sees it as readable.
 ///
-/// rustls, by contrast, hands `read_tls` a large buffer and takes
-/// everything the transport will give it.  Doing that here breaks callers
+/// Taking everything the transport will give would break callers
 /// like haproxy: if the client's `Finished` and its first application data
 /// arrive in one segment we swallow both, the caller completes the
 /// handshake, subscribes for a read event that can never arrive, and the

@@ -63,23 +63,23 @@ impl EvpPkey {
         ctx.sign(message)
     }
 
-    pub fn algorithm(&self) -> rustls::SignatureAlgorithm {
+    pub fn algorithm(&self) -> rustls::crypto::SignatureAlgorithm {
         if self.is_rsa_type() {
-            rustls::SignatureAlgorithm::RSA
+            rustls::crypto::SignatureAlgorithm::RSA
         } else if self.is_ecdsa_type() {
-            rustls::SignatureAlgorithm::ECDSA
+            rustls::crypto::SignatureAlgorithm::ECDSA
         } else if self.is_ed25519_type() {
-            rustls::SignatureAlgorithm::ED25519
+            rustls::crypto::SignatureAlgorithm::ED25519
         } else if self.is_ed448_type() {
-            rustls::SignatureAlgorithm::ED448
+            rustls::crypto::SignatureAlgorithm::ED448
         } else {
-            rustls::SignatureAlgorithm::Unknown(0)
+            rustls::crypto::SignatureAlgorithm(0)
         }
     }
 
     /// Whether TLS has certificates with this kind of key.
     pub fn is_for_certificates(&self) -> bool {
-        self.algorithm() != rustls::SignatureAlgorithm::Unknown(0) || self.is_a(c"DSA")
+        self.algorithm() != rustls::crypto::SignatureAlgorithm(0) || self.is_a(c"DSA")
     }
 
     /// An RSA key restricted to PSS signatures, which OpenSSL keeps apart from plain RSA
@@ -440,7 +440,7 @@ mod tests {
                 .unwrap();
         let key = new_from_der_bytes(der).unwrap();
         println!("{key:?}");
-        assert_eq!(key.algorithm(), rustls::SignatureAlgorithm::RSA);
+        assert_eq!(key.algorithm(), rustls::crypto::SignatureAlgorithm::RSA);
         assert_eq!(
             key.sign(rsa_pkcs1_sha256().as_ref(), b"hello")
                 .unwrap()

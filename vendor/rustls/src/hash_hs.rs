@@ -3,10 +3,7 @@ use alloc::vec::Vec;
 use core::mem;
 
 use crate::crypto::hash;
-use crate::msgs::codec::Codec;
-use crate::msgs::enums::HashAlgorithm;
-use crate::msgs::handshake::HandshakeMessagePayload;
-use crate::msgs::message::{Message, MessagePayload};
+use crate::msgs::{Codec, HandshakeAlignedProof, HandshakeMessagePayload, Message, MessagePayload};
 
 /// Early stage buffering of handshake payloads.
 ///
@@ -121,22 +118,21 @@ impl HandshakeHash {
         self
     }
 
-    /// Get the hash value if we were to hash `extra` too,
-    /// using hash function `hash`.
+    /// Get the hash value if we were to hash `extra` too.
     pub(crate) fn hash_given(&self, extra: &[u8]) -> hash::Output {
         let mut ctx = self.ctx.fork();
         ctx.update(extra);
         ctx.finish()
     }
 
-    pub(crate) fn into_hrr_buffer(self) -> HandshakeHashBuffer {
+    pub(crate) fn into_hrr_buffer(self, _proof: &HandshakeAlignedProof) -> HandshakeHashBuffer {
         let old_hash = self.ctx.finish();
         let old_handshake_hash_msg =
             HandshakeMessagePayload::build_handshake_hash(old_hash.as_ref());
 
         HandshakeHashBuffer {
+            buffer: old_handshake_hash_msg.encoding(),
             client_auth_enabled: self.client_auth.is_some(),
-            buffer: old_handshake_hash_msg.get_encoding(),
         }
     }
 
@@ -151,7 +147,7 @@ impl HandshakeHash {
         let old_handshake_hash_msg =
             HandshakeMessagePayload::build_handshake_hash(old_hash.as_ref());
 
-        self.add_raw(&old_handshake_hash_msg.get_encoding());
+        self.add_raw(&old_handshake_hash_msg.encoding());
     }
 
     /// Get the current hash value.
@@ -162,14 +158,8 @@ impl HandshakeHash {
     /// Takes this object's buffer containing all handshake messages
     /// so far.  This method only works once; it resets the buffer
     /// to empty.
-    #[cfg(feature = "tls12")]
     pub(crate) fn take_handshake_buf(&mut self) -> Option<Vec<u8>> {
         self.client_auth.take()
-    }
-
-    /// The hashing algorithm
-    pub(crate) fn algorithm(&self) -> HashAlgorithm {
-        self.provider.algorithm()
     }
 }
 
@@ -183,22 +173,20 @@ impl Clone for HandshakeHash {
     }
 }
 
-#[cfg(test)]
-#[macro_rules_attribute::apply(test_for_each_provider)]
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod tests {
-    use super::provider::hash::SHA256;
     use super::*;
-    use crate::crypto::hash::Hash;
+    use crate::crypto::cipher::{EncodableVersion, Payload};
+    use crate::crypto::test_provider::SHA256;
     use crate::enums::ProtocolVersion;
-    use crate::msgs::base::Payload;
-    use crate::msgs::handshake::{HandshakeMessagePayload, HandshakePayload};
+    use crate::msgs::{HandshakeMessagePayload, HandshakePayload};
 
     #[test]
     fn hashes_correctly() {
         let mut hhb = HandshakeHashBuffer::new();
         hhb.add_raw(b"hello");
         assert_eq!(hhb.buffer.len(), 5);
-        let mut hh = hhb.start_hash(&SHA256);
+        let mut hh = hhb.start_hash(SHA256);
         assert!(hh.client_auth.is_none());
         hh.add_raw(b"world");
         let h = hh.current_hash();
@@ -213,19 +201,19 @@ mod tests {
     fn hashes_message_types() {
         // handshake protocol encoding of 0x0e 00 00 00
         let server_hello_done_message = Message {
-            version: ProtocolVersion::TLSv1_2,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
             payload: MessagePayload::handshake(HandshakeMessagePayload(
                 HandshakePayload::ServerHelloDone,
             )),
         };
 
         let app_data_ignored = Message {
-            version: ProtocolVersion::TLSv1_3,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
             payload: MessagePayload::ApplicationData(Payload::Borrowed(b"hello")),
         };
 
         let end_of_early_data_flight = Message {
-            version: ProtocolVersion::TLSv1_3,
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
             payload: MessagePayload::HandshakeFlight(Payload::Borrowed(b"\x05\x00\x00\x00")),
         };
 
@@ -234,8 +222,9 @@ mod tests {
         hhb.add_message(&server_hello_done_message);
         hhb.add_message(&app_data_ignored);
         hhb.add_message(&end_of_early_data_flight);
+
         assert_eq!(
-            hhb.start_hash(&SHA256)
+            hhb.start_hash(SHA256)
                 .current_hash()
                 .as_ref(),
             SHA256
@@ -244,7 +233,7 @@ mod tests {
         );
 
         // non-buffered mode
-        let mut hh = HandshakeHashBuffer::new().start_hash(&SHA256);
+        let mut hh = HandshakeHashBuffer::new().start_hash(SHA256);
         hh.add_message(&server_hello_done_message);
         hh.add_message(&app_data_ignored);
         hh.add_message(&end_of_early_data_flight);
@@ -256,20 +245,21 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tls12")]
     #[test]
     fn buffers_correctly() {
         let mut hhb = HandshakeHashBuffer::new();
         hhb.set_client_auth_enabled();
         hhb.add_raw(b"hello");
         assert_eq!(hhb.buffer.len(), 5);
-        let mut hh = hhb.start_hash(&SHA256);
+
+        let mut hh = hhb.start_hash(SHA256);
         assert_eq!(
             hh.client_auth
                 .as_ref()
                 .map(|buf| buf.len()),
             Some(5)
         );
+
         hh.add_raw(b"world");
         assert_eq!(
             hh.client_auth
@@ -277,6 +267,7 @@ mod tests {
                 .map(|buf| buf.len()),
             Some(10)
         );
+
         let h = hh.current_hash();
         let h = h.as_ref();
         assert_eq!(h[0], 0x93);
@@ -293,17 +284,20 @@ mod tests {
         hhb.set_client_auth_enabled();
         hhb.add_raw(b"hello");
         assert_eq!(hhb.buffer.len(), 5);
-        let mut hh = hhb.start_hash(&SHA256);
+
+        let mut hh = hhb.start_hash(SHA256);
         assert_eq!(
             hh.client_auth
                 .as_ref()
                 .map(|buf| buf.len()),
             Some(5)
         );
+
         hh.abandon_client_auth();
         assert_eq!(hh.client_auth, None);
         hh.add_raw(b"world");
         assert_eq!(hh.client_auth, None);
+
         let h = hh.current_hash();
         let h = h.as_ref();
         assert_eq!(h[0], 0x93);
@@ -329,7 +323,7 @@ mod tests {
         assert_eq!(hhb_prime.buffer.len(), 10);
         assert_ne!(hhb.buffer, hhb_prime.buffer);
 
-        let hh = hhb.start_hash(&SHA256);
+        let hh = hhb.start_hash(SHA256);
         let hh_hash = hh.current_hash();
         let hh_hash = hh_hash.as_ref();
 

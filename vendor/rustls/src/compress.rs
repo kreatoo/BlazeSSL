@@ -1,7 +1,7 @@
 //! Certificate compression and decompression support
 //!
 //! This crate supports compression and decompression everywhere
-//! certificates are used, in accordance with [RFC8879][rfc8879].
+//! certificates are used, in accordance with [RFC 8879][rfc8879].
 //!
 //! Note that this is only supported for TLS1.3 connections.
 //!
@@ -26,7 +26,7 @@
 //! | *Client* | [`ClientConfig::cert_compressors`][cc_cc] | [`ClientConfig::cert_decompressors`][cc_cd] |
 //! | *Server* | [`ServerConfig::cert_decompressors`][sc_cd] | [`ServerConfig::cert_compressors`][sc_cc] |
 //!
-//! [rfc8879]: https://datatracker.ietf.org/doc/html/rfc8879
+//! [rfc8879]: https://www.rfc-editor.org/info/rfc8879
 //! [cc_cc]: crate::ClientConfig::cert_compressors
 //! [sc_cc]: crate::ServerConfig::cert_compressors
 //! [cc_cd]: crate::ClientConfig::cert_decompressors
@@ -39,17 +39,16 @@ use core::fmt::Debug;
 #[cfg(feature = "std")]
 use std::sync::Mutex;
 
+use crate::crypto::cipher::Payload;
 use crate::enums::CertificateCompressionAlgorithm;
-use crate::msgs::base::{Payload, PayloadU24};
-use crate::msgs::codec::Codec;
-use crate::msgs::handshake::{CertificatePayloadTls13, CompressedCertificatePayload};
+use crate::msgs::{CertificatePayloadTls13, Codec, CompressedCertificatePayload, SizedPayload};
 use crate::sync::Arc;
 
 /// Returns the supported `CertDecompressor` implementations enabled
 /// by crate features.
 pub fn default_cert_decompressors() -> &'static [&'static dyn CertDecompressor] {
     &[
-        #[cfg(feature = "brotli")]
+        #[cfg(all(feature = "brotli", feature = "std"))]
         BROTLI_DECOMPRESSOR,
         #[cfg(feature = "zlib")]
         ZLIB_DECOMPRESSOR,
@@ -74,7 +73,7 @@ pub trait CertDecompressor: Debug + Send + Sync {
 /// by crate features.
 pub fn default_cert_compressors() -> &'static [&'static dyn CertCompressor] {
     &[
-        #[cfg(feature = "brotli")]
+        #[cfg(all(feature = "brotli", feature = "std"))]
         BROTLI_COMPRESSOR,
         #[cfg(feature = "zlib")]
         ZLIB_COMPRESSOR,
@@ -102,6 +101,7 @@ pub trait CertCompressor: Debug + Send + Sync {
 }
 
 /// A hint for how many resources to dedicate to a compression.
+#[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum CompressionLevel {
     /// This compression is happening interactively during a handshake.
@@ -116,10 +116,12 @@ pub enum CompressionLevel {
 }
 
 /// A content-less error for when `CertDecompressor::decompress` fails.
+#[expect(clippy::exhaustive_structs)]
 #[derive(Debug)]
 pub struct DecompressionFailed;
 
 /// A content-less error for when `CertCompressor::compress` fails.
+#[expect(clippy::exhaustive_structs)]
 #[derive(Debug)]
 pub struct CompressionFailed;
 
@@ -198,7 +200,7 @@ mod feat_zlib_rs {
 pub use feat_zlib_rs::{ZLIB_COMPRESSOR, ZLIB_DECOMPRESSOR};
 
 #[allow(clippy::std_instead_of_core)] // awaits core::io::Cursor (1.97) in crate MSRV
-#[cfg(feature = "brotli")]
+#[cfg(all(feature = "brotli", feature = "std"))]
 mod feat_brotli {
     use std::io::{Cursor, Write};
 
@@ -287,22 +289,24 @@ mod feat_brotli {
     const QUALITY_SLOW: u32 = 11;
 }
 
-#[cfg(feature = "brotli")]
+#[cfg(all(feature = "brotli", feature = "std"))]
 pub use feat_brotli::{BROTLI_COMPRESSOR, BROTLI_DECOMPRESSOR};
 
 /// An LRU cache for compressions.
 ///
 /// The prospect of being able to reuse a given compression for many connections
 /// means we can afford to spend more time on that compression (by passing
-/// `CompressionLevel::Amortized` to the compressor).
+/// [`CompressionLevel::Amortized`] to the compressor).
+#[expect(clippy::exhaustive_enums)]
 #[derive(Debug)]
 pub enum CompressionCache {
     /// No caching happens, and compression happens each time using
-    /// `CompressionLevel::Interactive`.
+    /// [`CompressionLevel::Interactive`].
     Disabled,
 
     /// Compressions are stored in an LRU cache.
-    #[cfg(feature = "std")]
+    ///
+    /// This variant can only be constructed with the `std` feature.
     Enabled(CompressionCacheInner),
 }
 
@@ -321,9 +325,14 @@ pub struct CompressionCacheInner {
     entries: Mutex<VecDeque<Arc<CompressionCacheEntry>>>,
 }
 
+/// Keeps `CompressionCache` exhaustive across feature sets without allowing
+/// an enabled cache to be constructed without `std`.
+#[cfg(not(feature = "std"))]
+#[derive(Debug)]
+pub struct CompressionCacheInner(core::convert::Infallible);
+
 impl CompressionCache {
-    /// Make a `CompressionCache` that stores up to `size` compressed
-    /// certificate messages.
+    /// Make a `CompressionCache` that stores up to `size` compressed certificate messages.
     #[cfg(feature = "std")]
     pub fn new(size: usize) -> Self {
         if size == 0 {
@@ -348,9 +357,10 @@ impl CompressionCache {
     ) -> Result<Arc<CompressionCacheEntry>, CompressionFailed> {
         match self {
             Self::Disabled => Self::uncached_compression(compressor, original),
-
             #[cfg(feature = "std")]
             Self::Enabled(_) => self.compression_for_impl(compressor, original),
+            #[cfg(not(feature = "std"))]
+            Self::Enabled(inner) => match inner.0 {},
         }
     }
 
@@ -367,12 +377,12 @@ impl CompressionCache {
 
         // context is a per-connection quantity, and included in the compressed data.
         // it is not suitable for inclusion in the cache.
-        if !original.context.0.is_empty() {
+        if !original.context.is_empty() {
             return Self::uncached_compression(compressor, original);
         }
 
         // cache probe:
-        let encoding = original.get_encoding();
+        let encoding = original.encoding();
         let algorithm = compressor.algorithm();
 
         let mut cache = entries
@@ -397,7 +407,7 @@ impl CompressionCache {
             compressed: CompressedCertificatePayload {
                 alg: algorithm,
                 uncompressed_len,
-                compressed: PayloadU24::from(Payload::new(compressed)),
+                compressed: SizedPayload::from(Payload::new(compressed)),
             },
         });
 
@@ -418,44 +428,45 @@ impl CompressionCache {
         original: &CertificatePayloadTls13<'_>,
     ) -> Result<Arc<CompressionCacheEntry>, CompressionFailed> {
         let algorithm = compressor.algorithm();
-        let encoding = original.get_encoding();
+        let encoding = original.encoding();
         let uncompressed_len = encoding.len() as u32;
         let compressed = compressor.compress(encoding, CompressionLevel::Interactive)?;
 
         // this `CompressionCacheEntry` in fact never makes it into the cache, so
         // `original` is left empty
         Ok(Arc::new(CompressionCacheEntry {
+            #[cfg(feature = "std")]
             algorithm,
+            #[cfg(feature = "std")]
             original: Vec::new(),
             compressed: CompressedCertificatePayload {
                 alg: algorithm,
                 uncompressed_len,
-                compressed: PayloadU24::from(Payload::new(compressed)),
+                compressed: SizedPayload::from(Payload::new(compressed)),
             },
         }))
     }
 }
 
+#[cfg_attr(not(feature = "std"), expect(clippy::derivable_impls))]
 impl Default for CompressionCache {
     fn default() -> Self {
+        // 4 entries allows 2 certificate chains times 2 compression algorithms
         #[cfg(feature = "std")]
         {
-            // 4 entries allows 2 certificate chains times 2 compression algorithms
             Self::new(4)
         }
-
         #[cfg(not(feature = "std"))]
-        {
-            Self::Disabled
-        }
+        Self::Disabled
     }
 }
 
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct CompressionCacheEntry {
     // cache key is algorithm + original:
+    #[cfg(feature = "std")]
     algorithm: CertificateCompressionAlgorithm,
+    #[cfg(feature = "std")]
     original: Vec<u8>,
 
     // cache value is compression result:
@@ -582,12 +593,12 @@ mod tests {
 
         let cache = CompressionCache::default();
 
-        let cert = CertificateDer::from(vec![1]);
+        let certs = [CertificateDer::from(vec![1])].into_iter();
 
-        let cert1 = CertificatePayloadTls13::new([&cert].into_iter(), Some(b"1"));
-        let cert2 = CertificatePayloadTls13::new([&cert].into_iter(), Some(b"2"));
-        let cert3 = CertificatePayloadTls13::new([&cert].into_iter(), Some(b"3"));
-        let cert4 = CertificatePayloadTls13::new([&cert].into_iter(), Some(b"4"));
+        let cert1 = CertificatePayloadTls13::new(certs.clone(), Some(b"1"));
+        let cert2 = CertificatePayloadTls13::new(certs.clone(), Some(b"2"));
+        let cert3 = CertificatePayloadTls13::new(certs.clone(), Some(b"3"));
+        let cert4 = CertificatePayloadTls13::new(certs.clone(), Some(b"4"));
 
         // insert zlib (1), (2), (3), (4)
 

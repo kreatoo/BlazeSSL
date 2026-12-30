@@ -14,7 +14,8 @@ env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
 openssl-sys = "0.9"
-rustls = "0.23.31"
+rustls = "=0.24.0-dev.4"
+rustls-aws-lc-rs = "=0.24.0-dev.4"
 
 [dev-dependencies]
 pretty_assertions = "1"

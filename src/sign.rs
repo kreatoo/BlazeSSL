@@ -1,14 +1,18 @@
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use openssl_sys::{ERR_clear_error, EVP_PKEY, X509};
-use rustls::client::ResolvesClientCert;
+use rustls::client::{ClientCredentialResolver, CredentialRequest};
+use rustls::crypto::kx::NamedGroup;
+use rustls::crypto::{
+    Credentials, Identity, SelectedCredential, SignatureAlgorithm, SignatureScheme, Signer,
+    SigningKey,
+};
+use rustls::enums::ProtocolVersion;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
-use rustls::sign;
-use rustls::{NamedGroup, ProtocolVersion};
-use rustls::{SignatureAlgorithm, SignatureScheme};
+use rustls::server::{ClientHello, ServerCredentialResolver};
 
 use crate::ctrl_support::{
     is_rsa_pss_pss, StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
@@ -312,7 +316,7 @@ impl CertifiedKeySet {
         &self,
         extra_chain: &[CertificateDer<'static>],
         policy: SigningPolicy,
-    ) -> Option<Arc<dyn ResolvesClientCert>> {
+    ) -> Option<Arc<dyn ClientCredentialResolver>> {
         Some(Arc::new(ResolverByAlgorithm::new(
             &self.by_algorithm,
             extra_chain,
@@ -325,7 +329,7 @@ impl CertifiedKeySet {
         extra_chain: &[CertificateDer<'static>],
         policy: SigningPolicy,
         status: Option<StatusCallback>,
-    ) -> Option<Arc<dyn ResolvesServerCert>> {
+    ) -> Option<Arc<dyn ServerCredentialResolver>> {
         let mut resolver = ResolverByAlgorithm::new(&self.by_algorithm, extra_chain, policy);
         resolver.status = status;
         Some(Arc::new(resolver))
@@ -537,7 +541,7 @@ impl ResolverByAlgorithm {
         self.policy.order(offered).into_iter().find_map(|scheme| {
             let evp = evp_scheme(scheme)?;
             self.keys
-                .get(&u8::from(scheme_algorithm(&scheme)))
+                .get(&u8::from(scheme_algorithm(scheme)))
                 .filter(|candidate| fits(candidate, scheme))
                 .filter(|candidate| {
                     !is_rsa_pss_pss(scheme) || candidate.key.allows_digest(evp.as_ref())
@@ -546,7 +550,11 @@ impl ResolverByAlgorithm {
         })
     }
 
-    fn certified_key(&self, candidate: &Candidate, scheme: SignatureScheme) -> sign::CertifiedKey {
+    fn certified_key(
+        &self,
+        candidate: &Candidate,
+        scheme: SignatureScheme,
+    ) -> Option<SelectedCredential> {
         let mut chain = candidate.chain.clone();
         // A certificate without any configured chain gets one from the store.
         if let (1, Some(store)) = (chain.len(), &self.policy.chain_store) {
@@ -554,14 +562,34 @@ impl ResolverByAlgorithm {
                 chain = built;
             }
         }
-        sign::CertifiedKey::new(
-            chain,
-            Arc::new(OpenSslKey {
+        // OpenSSL accepts certificates that webpki rejects, so skip the certificate check.
+        let identity = Arc::new(Identity::from_cert_chain(chain).ok()?);
+        let creds = Credentials::new_unchecked(
+            identity,
+            Box::new(OpenSslKey {
                 key: candidate.key.clone(),
                 chosen: Some(scheme),
                 record: self.policy.record.clone(),
             }),
-        )
+        );
+        creds.signer(&[scheme])
+    }
+}
+
+impl ResolverByAlgorithm {
+    /// Let the application's callback give a certificate status to send.
+    fn staple(&self, selected: &mut SelectedCredential) -> Result<(), rustls::Error> {
+        let Some(status) = self.status.filter(|status| status.cb.is_some()) else {
+            return Ok(());
+        };
+        let Identity::X509(certificates) = &*selected.identity else {
+            return Ok(());
+        };
+        selected.ocsp = status
+            .staple(&certificates.end_entity)
+            .map_err(|()| rustls::Error::NoSuitableCertificate)?
+            .map(Arc::from);
+        Ok(())
     }
 }
 
@@ -575,16 +603,9 @@ fn curve_matches(key: &EvpPkey, scheme: SignatureScheme) -> bool {
     )
 }
 
-impl ResolvesClientCert for ResolverByAlgorithm {
-    fn has_certs(&self) -> bool {
-        !self.keys.is_empty()
-    }
-
-    fn resolve(
-        &self,
-        _root_hint_subjects: &[&[u8]],
-        schemes: &[SignatureScheme],
-    ) -> Option<Arc<sign::CertifiedKey>> {
+impl ClientCredentialResolver for ResolverByAlgorithm {
+    fn resolve(&self, request: &CredentialRequest<'_>) -> Option<SelectedCredential> {
+        let schemes = request.signature_schemes();
         let ecdsa = |candidate: &Candidate| candidate.key.algorithm() == SignatureAlgorithm::ECDSA;
         // With the version unknown, first try to satisfy TLS1.3, then take what TLS1.2
         // allows.
@@ -597,12 +618,19 @@ impl ResolvesClientCert for ResolverByAlgorithm {
                 !ecdsa(candidate) || candidate.key.curve().is_some()
             }),
         });
-        chosen.map(|(candidate, scheme)| Arc::new(self.certified_key(candidate, scheme)))
+        chosen.and_then(|(candidate, scheme)| self.certified_key(candidate, scheme))
     }
+
+    fn supported_certificate_types(&self) -> &'static [rustls::enums::CertificateType] {
+        &[rustls::enums::CertificateType::X509]
+    }
+
+    // `client_session::CurrentResolver` stands in front of this one.
+    fn hash_config(&self, _: &mut dyn Hasher) {}
 }
 
-impl ResolvesServerCert for ResolverByAlgorithm {
-    fn resolve(&self, client_hello: ClientHello) -> Option<Arc<sign::CertifiedKey>> {
+impl ServerCredentialResolver for ResolverByAlgorithm {
+    fn resolve(&self, client_hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
         let tls13 = self.policy.version == Some(ProtocolVersion::TLSv1_3);
         let groups = client_hello.named_groups().unwrap_or_default();
         let offered = client_hello.signature_schemes();
@@ -611,7 +639,8 @@ impl ResolvesServerCert for ResolverByAlgorithm {
                 !is_pkcs1(scheme)
                     && (candidate.key.algorithm() != SignatureAlgorithm::ECDSA
                         || curve_matches(&candidate.key, scheme))
-            })?
+            })
+            .ok_or(rustls::Error::NoSuitableCertificate)?
         } else {
             // In TLS1.2 the cipher suite comes first, and says which kind of key signs. An
             // ECDSA key may use any hash, but the client has to support its curve.
@@ -639,17 +668,20 @@ impl ResolvesServerCert for ResolverByAlgorithm {
                                 groups.is_empty() || groups.contains(&NamedGroup::from(curve))
                             })
                     })
-                })?
+                })
+                .ok_or(rustls::Error::NoSuitableCertificate)?
         };
 
-        let mut certified = self.certified_key(candidate, scheme);
-        if let Some(status) = self.status.filter(|status| status.cb.is_some()) {
-            let end_entity = certified.cert.first()?.clone();
-            // rustls asks again after a hello retry request, and OpenSSL calls the callback
-            // for both client hellos too.
-            certified.ocsp = status.staple(&end_entity).ok()?;
-        }
-        Some(Arc::new(certified))
+        let mut selected = self
+            .certified_key(candidate, scheme)
+            .ok_or(rustls::Error::NoSuitableCertificate)?;
+        self.staple(&mut selected)?;
+        Ok(selected)
+    }
+
+    // OpenSSL calls the status callback for both client hellos.
+    fn hello_retried(&self, chosen: &mut SelectedCredential) -> Result<(), rustls::Error> {
+        self.staple(chosen)
     }
 }
 
@@ -696,7 +728,7 @@ fn slot(key: &EvpPkey) -> Result<SignatureAlgorithm, error::Error> {
     }
 }
 
-const RSA_PSS_SLOT: SignatureAlgorithm = SignatureAlgorithm::Unknown(9);
+const RSA_PSS_SLOT: SignatureAlgorithm = SignatureAlgorithm(9);
 
 fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
     match key {
@@ -705,23 +737,27 @@ fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
         3 => SignatureAlgorithm::ECDSA,
         7 => SignatureAlgorithm::ED25519,
         8 => SignatureAlgorithm::ED448,
-        other => SignatureAlgorithm::Unknown(other),
+        other => SignatureAlgorithm(other),
     }
 }
 
-fn scheme_algorithm(scheme: &SignatureScheme) -> SignatureAlgorithm {
-    use SignatureScheme::*;
-    match *scheme {
+fn scheme_algorithm(scheme: SignatureScheme) -> SignatureAlgorithm {
+    match scheme {
         scheme if is_rsa_pss_pss(scheme) => RSA_PSS_SLOT,
-        RSA_PKCS1_SHA1 | RSA_PKCS1_SHA256 | RSA_PKCS1_SHA384 | RSA_PKCS1_SHA512
-        | RSA_PSS_SHA256 | RSA_PSS_SHA384 | RSA_PSS_SHA512 => SignatureAlgorithm::RSA,
-        ECDSA_SHA1_Legacy
-        | ECDSA_NISTP256_SHA256
-        | ECDSA_NISTP384_SHA384
-        | ECDSA_NISTP521_SHA512 => SignatureAlgorithm::ECDSA,
-        ED25519 => SignatureAlgorithm::ED25519,
-        ED448 => SignatureAlgorithm::ED448,
-        _ => SignatureAlgorithm::Unknown(0),
+        SignatureScheme::RSA_PKCS1_SHA1
+        | SignatureScheme::RSA_PKCS1_SHA256
+        | SignatureScheme::RSA_PKCS1_SHA384
+        | SignatureScheme::RSA_PKCS1_SHA512
+        | SignatureScheme::RSA_PSS_SHA256
+        | SignatureScheme::RSA_PSS_SHA384
+        | SignatureScheme::RSA_PSS_SHA512 => SignatureAlgorithm::RSA,
+        SignatureScheme::ECDSA_SHA1_Legacy
+        | SignatureScheme::ECDSA_NISTP256_SHA256
+        | SignatureScheme::ECDSA_NISTP384_SHA384
+        | SignatureScheme::ECDSA_NISTP521_SHA512 => SignatureAlgorithm::ECDSA,
+        SignatureScheme::ED25519 => SignatureAlgorithm::ED25519,
+        SignatureScheme::ED448 => SignatureAlgorithm::ED448,
+        _ => SignatureAlgorithm(0),
     }
 }
 
@@ -733,8 +769,8 @@ struct OpenSslKey {
     record: Option<ChosenScheme>,
 }
 
-impl sign::SigningKey for OpenSslKey {
-    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn sign::Signer>> {
+impl SigningKey for OpenSslKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
         let scheme = self.chosen.filter(|scheme| {
             // We chose it from the peer's list, but for a TLS 1.2 server rustls only leaves the
             // schemes that it knows for the cipher suite.
@@ -756,10 +792,6 @@ impl sign::SigningKey for OpenSslKey {
             self.key.subject_public_key_info(),
         ))
     }
-
-    fn algorithm(&self) -> SignatureAlgorithm {
-        self.key.algorithm()
-    }
 }
 
 #[derive(Debug)]
@@ -769,8 +801,8 @@ struct OpenSslSigner {
     scheme: SignatureScheme,
 }
 
-impl sign::Signer for OpenSslSigner {
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+impl Signer for OpenSslSigner {
+    fn sign(self: Box<Self>, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         self.pkey
             .sign(self.pscheme.as_ref(), message)
             .map_err(|_| rustls::Error::General("signing failed".to_string()))

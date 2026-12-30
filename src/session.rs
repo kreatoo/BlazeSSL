@@ -5,14 +5,13 @@
 //! OpenSSL shows, so those are read from their `Debug` output.
 
 use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
-use core::fmt::{self, Write};
 use core::ptr;
 use core::sync::atomic::{compiler_fence, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustls::client::{Tls12ClientSessionValue, Tls13ClientSessionValue};
+use rustls::client::{Tls12Session, Tls13Session};
 
 use crate::cache::TimeBase;
 use crate::ex_data::ExData;
@@ -26,12 +25,12 @@ pub(crate) const TLS1_3: c_int = 0x0304;
 /// A TLS 1.3 ticket, which rustls lets us offer once.
 ///
 /// Copies of a session share it.
-pub type Ticket13 = Arc<Mutex<Option<Tls13ClientSessionValue>>>;
+pub type Ticket13 = Arc<Mutex<Option<Tls13Session>>>;
 
 /// What a client needs to resume.
 #[derive(Clone)]
 pub enum ClientValue {
-    Tls12(Tls12ClientSessionValue),
+    Tls12(Tls12Session),
     Tls13(Ticket13),
 }
 
@@ -242,30 +241,53 @@ struct ServerValue<'a> {
 }
 
 impl<'a> ServerValue<'a> {
-    /// The format is `ServerSessionValue` of rustls 0.23, in `msgs/persist.rs`. What cannot be
-    /// read is left empty.
+    /// The format is `ServerSessionValue` of rustls 0.24, in `server/mod.rs`. Bad bytes give
+    /// an empty value rather than a partial parse.
     fn parse(value: &'a [u8]) -> Self {
         let mut parsed = Self::default();
-        let _ = parsed.read(&mut Reader(value));
+        if parsed.read(&mut Reader(value)).is_none() {
+            return Self::default();
+        }
         parsed
     }
 
     fn read(&mut self, r: &mut Reader<'a>) -> Option<()> {
+        self.version = r.number(2)? as u16;
+        let _created = r.number(8)?;
+        let _expiry = r.number(8)?;
         if r.number(1)? == 1 {
             self.sni = Some(r.vector(1)?);
         }
-        self.version = r.number(2)? as u16;
         self.cipher = r.number(2)? as u16;
-        let _master_secret = r.vector(1)?;
-        let _extended_ms = r.number(1)?;
         if r.number(1)? == 1 {
-            let mut chain = Reader(r.vector(3)?);
-            while !chain.0.is_empty() {
-                self.client_certificates.push(chain.vector(3)?);
+            // VerifiedIdentity: Identity, then an optional expiry.
+            if r.number(1)? == 0 {
+                self.client_certificates.push(r.vector(3)?);
+                let mut chain = Reader(r.vector(3)?);
+                while !chain.0.is_empty() {
+                    self.client_certificates.push(chain.vector(3)?);
+                }
+            } else {
+                let _spki = r.vector(3)?;
+            }
+            if r.number(1)? == 1 {
+                let _expiry = r.number(8)?;
             }
         }
         if r.number(1)? == 1 {
             self.alpn = r.vector(1)?;
+        }
+        let _application_data = r.vector(2)?;
+        match self.version {
+            v if v == TLS1_2 as u16 => {
+                let _master_secret = r.bytes(48)?;
+                let _extended_ms = r.number(1)?;
+            }
+            v if v == TLS1_3 as u16 => {
+                let _secret = r.vector(1)?;
+                let _age_offset = r.number(4)?;
+            }
+            _ => return None,
         }
         Some(())
     }
@@ -296,6 +318,27 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The value of a session with nothing special about it, except maybe a client certificate.
+#[cfg(test)]
+pub(crate) fn tls12_value(certificate: Option<&[u8]>) -> Vec<u8> {
+    let mut value = vec![3, 3];
+    value.extend_from_slice(&[0; 8 + 8]); // times
+    value.push(0); // no server name
+    value.extend_from_slice(&[0xc0, 0x2f]);
+    match certificate {
+        Some(certificate) => {
+            value.extend_from_slice(&[1, 0, 0, 0, certificate.len() as u8]);
+            value.extend_from_slice(certificate);
+            value.extend_from_slice(&[0, 0, 0, 0]); // no other certificates, and no expiry
+        }
+        None => value.push(0),
+    }
+    value.extend_from_slice(&[0, 0, 0]); // no ALPN and no application data
+    value.extend_from_slice(&[9; 48]);
+    value.push(1);
+    value
+}
+
 pub(crate) fn is_tls12_value(value: &[u8]) -> bool {
     c_int::from(ServerValue::parse(value).version) == TLS1_2
 }
@@ -310,7 +353,7 @@ impl SslSession {
         let value = std::mem::take(&mut self.value);
         let parsed = ServerValue::parse(&value);
         self.extra.version = parsed.version.into();
-        self.extra.cipher = SslCipher::find_by_id(rustls::CipherSuite::from(parsed.cipher))
+        self.extra.cipher = SslCipher::find_by_id(rustls::crypto::CipherSuite::from(parsed.cipher))
             .map_or_else(ptr::null, |cipher| cipher as *const SslCipher);
         self.extra.alpn = parsed.alpn.to_vec();
         self.extra.hostname = parsed
@@ -480,65 +523,6 @@ pub(crate) fn decode_client(encoded: &[u8]) -> Option<(Option<SslSession>, usize
     Some((session, CLIENT_MAGIC.len() + 32))
 }
 
-/// Text up to the server's certificates, which come after what we need, and take long to format.
-struct UntilCertificates(String);
-
-impl Write for UntilCertificates {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        if text == "server_cert_chain" {
-            return Err(fmt::Error);
-        }
-        self.0.push_str(text);
-        Ok(())
-    }
-}
-
-/// The session id and ticket in the `Debug` output of a rustls session value.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ValueFields {
-    pub session_id: Vec<u8>,
-    pub ticket: Vec<u8>,
-    pub lifetime_secs: u32,
-}
-
-impl ValueFields {
-    pub fn read(value: &impl fmt::Debug) -> Self {
-        let mut out = UntilCertificates(String::new());
-        // An error only means that it stopped there.
-        let _ = write!(out, "{value:?}");
-        Self::parse(&out.0)
-    }
-
-    fn parse(debug: &str) -> Self {
-        // Certificates and secrets are printed as hex or not at all, so these names are unique.
-        let field = |name: &str| {
-            let start = debug.find(name)? + name.len();
-            let rest = &debug[start..];
-            let end = rest.find([',', ' ', '}']).unwrap_or(rest.len());
-            Some(&rest[..end])
-        };
-        Self {
-            session_id: field("session_id: ").map(unhex).unwrap_or_default(),
-            ticket: field("ClientSessionCommon { ticket: ")
-                .map(unhex)
-                .unwrap_or_default(),
-            lifetime_secs: field("lifetime_secs: ")
-                .and_then(|text| text.parse().ok())
-                .unwrap_or_default(),
-        }
-    }
-}
-
-fn unhex(text: &str) -> Vec<u8> {
-    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Vec::new();
-    }
-    (0..text.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect()
-}
-
 /// As OpenSSL names a session that has a ticket.
 pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0; 32];
@@ -555,69 +539,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_a_tls13_value() {
-        let debug = "Tls13ClientSessionValue { suite: Tls13CipherSuite { suite: \
-                     TLS13_AES_256_GCM_SHA384 }, age_add: 7, max_early_data_size: 0, common: \
-                     ClientSessionCommon { ticket: 0102ff, epoch: 17, lifetime_secs: 7200, .. }, \
-                     quic_params:  }";
-        assert_eq!(
-            ValueFields::parse(debug),
-            ValueFields {
-                session_id: vec![],
-                ticket: vec![1, 2, 255],
-                lifetime_secs: 7200,
-            }
-        );
-    }
-
-    #[test]
-    fn stops_before_the_certificates() {
-        struct Value;
-        impl fmt::Debug for Value {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct("ClientSessionCommon")
-                    .field("ticket", &format_args!("0a0b"))
-                    .field("lifetime_secs", &60)
-                    .field("server_cert_chain", &Never)
-                    .finish()
-            }
-        }
-        struct Never;
-        impl fmt::Debug for Never {
-            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-                panic!("formatted the certificates")
-            }
-        }
-        let fields = ValueFields::read(&Value);
-        assert_eq!(fields.ticket, [10, 11]);
-        assert_eq!(fields.lifetime_secs, 60);
-    }
-
-    #[test]
-    fn reads_a_tls12_value_without_a_ticket() {
-        let debug = "Tls12ClientSessionValue { session_id: aabbcc, extended_ms: true, common: \
-                     ClientSessionCommon { ticket: , epoch: 1, lifetime_secs: 0, .. } }";
-        assert_eq!(
-            ValueFields::parse(debug),
-            ValueFields {
-                session_id: vec![0xaa, 0xbb, 0xcc],
-                ticket: vec![],
-                lifetime_secs: 0,
-            }
-        );
-    }
-
-    #[test]
     fn reads_a_server_value() {
         let value = [
-            &[1, 1, b'a'][..],
-            &[3, 3],
-            &[0xc0, 0x2f],
-            &[2, 9, 9],
-            &[1],
-            &[1, 0, 0, 5, 0, 0, 2, 7, 8],
-            &[1, 2, b'h', b'2'],
-            &[0, 0],
+            &[3, 3][..],               // TLS 1.2
+            &[0, 0, 0, 0, 0, 0, 0, 1], // creation_time_sec
+            &[0, 0, 0, 0, 0, 0, 0, 2], // expiry_sec
+            &[1, 1, b'a'],             // sni
+            &[0xc0, 0x2f],             // cipher
+            &[1, 0, 0, 0, 2, 7, 8],    // peer_identity: present, X509, end_entity [7, 8]
+            &[0, 0, 0],                // no intermediates
+            &[0],                      // identity expiry: None
+            &[1, 2, b'h', b'2'],       // alpn
+            &[0, 0],                   // application_data
+            &[9; 48],                  // master_secret
+            &[1],                      // extended_ms
         ]
         .concat();
         assert_eq!(
@@ -669,12 +604,178 @@ mod tests {
         assert_eq!(secret, [0, 0, 0]);
     }
 
+    /// A real handshake, for values that rustls itself made.
+    fn handshake(server: Arc<rustls::ServerConfig>, client: Arc<rustls::ClientConfig>) {
+        use rustls::pki_types::ServerName;
+        use rustls::{Connection, ServerSide, Tcp, VecInput};
+
+        fn ingest(input: &mut VecInput, bytes: &[u8]) {
+            let mut rd = bytes;
+            while !rd.is_empty() {
+                input.read(&mut rd).unwrap();
+            }
+        }
+
+        let mut c2s = Vec::new();
+        let mut client_connection = client
+            .connect(ServerName::try_from("localhost").unwrap())
+            .build(&mut c2s)
+            .unwrap();
+        let mut server_connection = Connection::<ServerSide, Tcp>::new(server).unwrap();
+        let mut s2c = Vec::new();
+
+        for _ in 0..20 {
+            if !c2s.is_empty() {
+                let mut vin = VecInput::default();
+                ingest(&mut vin, &c2s);
+                c2s.clear();
+                server_connection
+                    .read_tls(&mut vin, &mut s2c)
+                    .handle_all(&mut Vec::new())
+                    .unwrap();
+            }
+            if !s2c.is_empty() {
+                let mut vin = VecInput::default();
+                ingest(&mut vin, &s2c);
+                s2c.clear();
+                client_connection
+                    .read_tls(&mut vin, &mut c2s)
+                    .handle_all(&mut Vec::new())
+                    .unwrap();
+            }
+            if !client_connection.is_handshaking()
+                && !server_connection.is_handshaking()
+                && c2s.is_empty()
+                && s2c.is_empty()
+            {
+                return;
+            }
+        }
+        panic!("handshake did not complete");
+    }
+
+    const CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBPDCB76ADAgECAhR/i9XzmK3JMq4Io5YXFJCNIs1FKzAFBgMrZXAwFDESMBAG\n\
+A1UEAwwJbG9jYWxob3N0MB4XDTI2MTIzMDE5MDkzOVoXDTM2MTIyNzE5MDkzOVow\n\
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEAaZLrzkk9ZnY/SzG8148c\n\
+Pd5g4QtXnuOEtlaZ/L4qxrqjUzBRMB0GA1UdDgQWBBSgY2fJHtpNrjVJExR8CEMH\n\
+NFgwAjAfBgNVHSMEGDAWgBSgY2fJHtpNrjVJExR8CEMHNFgwAjAPBgNVHRMBAf8E\n\
+BTADAQH/MAUGAytlcANBAFa23NKuedlEuVDSORsgUnEEeG6Oiyk82p3LTwHH0MF0\n\
+tJrqhyMyhPMm377yDao+LjVNpmYDxggoQQsVWnq7SgU=\n\
+-----END CERTIFICATE-----\n";
+    const KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MC4CAQAwBQYDK2VwBCIEIDPmptgmWllakt4+VRnmRnTYWiDKOGa+KEgtBSSN3I7M\n\
+-----END PRIVATE KEY-----\n";
+
+    fn cert_and_key() -> (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rustls::pki_types::pem::PemObject;
+        (
+            vec![rustls::pki_types::CertificateDer::from_pem_slice(CERT).unwrap()],
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+        )
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturingServerStore(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl rustls::server::StoresServerSessions for CapturingServerStore {
+        fn put(&self, _: rustls::server::ServerSessionKey<'_>, value: Vec<u8>) -> bool {
+            self.0.lock().unwrap().push(value);
+            true
+        }
+        fn get(&self, _: rustls::server::ServerSessionKey<'_>) -> Option<Vec<u8>> {
+            None
+        }
+        fn take(&self, _: rustls::server::ServerSessionKey<'_>) -> Option<Vec<u8>> {
+            None
+        }
+        fn can_cache(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct AcceptAny;
+
+    impl rustls::client::danger::ServerVerifier for AcceptAny {
+        fn verify_identity<'a>(
+            &self,
+            identity: &rustls::client::danger::ServerIdentity<'a, '_>,
+        ) -> Result<rustls::crypto::VerifiedIdentity<'a>, rustls::Error> {
+            Ok(rustls::crypto::VerifiedIdentity::assertion(
+                identity.identity.clone(),
+                None,
+            ))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &rustls::client::danger::SignatureVerificationInput<'_>,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &rustls::client::danger::SignatureVerificationInput<'_>,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::crypto::SignatureScheme> {
+            vec![rustls::crypto::SignatureScheme::ED25519]
+        }
+        fn request_ocsp_response(&self) -> bool {
+            false
+        }
+        fn hash_config(&self, _: &mut dyn std::hash::Hasher) {}
+    }
+
+    fn test_provider(tls13: bool) -> Arc<rustls::crypto::CryptoProvider> {
+        let mut provider = rustls_aws_lc_rs::DEFAULT_PROVIDER.clone();
+        if tls13 {
+            provider.tls12_cipher_suites = std::borrow::Cow::Borrowed(&[]);
+        } else {
+            provider.tls13_cipher_suites = std::borrow::Cow::Borrowed(&[]);
+        }
+        Arc::new(provider)
+    }
+
     #[test]
-    fn junk_reads_as_nothing() {
-        assert_eq!(
-            ValueFields::parse("session_id: xyz"),
-            ValueFields::default()
-        );
-        assert_eq!(unhex("abc"), Vec::<u8>::new());
+    #[cfg_attr(miri, ignore)] // calls AWS-LC
+    fn parses_server_values_that_rustls_made() {
+        for (tls13, version) in [(false, TLS1_2), (true, TLS1_3)] {
+            let (cert, key) = cert_and_key();
+            let values = Arc::new(Mutex::new(Vec::new()));
+            let mut server = rustls::ServerConfig::builder(test_provider(tls13))
+                .with_no_client_auth()
+                .with_single_cert(
+                    Arc::new(rustls::crypto::Identity::from_cert_chain(cert).unwrap()),
+                    key,
+                )
+                .unwrap();
+            server.session_storage = Arc::new(CapturingServerStore(values.clone()));
+            server.alpn_protocols = vec![b"h2".to_vec().into()];
+            let mut client = rustls::ClientConfig::builder(test_provider(tls13))
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAny))
+                .with_no_client_auth()
+                .unwrap();
+            client.alpn_protocols = vec![b"h2".to_vec().into()];
+
+            handshake(Arc::new(server), Arc::new(client));
+            let values = values.lock().unwrap();
+            let value = values.first().expect("a session");
+            let parsed = ServerValue::parse(value);
+            assert_eq!(c_int::from(parsed.version), version);
+            assert_eq!(parsed.sni, Some(&b"localhost"[..]));
+            assert_eq!(parsed.alpn, b"h2");
+            assert!(SslCipher::find_by_id(parsed.cipher.into()).is_some());
+            assert_eq!(is_tls12_value(value), !tls13);
+            assert!(!has_client_certificate(value));
+            for len in 0..value.len() {
+                assert_eq!(ServerValue::parse(&value[..len]), ServerValue::default());
+            }
+        }
     }
 }

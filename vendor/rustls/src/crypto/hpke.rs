@@ -2,13 +2,15 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
+use pki_types::FipsStatus;
 use zeroize::Zeroize;
 
 use crate::Error;
-use crate::msgs::enums::HpkeKem;
-use crate::msgs::handshake::HpkeSymmetricCipherSuite;
+use crate::error::InvalidMessage;
+use crate::msgs::{Codec, ListLength, Reader, TlsListElement};
 
 /// An HPKE suite, specifying a key encapsulation mechanism and a symmetric cipher suite.
+#[expect(clippy::exhaustive_structs)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HpkeSuite {
     /// The choice of HPKE key encapsulation mechanism.
@@ -78,9 +80,9 @@ pub trait Hpke: Debug + Send + Sync {
     /// on the suite's DH KEM algorithm.
     fn generate_key_pair(&self) -> Result<(HpkePublicKey, HpkePrivateKey), Error>;
 
-    /// Return whether the HPKE instance is FIPS compatible.
-    fn fips(&self) -> bool {
-        false
+    /// Return the FIPS validation status of the HPKE instance.
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
     }
 
     /// Return the [HpkeSuite] that this HPKE instance supports.
@@ -107,6 +109,7 @@ pub trait HpkeOpener: Debug + Send + Sync + 'static {
 }
 
 /// An HPKE public key.
+#[expect(clippy::exhaustive_structs)]
 #[derive(Clone, Debug)]
 pub struct HpkePublicKey(pub Vec<u8>);
 
@@ -127,12 +130,117 @@ impl From<Vec<u8>> for HpkePrivateKey {
 }
 
 impl Drop for HpkePrivateKey {
+    #[inline(never)]
     fn drop(&mut self) {
         self.0.zeroize();
     }
 }
 
+/// An HPKE symmetric cipher suite, combining a KDF and an AEAD algorithm.
+#[expect(clippy::exhaustive_structs)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HpkeSymmetricCipherSuite {
+    /// The KDF to use for this cipher suite.
+    pub kdf_id: HpkeKdf,
+    /// The AEAD to use for this cipher suite.
+    pub aead_id: HpkeAead,
+}
+
+impl Codec<'_> for HpkeSymmetricCipherSuite {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.kdf_id.encode(bytes);
+        self.aead_id.encode(bytes);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
+        Ok(Self {
+            kdf_id: HpkeKdf::read(r)?,
+            aead_id: HpkeAead::read(r)?,
+        })
+    }
+}
+
+/// RFC 9849: `HpkeSymmetricCipherSuite cipher_suites<4..2^16-4>;`
+impl TlsListElement for HpkeSymmetricCipherSuite {
+    const SIZE_LEN: ListLength = ListLength::NonZeroU16 {
+        empty_error: InvalidMessage::IllegalEmptyList("HpkeSymmetricCipherSuites"),
+    };
+}
+
+enum_builder! {
+    /// The Key Encapsulation Mechanism (`Kem`) type for HPKE operations.
+    /// Listed by IANA, as specified in [RFC 9180 Section 7.1]
+    ///
+    /// [RFC 9180 Section 7.1]: <https://www.rfc-editor.org/info/rfc9180#kemid-values>
+    pub struct HpkeKem(pub u16);
+
+    enum HpkeKemName {
+        DHKEM_P256_HKDF_SHA256 => 0x0010,
+        DHKEM_P384_HKDF_SHA384 => 0x0011,
+        DHKEM_P521_HKDF_SHA512 => 0x0012,
+        DHKEM_X25519_HKDF_SHA256 => 0x0020,
+        DHKEM_X448_HKDF_SHA512 => 0x0021,
+    }
+}
+
+enum_builder! {
+    /// The Key Derivation Function (`Kdf`) type for HPKE operations.
+    /// Listed by IANA, as specified in [RFC 9180 Section 7.2]
+    ///
+    /// [RFC 9180 Section 7.2]: <https://www.rfc-editor.org/info/rfc9180#name-key-derivation-functions-kd>
+    pub struct HpkeKdf(pub u16);
+
+    enum HpkeKdfName {
+        HKDF_SHA256 => 0x0001,
+        HKDF_SHA384 => 0x0002,
+        HKDF_SHA512 => 0x0003,
+    }
+}
+
+impl Default for HpkeKdf {
+    fn default() -> Self {
+        // TODO(XXX): revisit the default configuration. This is just what Cloudflare ships right now.
+        Self::HKDF_SHA256
+    }
+}
+
+enum_builder! {
+    /// The Authenticated Encryption with Associated Data (`Aead`) type for HPKE operations.
+    /// Listed by IANA, as specified in [RFC 9180 Section 7.3]
+    ///
+    /// [RFC 9180 Section 7.3]: <https://www.rfc-editor.org/info/rfc9180#name-authenticated-encryption-wi>
+    pub struct HpkeAead(pub u16);
+
+    enum HpkeAeadName {
+        AES_128_GCM => 0x0001,
+        AES_256_GCM => 0x0002,
+        CHACHA20_POLY_1305 => 0x0003,
+        EXPORT_ONLY => 0xFFFF,
+    }
+}
+
+impl Default for HpkeAead {
+    fn default() -> Self {
+        // TODO(XXX): revisit the default configuration. This is just what Cloudflare ships right now.
+        Self::AES_128_GCM
+    }
+}
+
+impl HpkeAead {
+    /// Returns the length of the tag for the AEAD algorithm, or none if the AEAD is EXPORT_ONLY.
+    pub(crate) fn tag_len(&self) -> Option<usize> {
+        match *self {
+            // See RFC 9180 Section 7.3, column `Nt`, the length in bytes of the authentication tag
+            // for the algorithm.
+            // https://www.rfc-editor.org/info/rfc9180#section-7.3
+            Self::AES_128_GCM | Self::AES_256_GCM | Self::CHACHA20_POLY_1305 => Some(16),
+            _ => None,
+        }
+    }
+}
+
 /// An HPKE key pair, made of a matching public and private key.
+#[expect(clippy::exhaustive_structs)]
 pub struct HpkeKeyPair {
     /// A HPKE public key.
     pub public_key: HpkePublicKey,
@@ -141,5 +249,6 @@ pub struct HpkeKeyPair {
 }
 
 /// An encapsulated secret returned from setting up a sender or receiver context.
+#[expect(clippy::exhaustive_structs)]
 #[derive(Debug)]
 pub struct EncapsulatedSecret(pub Vec<u8>);

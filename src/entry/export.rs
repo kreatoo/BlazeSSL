@@ -49,7 +49,7 @@ entry! {
             (_, 0) => Some(&[][..]),
             _ => Some(try_slice!(context, context_len, -1)),
         };
-        let ssl = ssl.get();
+        let mut ssl = ssl.get_mut();
         match ssl.export_keying_material(out, label, context) {
             None => -1,
             Some(Ok(())) => 1,

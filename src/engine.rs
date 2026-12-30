@@ -3,7 +3,7 @@
 //! Each backend is a module in `engine/` with the same three items:
 //!
 //! - `provider`, a function that makes its `CryptoProvider`
-//! - `CIPHER_SUITES`, every cipher suite it has
+//! - `cipher_suites`, a function that lists every cipher suite it has
 //! - `GROUPS`, every key exchange group it has
 //!
 //! To change the backend, add its module and make it the `backend` below. Nothing outside `engine/`
@@ -12,8 +12,12 @@
 //!
 //! Session tickets, private keys and certificate chains use the system's libcrypto instead.
 
-use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use rustls::{CipherSuite, NamedGroup, SupportedCipherSuite};
+use std::borrow::Cow;
+
+use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
+use rustls::crypto::{CipherSuite, CryptoProvider};
+use rustls::enums::ProtocolVersion;
+use rustls::SupportedCipherSuite;
 
 mod aws_lc;
 use aws_lc as backend;
@@ -23,18 +27,32 @@ pub fn provider(
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
     cipher_suites: Vec<SupportedCipherSuite>,
 ) -> CryptoProvider {
+    let mut tls12 = Vec::new();
+    let mut tls13 = Vec::new();
+    for suite in cipher_suites {
+        match suite {
+            SupportedCipherSuite::Tls12(s) => tls12.push(s),
+            SupportedCipherSuite::Tls13(s) => tls13.push(s),
+            _ => {}
+        }
+    }
     CryptoProvider {
-        kx_groups,
-        cipher_suites,
+        kx_groups: Cow::Owned(kx_groups),
+        tls12_cipher_suites: Cow::Owned(tls12),
+        tls13_cipher_suites: Cow::Owned(tls13),
         ..backend::provider()
     }
 }
 
+pub fn suite_version(suite: &SupportedCipherSuite) -> ProtocolVersion {
+    match suite {
+        SupportedCipherSuite::Tls13(_) => ProtocolVersion::TLSv1_3,
+        _ => ProtocolVersion::TLSv1_2,
+    }
+}
+
 pub fn cipher_suite(id: CipherSuite) -> Option<SupportedCipherSuite> {
-    backend::CIPHER_SUITES
-        .iter()
-        .copied()
-        .find(|suite| suite.suite() == id)
+    backend::cipher_suites().find(|suite| suite.suite() == id)
 }
 
 pub fn group(name: NamedGroup) -> Option<&'static dyn SupportedKxGroup> {
@@ -47,14 +65,14 @@ pub fn group(name: NamedGroup) -> Option<&'static dyn SupportedKxGroup> {
 /// What the rest of the library needs from any backend.
 #[cfg(test)]
 mod tests {
-    use rustls::SignatureScheme;
+    use rustls::crypto::SignatureScheme;
 
     use super::*;
     use crate::SslCipher;
 
     #[test]
     fn suites_are_known_to_us() {
-        for suite in backend::CIPHER_SUITES {
+        for suite in backend::cipher_suites() {
             let id = suite.suite();
             let cipher = SslCipher::find_by_id(id).unwrap_or_else(|| panic!("{id:?}"));
             assert_eq!(cipher.rustls_suite().unwrap().suite(), id);

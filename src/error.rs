@@ -5,8 +5,8 @@ use std::ffi::{CStr, CString};
 #[cfg(not(miri))]
 use openssl_sys::OpenSSL_version_num;
 use openssl_sys::{ERR_new, ERR_set_error, ERR_RFLAGS_OFFSET, ERR_RFLAG_FATAL};
+use rustls::error::{AlertDescription, ApiMisuse, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use rustls::pki_types::pem;
-use rustls::{AlertDescription, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 
 // See openssl/err.h for the source of these magic numbers.
 
@@ -27,7 +27,6 @@ pub const BAD_KEY_SHARE: c_int = 108;
 pub const BAD_EXTENSION: c_int = 110;
 pub const MISSING_SIGALGS_EXTENSION: c_int = 112;
 pub const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
-pub const TOO_MANY_KEY_UPDATES: c_int = 132;
 pub const CERTIFICATE_VERIFY_FAILED: c_int = 134;
 pub const CONNECTION_TYPE_NOT_SET: c_int = 144;
 pub const ENCRYPTED_LENGTH_TOO_LONG: c_int = 150;
@@ -65,6 +64,8 @@ pub const BAD_VALUE: c_int = 384;
 pub const UNKNOWN_CMD_NAME: c_int = 386;
 pub const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
 pub const TOO_MANY_WARN_ALERTS: c_int = 409;
+pub const TOO_MANY_KEY_UPDATES: c_int = 132;
+pub const NO_CIPHERS_AVAILABLE: c_int = 181;
 pub const MISSING_QUIC_TLS_FUNCTIONS: c_int = 423;
 /// `ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED`
 pub const SHOULD_NOT_HAVE_BEEN_CALLED: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 257;
@@ -328,7 +329,10 @@ fn reason_for(err: &rustls::Error) -> c_int {
     use rustls::Error as Tls;
     match err {
         Tls::InvalidCertificate(_) => CERTIFICATE_VERIFY_FAILED,
-        Tls::NoCertificatesPresented => PEER_DID_NOT_RETURN_A_CERTIFICATE,
+        // The first is for TLS 1.3, and our patch uses the second for TLS 1.2. When it is the server
+        // that has no certificate, `answer_client_hello` finds a better reason.
+        Tls::PeerMisbehaved(PeerMisbehaved::NoCertificatesPresented)
+        | Tls::NoSuitableCertificate => PEER_DID_NOT_RETURN_A_CERTIFICATE,
         Tls::NoApplicationProtocol => NO_APPLICATION_PROTOCOL,
         Tls::DecryptError => DECRYPTION_FAILED_OR_BAD_RECORD_MAC,
         Tls::PeerSentOversizedRecord => ENCRYPTED_LENGTH_TOO_LONG,
@@ -356,22 +360,25 @@ fn reason_for(err: &rustls::Error) -> c_int {
             PeerIncompatible::NoCertificateRequestSignatureSchemesInCommon
             | PeerIncompatible::NoSignatureSchemesInCommon => NO_SUITABLE_SIGNATURE_ALGORITHM,
             PeerIncompatible::SignatureAlgorithmsExtensionRequired => MISSING_SIGALGS_EXTENSION,
-            PeerIncompatible::ExtendedMasterSecretExtensionRequired => INCONSISTENT_EXTMS,
+            PeerIncompatible::ExtendedMainSecretExtensionRequired => INCONSISTENT_EXTMS,
             _ => BAD_EXTENSION,
         },
         Tls::PeerMisbehaved(misbehaved) => match misbehaved {
             PeerMisbehaved::SelectedUnofferedCipherSuite
-            | PeerMisbehaved::SelectedUnusableCipherSuiteForVersion
             | PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry => WRONG_CIPHER_RETURNED,
             PeerMisbehaved::SignedKxWithWrongAlgorithm
             | PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme => WRONG_SIGNATURE_TYPE,
             PeerMisbehaved::TooManyWarningAlertsReceived => TOO_MANY_WARN_ALERTS,
-            PeerMisbehaved::TooManyKeyUpdateRequests => TOO_MANY_KEY_UPDATES,
+            // Key updates, usually. 0.24 counts all messages after the handshake together.
+            PeerMisbehaved::TooManyConsecutiveHandshakeMessagesAfterHandshake => {
+                TOO_MANY_KEY_UPDATES
+            }
             PeerMisbehaved::IncorrectBinder => BINDER_DOES_NOT_VERIFY,
             PeerMisbehaved::InvalidKeyShare => BAD_KEY_SHARE,
             PeerMisbehaved::MissingKeyShare => NO_SUITABLE_KEY_SHARE,
             _ => BAD_EXTENSION,
         },
+        Tls::ApiMisuse(ApiMisuse::NoCipherSuitesConfigured) => NO_CIPHERS_AVAILABLE,
         _ => INTERNAL_ERROR,
     }
 }

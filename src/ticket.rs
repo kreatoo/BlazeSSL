@@ -11,7 +11,7 @@
 use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use core::{fmt, ptr};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openssl_sys::{
     CRYPTO_memcmp, EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_get_iv_length, EVP_CIPHER_CTX_new,
@@ -20,7 +20,7 @@ use openssl_sys::{
     EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_free, EVP_MAC_update, EVP_aes_256_cbc,
     EVP_sha256, RAND_bytes, EVP_CIPHER_CTX, EVP_MAC_CTX, EVP_MD, HMAC_CTX,
 };
-use rustls::server::ProducesTickets;
+use rustls::crypto::TicketProducer;
 
 use crate::cache::{SingleServerCache, TimeBase};
 use crate::callbacks::SslCallbackContext;
@@ -196,13 +196,9 @@ impl fmt::Debug for OpenSslTicketer {
 unsafe impl Send for OpenSslTicketer {}
 unsafe impl Sync for OpenSslTicketer {}
 
-impl ProducesTickets for OpenSslTicketer {
-    fn enabled(&self) -> bool {
-        self.keys_and_callbacks().is_some()
-    }
-
-    fn lifetime(&self) -> u32 {
-        self.timeout.min(MAX_LIFETIME) as u32
+impl TicketProducer for OpenSslTicketer {
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(self.timeout.min(MAX_LIFETIME))
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
@@ -618,8 +614,7 @@ mod tests {
 
         // This connection has a longer timeout, which must not apply to the old session.
         let second = OpenSslTicketer::new(first.state.clone(), connection(b"ctx", false), 9000);
-        // the start of a TLS 1.2 session
-        let session = [0, 3, 3];
+        let session = session::tls12_value(None);
         let body = first.wrap(&session, TimeBase(now - 200), 300);
         let old_12 = unsafe { first.keys_and_callbacks().unwrap().seal(&body) }.unwrap();
         assert_eq!(second.decrypt(&old_12).unwrap(), session);
@@ -646,9 +641,8 @@ mod tests {
 
     #[test]
     fn a_ticket_without_a_certificate_is_not_one_with() {
-        // the start of a TLS 1.2 session without, and with, a client certificate
-        let without = [0, 3, 3, 0, 0, 0, 0, 0];
-        let with = [0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 1, 9];
+        let without = session::tls12_value(None);
+        let with = session::tls12_value(Some(&[9]));
         let issuing = ticketer(b"ctx", 300);
         let strict = SessionCaches::with_size(1).get_server(ResumeSettings {
             context: b"ctx".to_vec(),

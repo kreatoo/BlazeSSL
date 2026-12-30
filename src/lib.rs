@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
 
-use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
+use rustls::crypto::{CipherSuite, CryptoProvider, SignatureScheme};
+use rustls::enums::ProtocolVersion;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::server::{Accepted, Acceptor};
-use rustls::{
-    CipherSuite, ClientConnection, CommonState, Connection, HandshakeKind, NamedGroup,
-    ProtocolVersion, ServerConfig, SignatureScheme, SupportedProtocolVersion,
-};
+use rustls::server::{PreferClientOrder, PreferServerOrder, Tls13Tickets};
+use rustls::{CommonState, HandshakeKind, ServerConfig, SupportedProtocolVersion};
+use tls::{Accepted, Acceptor};
 
 use not_thread_safe::Shared;
 use x509::{OwnedVerifyParam, OwnedX509NameStack, OwnedX509Stack, OwnedX509Store};
@@ -53,6 +53,7 @@ mod quic;
 mod session;
 mod sign;
 mod ticket;
+mod tls;
 #[allow(non_snake_case, clippy::upper_case_acronyms, dead_code)]
 mod unimplemented;
 mod verifier;
@@ -977,7 +978,9 @@ fn groups_for_client(
         .iter()
         .copied()
         .zip(tuples.iter().copied())
-        .filter(|(group, _)| theirs.contains(&group.name()) && group.usable_for_version(version))
+        .filter(|(group, _)| {
+            theirs.contains(&group.name()) && group.name().usable_for_version(version)
+        })
         .collect();
     if !prefer_ours {
         shared.sort_by_key(|(group, _)| theirs.iter().position(|name| *name == group.name()));
@@ -1370,7 +1373,7 @@ impl Ssl {
             && ours.is_ok_and(|versions| {
                 versions
                     .iter()
-                    .any(|v| v.version == ProtocolVersion::TLSv1_3)
+                    .any(|v| v.version() == ProtocolVersion::TLSv1_3)
             });
         match tls13 {
             true => ProtocolVersion::TLSv1_3,
@@ -1380,14 +1383,12 @@ impl Ssl {
 
     /// The error for the client whose hello we read, when no certificate fits.
     fn why_no_certificate_fits(&self, config: &ServerConfig) -> c_int {
-        let rsa_suites = config
-            .crypto_provider()
-            .cipher_suites
-            .iter()
-            .map(|suite| u16::from(suite.suite()))
-            .any(|suite| {
-                sign::signed_by_rsa(suite) == Some(true) && self.hello.ciphers.contains(&suite)
-            });
+        let provider = config.provider();
+        let tls12 = provider.tls12_cipher_suites.iter().map(|s| s.common.suite);
+        let tls13 = provider.tls13_cipher_suites.iter().map(|s| s.common.suite);
+        let rsa_suites = tls12.chain(tls13).map(u16::from).any(|suite| {
+            sign::signed_by_rsa(suite) == Some(true) && self.hello.ciphers.contains(&suite)
+        });
         let offered: Vec<SignatureScheme> = self
             .hello
             .signature_algorithms
@@ -1448,13 +1449,24 @@ impl Ssl {
 
     /// The rustls crypto provider for a new client connection, with its configured groups.
     fn client_crypto_provider(&self) -> Arc<CryptoProvider> {
+        let method_versions = self.ctx.get().method.client_versions;
+        crypto_provider(self.get_groups(), self.enabled_suites(method_versions))
+    }
+
+    /// Our cipher suites for the versions that are switched on. rustls uses the versions that it
+    /// is given suites for.
+    fn enabled_suites(
+        &self,
+        method_versions: &[&SupportedProtocolVersion],
+    ) -> Vec<rustls::SupportedCipherSuite> {
         let mut suites = self.cipher_suites();
-        // rustls offers every suite it is given, also those for versions that are switched off.
         suites.retain(|suite| {
-            let version = suite.version().version;
-            self.versions.satisfies(version) && !version_disabled(version, self.raw_options)
+            let version = engine::suite_version(suite);
+            method_versions.iter().any(|v| v.version() == version)
+                && self.versions.satisfies(version)
+                && !version_disabled(version, self.raw_options)
         });
-        crypto_provider(self.get_groups(), suites)
+        suites
     }
 
     /// The rustls crypto provider for answering the client hello we just accepted.
@@ -1487,7 +1499,8 @@ impl Ssl {
             self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0,
             self.server_version(),
         );
-        crypto_provider(groups, self.cipher_suites())
+        let method_versions = self.ctx.get().method.server_versions;
+        crypto_provider(groups, self.enabled_suites(method_versions))
     }
 
     /// Remember what the client offered, for `SSL_get_client_ciphers`. Suites that rustls does not
@@ -1536,27 +1549,15 @@ impl Ssl {
     }
 
     fn get_early_data_status(&mut self) -> EarlyDataStatus {
-        // XXX: unfortunately `ClientConnection::early_data()` and
-        // `ServerConnection::early_data()` both require a mut self;
-        // which means this getter is mut too.
         let (ConnState::Client(quic::Transport::Tls(conn))
         | ConnState::Server(quic::Transport::Tls(conn), _)) = &mut self.conn
         else {
             return EarlyDataStatus::NotSent;
         };
-        match &mut **conn {
-            Connection::Server(server) => match server.early_data() {
-                Some(_) => EarlyDataStatus::Accepted,
-                None => EarlyDataStatus::NotSent,
-            },
-            Connection::Client(client) => {
-                let accepted = client.is_early_data_accepted();
-                match (client.early_data(), accepted) {
-                    (_, true) => EarlyDataStatus::Accepted,
-                    (None, false) => EarlyDataStatus::Rejected,
-                    (Some(_), _) => EarlyDataStatus::NotSent,
-                }
-            }
+        match conn.early_data() {
+            (_, true) => EarlyDataStatus::Accepted,
+            (true, false) => EarlyDataStatus::NotSent,
+            (false, false) => EarlyDataStatus::Rejected,
         }
     }
 
@@ -1772,16 +1773,12 @@ impl Ssl {
         let (config, server_name, schemes) = client_session::client_config(self)?;
         let params = self.quic.as_mut().map(quic::Quic::send_params);
         let transport = client_session::offering(schemes, || match params {
-            None => {
-                ClientConnection::new(config, server_name).map(|conn| Connection::from(conn).into())
-            }
-            Some(params) => rustls::quic::ClientConnection::new(
-                config,
-                rustls::quic::Version::V1,
-                server_name,
-                params,
-            )
-            .map(|conn| rustls::quic::Connection::from(conn).into()),
+            None => tls::Connection::client(|output| config.connect(server_name).build(output))
+                .map(quic::Transport::from),
+            Some(params) => config
+                .connect(server_name)
+                .build_quic(rustls::quic::Version::V1, params)
+                .map(|conn| tls::Connection::quic_client(conn).into()),
         })
         .map_err(error::Error::from_rustls)?;
 
@@ -1831,17 +1828,19 @@ impl Ssl {
             .server_resolver_with(&extra_chain, policy, status)
             .ok_or_else(|| error::Error::ssl(error::NO_SHARED_CIPHER))?;
 
-        let versions = self
-            .versions
+        // `provider` has the suites for these versions
+        self.versions
             .reduce_versions(self.ctx.get().method.server_versions, self.raw_options)?;
 
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&versions)
-            .map_err(error::Error::from_rustls)?
+        let mut config = ServerConfig::builder(provider)
             .with_client_cert_verifier(verifier)
-            .with_cert_resolver(resolver);
+            .with_server_credential_resolver(resolver)
+            .map_err(error::Error::from_rustls)?;
 
-        config.alpn_protocols = mem::take(&mut self.alpn);
+        config.alpn_protocols = mem::take(&mut self.alpn)
+            .into_iter()
+            .map(Into::into)
+            .collect();
         // Until there is `SSL_read_early_data`, the application would never see this data, although
         // the client was told that it arrived. OpenSSL refuses it too, unless that is in use.
         config.max_early_data_size = 0;
@@ -1864,16 +1863,25 @@ impl Ssl {
             // As in OpenSSL, the keys and the timeout are not changed by `SSL_set_SSL_CTX`.
             let ctx = self.session_ctx.get();
             if ctx.tickets {
-                config.ticketer = Arc::new(ticket::OpenSslTicketer::new(
+                config.ticketer = Some(Arc::new(ticket::OpenSslTicketer::new(
                     ctx.ticket_state.clone(),
                     cache.clone(),
                     ctx.get_session_timeout(),
-                ));
+                )));
             }
         }
 
-        config.send_tls13_tickets = self.num_tickets;
-        config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
+        // OpenSSL does not know the extension with which a client asks for a number of tickets.
+        config.send_tls13_tickets = Tls13Tickets {
+            default: self.num_tickets,
+            max: self.num_tickets,
+        };
+        // `groups_for_client` has chosen the group already
+        config.cipher_suite_selector = match self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0
+        {
+            true => &PreferServerOrder,
+            false => &PreferClientOrder,
+        };
         config.session_storage = cache.clone();
         if let Some(log) = self.key_log() {
             config.key_log = log;
@@ -1917,12 +1925,12 @@ impl Ssl {
 
     /// Returns nothing if there is no connection.
     fn export_keying_material(
-        &self,
+        &mut self,
         out: &mut [u8],
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Option<Result<(), error::Error>> {
-        let (ConnState::Client(conn) | ConnState::Server(conn, _)) = &self.conn else {
+        let (ConnState::Client(conn) | ConnState::Server(conn, _)) = &mut self.conn else {
             return None;
         };
         const RESERVED: [&[u8]; 5] = [
@@ -1937,10 +1945,9 @@ impl Ssl {
         {
             return Some(Err(error::Error::ssl(error::TLS_ILLEGAL_EXPORTER_LABEL)));
         }
-        let result = match conn {
-            quic::Transport::Tls(conn) => conn.export_keying_material(out, label, context),
-            quic::Transport::Quic(conn) => conn.export_keying_material(out, label, context),
-        };
+        let result = conn
+            .exporter()
+            .and_then(|exporter| exporter.derive(label, context, out));
         Some(result.map(drop).map_err(error::Error::from_rustls))
     }
 
@@ -1960,7 +1967,9 @@ impl Ssl {
     }
 
     fn get_agreed_alpn(&self) -> Option<&[u8]> {
-        self.conn().and_then(|conn| conn.alpn_protocol())
+        self.conn()
+            .and_then(|conn| conn.alpn_protocol())
+            .map(AsRef::as_ref)
     }
 
     fn init_peer_cert(&mut self) {
@@ -1968,7 +1977,7 @@ impl Ssl {
             return;
         };
 
-        let Some(certs) = conn.peer_certificates().map(<[_]>::to_vec) else {
+        let Some(certs) = tls::peer_certificates(conn) else {
             return;
         };
 
@@ -2208,7 +2217,7 @@ impl EnabledVersions {
         let acceptable: Vec<&'static SupportedProtocolVersion> = method_versions
             .iter()
             .cloned()
-            .filter(|v| self.satisfies(v.version) && !version_disabled(v.version, options))
+            .filter(|v| self.satisfies(v.version()) && !version_disabled(v.version(), options))
             .collect();
 
         if acceptable.is_empty() {
