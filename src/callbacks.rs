@@ -300,7 +300,7 @@ impl Info {
             Self::AlertReceived(a) | Self::AlertSent(a) => {
                 const WARNING: c_int = 1;
                 const FATAL: c_int = 2;
-                let level = match a {
+                let level = match *a {
                     AlertDescription::CloseNotify => WARNING,
                     _ => FATAL,
                 };

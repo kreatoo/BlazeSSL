@@ -27,7 +27,6 @@ pub const BAD_KEY_SHARE: c_int = 108;
 pub const BAD_EXTENSION: c_int = 110;
 pub const MISSING_SIGALGS_EXTENSION: c_int = 112;
 pub const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
-pub const TOO_MANY_KEY_UPDATES: c_int = 132;
 pub const CERTIFICATE_VERIFY_FAILED: c_int = 134;
 pub const CONNECTION_TYPE_NOT_SET: c_int = 144;
 pub const ENCRYPTED_LENGTH_TOO_LONG: c_int = 150;

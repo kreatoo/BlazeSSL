@@ -576,6 +576,23 @@ impl ResolverByAlgorithm {
     }
 }
 
+impl ResolverByAlgorithm {
+    /// Let the application's callback give a certificate status to send.
+    fn staple(&self, selected: &mut SelectedCredential) -> Result<(), rustls::Error> {
+        let Some(status) = self.status.filter(|status| status.cb.is_some()) else {
+            return Ok(());
+        };
+        let Identity::X509(certificates) = &*selected.identity else {
+            return Ok(());
+        };
+        selected.ocsp = status
+            .staple(&certificates.end_entity)
+            .map_err(|()| rustls::Error::NoSuitableCertificate)?
+            .map(Arc::from);
+        Ok(())
+    }
+}
+
 /// Whether an ECDSA key's curve is the one TLS1.3 ties to `scheme`.
 fn curve_matches(key: &EvpPkey, scheme: SignatureScheme) -> bool {
     matches!(
@@ -658,20 +675,13 @@ impl ServerCredentialResolver for ResolverByAlgorithm {
         let mut selected = self
             .certified_key(candidate, scheme)
             .ok_or(rustls::Error::NoSuitableCertificate)?;
-        if let Some(status) = self.status.filter(|status| status.cb.is_some()) {
-            let end_entity = match &*selected.identity {
-                Identity::X509(cert) => &cert.end_entity,
-                // `Identity` is non-exhaustive; we only offer X509 certificates.
-                _ => unreachable!("we only offer X509 certificates"),
-            };
-            // rustls asks again after a hello retry request, and OpenSSL calls the callback
-            // for both client hellos too.
-            selected.ocsp = status
-                .staple(end_entity)
-                .map_err(|()| rustls::Error::NoSuitableCertificate)?
-                .map(Arc::from);
-        }
+        self.staple(&mut selected)?;
         Ok(selected)
+    }
+
+    // OpenSSL calls the status callback for both client hellos.
+    fn hello_retried(&self, chosen: &mut SelectedCredential) -> Result<(), rustls::Error> {
+        self.staple(chosen)
     }
 }
 

@@ -445,6 +445,12 @@ pub trait StoresServerSessions: Debug + Send + Sync {
 /// This is suitable when selecting a certificate does not require
 /// I/O or when the application is using blocking I/O anyhow.
 pub trait ServerCredentialResolver: Debug + Send + Sync {
+    /// Called when the client has sent its hello again, after a `HelloRetryRequest`. This may change
+    /// what goes with the certificate that `resolve()` chose for the first one.
+    fn hello_retried(&self, _chosen: &mut SelectedCredential) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Choose a certificate chain and matching key given simplified ClientHello information.
     ///
     /// The type of the returned identity is the negotiated server certificate type, so it

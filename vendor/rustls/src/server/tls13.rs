@@ -214,7 +214,7 @@ mod client_hello {
             output: &mut dyn Output<'m>,
         ) -> Result<ServerState, Error> {
             let Self {
-                first,
+                mut first,
                 context,
                 transcript,
             } = *self;
@@ -253,6 +253,11 @@ mod client_hello {
             if retry.early_data_requested {
                 return Err(PeerMisbehaved::EarlyDataAttemptedInSecondClientHello.into());
             }
+
+            context
+                .config
+                .cert_resolver
+                .hello_retried(&mut first.credential)?;
 
             first.continue_client_hello(retry, transcript, context, true, output)
         }

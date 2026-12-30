@@ -6,7 +6,7 @@ use std::sync::Arc;
 use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
 
 use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
-use rustls::crypto::{CipherSuite, CryptoProvider, Identity, SignatureScheme};
+use rustls::crypto::{CipherSuite, CryptoProvider, SignatureScheme};
 use rustls::enums::ProtocolVersion;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{PreferClientOrder, PreferServerOrder, Tls13Tickets};
@@ -978,7 +978,7 @@ fn groups_for_client(
         .iter()
         .copied()
         .zip(tuples.iter().copied())
-        .filter(|(group, _)| theirs.contains(&group.name()) && group.usable_for_version(version))
+        .filter(|(group, _)| theirs.contains(&group.name()) && group.name().usable_for_version(version))
         .collect();
     if !prefer_ours {
         shared.sort_by_key(|(group, _)| theirs.iter().position(|name| *name == group.name()));
@@ -1978,14 +1978,9 @@ impl Ssl {
             return;
         };
 
-        let Some(Identity::X509(peer)) = conn.peer_identity().map(|peer| &peer.identity) else {
+        let Some(certs) = tls::peer_certificates(conn) else {
             return;
         };
-        let certs: Vec<_> = [&peer.end_entity]
-            .into_iter()
-            .chain(&peer.intermediates)
-            .cloned()
-            .collect();
 
         self.set_peer_certs(&certs, true);
     }

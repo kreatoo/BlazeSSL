@@ -614,8 +614,7 @@ mod tests {
 
         // This connection has a longer timeout, which must not apply to the old session.
         let second = OpenSslTicketer::new(first.state.clone(), connection(b"ctx", false), 9000);
-        // the start of a TLS 1.2 session
-        let session = [0, 3, 3];
+        let session = session::tls12_value(None);
         let body = first.wrap(&session, TimeBase(now - 200), 300);
         let old_12 = unsafe { first.keys_and_callbacks().unwrap().seal(&body) }.unwrap();
         assert_eq!(second.decrypt(&old_12).unwrap(), session);
@@ -642,9 +641,8 @@ mod tests {
 
     #[test]
     fn a_ticket_without_a_certificate_is_not_one_with() {
-        // the start of a TLS 1.2 session without, and with, a client certificate
-        let without = [0, 3, 3, 0, 0, 0, 0, 0];
-        let with = [0, 3, 3, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 1, 9];
+        let without = session::tls12_value(None);
+        let with = session::tls12_value(Some(&[9]));
         let issuing = ticketer(b"ctx", 300);
         let strict = SessionCaches::with_size(1).get_server(ResumeSettings {
             context: b"ctx".to_vec(),

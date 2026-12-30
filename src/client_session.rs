@@ -55,6 +55,7 @@ use crate::ffi::clone_arc;
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::session::{self, ClientValue, Names, ValueFields, TLS1_2, TLS1_3};
 use crate::sign::SigningPolicy;
+use crate::tls;
 use crate::verifier::Verifier;
 use crate::{
     ctrl_support, ConnState, ContextRef, Ssl, SslCipher, SslSession,
@@ -674,9 +675,10 @@ impl Ssl {
                 .and_then(|suite| SslCipher::find_by_id(suite.suite()))
                 .map(|cipher| cipher as *const SslCipher)
                 .unwrap_or_else(ptr::null),
-            alpn: conn.alpn_protocol().map(<[u8]>::to_vec).unwrap_or_default(),
-            certificates: conn
-                .peer_certificates()
+            alpn: conn.alpn_protocol()
+                .map(|name| name.as_ref().to_vec())
+                .unwrap_or_default(),
+            certificates: tls::peer_certificates(conn)
                 .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
                 .unwrap_or_default(),
             verify_result: self.verify_state.result(),

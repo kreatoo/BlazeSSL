@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use rustls::client::ClientSide;
 use rustls::crypto::cipher::OutboundPlain;
+use rustls::crypto::Identity;
 use rustls::error::AlertDescription;
+use rustls::pki_types::CertificateDer;
 use rustls::quic::{Quic, QuicEvent, Space};
 use rustls::server::{self, ServerHandshake, ServerSide};
 use rustls::{
@@ -45,6 +47,8 @@ impl Input {
         if !self.unread.is_empty() || self.end - self.start >= Self::MAX {
             return Err(ErrorKind::InvalidData.into());
         }
+        // `buf` may become shorter than where this was
+        self.unread = 0..0;
         if self.start > 0 {
             self.buf.copy_within(self.start..self.end, 0);
             self.end -= self.start;
@@ -277,6 +281,16 @@ impl Connection<Tcp> {
     }
 }
 
+/// The peer's certificate, and those that it sent with it.
+pub fn peer_certificates(state: &CommonState) -> Option<Vec<CertificateDer<'static>>> {
+    let Identity::X509(peer) = &state.peer_identity()?.identity else {
+        return None;
+    };
+    let mut certificates = vec![peer.end_entity.clone()];
+    certificates.extend_from_slice(&peer.intermediates);
+    Some(certificates)
+}
+
 /// Process records until there is data for the application. Returns where it is, and whether the
 /// peer has closed the connection.
 fn next_payload<S: SideData>(
@@ -487,11 +501,15 @@ mod tests {
         let mut peer = Peer(&record);
         assert_eq!(input.fill(&mut peer, record.len()).unwrap(), record.len());
         input.discard(record.len() - 1);
+        let (payload, len) = payload_at(&input, 16000..16001);
+        assert!(input.set_unread(payload, len));
+        input.consume(1);
         assert!(input.fill(&mut peer, 5).is_err());
         assert!(input.buf.len() > Input::SMALL, "something is in it");
         input.discard(1);
         assert!(input.fill(&mut peer, 5).is_err());
         assert!(input.buf.is_empty());
+        assert!(input.unread().is_empty());
 
         input.fill(&mut Peer(b"small"), 5).unwrap();
         input.discard(5);

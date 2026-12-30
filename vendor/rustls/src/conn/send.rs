@@ -37,8 +37,6 @@ impl SendPath {
 
         if !early && !self.may_send_application_data {
             return Err(ApiMisuse::WriteBeforeHandshakeComplete.into());
-        } else if self.has_sent_close_notify && !payload.is_empty() {
-            return Err(ApiMisuse::WriteAfterSendPathClosed.into());
         }
 
         let encrypting = match &mut self.encrypt_state {
@@ -58,7 +56,7 @@ impl SendPath {
                 ContentType::ApplicationData,
                 EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
                 payload,
-                encrypting.encrypted_len(0),
+                0,
             ),
             tls,
         )?;

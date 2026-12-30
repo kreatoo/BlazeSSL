@@ -319,6 +319,27 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The value of a session with nothing special about it, except maybe a client certificate.
+#[cfg(test)]
+pub(crate) fn tls12_value(certificate: Option<&[u8]>) -> Vec<u8> {
+    let mut value = vec![3, 3];
+    value.extend_from_slice(&[0; 8 + 8]); // times
+    value.push(0); // no server name
+    value.extend_from_slice(&[0xc0, 0x2f]);
+    match certificate {
+        Some(certificate) => {
+            value.extend_from_slice(&[1, 0, 0, 0, certificate.len() as u8]);
+            value.extend_from_slice(certificate);
+            value.extend_from_slice(&[0, 0, 0, 0]); // no other certificates, and no expiry
+        }
+        None => value.push(0),
+    }
+    value.extend_from_slice(&[0, 0, 0]); // no ALPN and no application data
+    value.extend_from_slice(&[9; 48]);
+    value.push(1);
+    value
+}
+
 pub(crate) fn is_tls12_value(value: &[u8]) -> bool {
     c_int::from(ServerValue::parse(value).version) == TLS1_2
 }
