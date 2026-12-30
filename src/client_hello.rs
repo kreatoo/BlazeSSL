@@ -136,6 +136,8 @@ const KNOWN: &[u16] = &[
 /// What OpenSSL looks at in a client hello, and rustls does not show.
 #[derive(Debug, Default, PartialEq)]
 pub struct HelloInfo {
+    pub ciphers: Vec<u16>,
+    pub signature_algorithms: Vec<u16>,
     /// `supported_versions` lists TLS1.3.
     pub offers_tls13: bool,
     /// The groups the client sent a key share for.
@@ -153,12 +155,17 @@ impl HelloInfo {
 
     /// This fails if an extension that we look at is malformed.
     fn read(hello: &ClientHello) -> Option<Self> {
-        let mut out = Self::default();
+        let mut out = Self {
+            ciphers: Reader(hello.ciphers()).all_u16(),
+            ..Self::default()
+        };
         for (typ, data) in hello.extensions() {
             let mut data = Reader(data);
             match typ {
                 // status_request, of type ocsp
                 5 => out.wants_ocsp = data.u8() == Some(1),
+                // signature_algorithms
+                13 => out.signature_algorithms = Reader(data.vector16()?).all_u16(),
                 // quic_transport_parameters
                 QUIC_PARAMETERS => out.quic_params = Some(data.0.to_vec()),
                 // supported_versions
@@ -200,6 +207,10 @@ impl<'a> Reader<'a> {
 
     fn u16(&mut self) -> Option<u16> {
         self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn all_u16(mut self) -> Vec<u16> {
+        core::iter::from_fn(|| self.u16()).collect()
     }
 
     fn vector8(&mut self) -> Option<&'a [u8]> {
@@ -244,6 +255,8 @@ mod tests {
             key_shares: vec![29],
             wants_ocsp: true,
             quic_params: Some(vec![4, 1, 7]),
+            ciphers: vec![0x1301],
+            signature_algorithms: vec![],
         };
         assert_eq!(HelloInfo::new(&hello), expected);
         assert_eq!(hello.legacy_version(), 0x0303);

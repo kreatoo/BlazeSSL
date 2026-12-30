@@ -239,7 +239,9 @@ impl Error {
     /// The alert to send when we refuse a client because of this error.
     pub fn alert(&self) -> AlertDescription {
         match self.reason {
-            Reason::Ssl(NO_SHARED_CIPHER) => AlertDescription::HandshakeFailure,
+            Reason::Ssl(NO_SHARED_CIPHER | NO_SUITABLE_SIGNATURE_ALGORITHM) => {
+                AlertDescription::HandshakeFailure
+            }
             Reason::Ssl(NO_PROTOCOLS_AVAILABLE) => AlertDescription::ProtocolVersion,
             _ => AlertDescription::InternalError,
         }

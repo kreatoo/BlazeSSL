@@ -92,6 +92,12 @@ fn old_certs() {
     compare("old_certs");
 }
 
+#[test]
+#[ignore]
+fn rsa_pss() {
+    compare("rsa_pss");
+}
+
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
 /// made for, and a late ticket stays with the connection that received it.
 #[test]

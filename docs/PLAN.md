@@ -177,8 +177,8 @@ Smaller differences in settings:
 
 - A list of groups or signature algorithms may name some that rustls lacks (X448, P-521, FFDHE, Ed448, SHA-1). They
   are left out, and the call fails only if nothing is left.
-- Certificates with RSA-PSS keys are refused, and those on other curves than P-256, P-384 and P-521 are not used. A
-  TLS 1.2 client cannot use a server that has only a P-521 certificate.
+- Certificates on other curves than P-256, P-384 and P-521 are not used. A TLS 1.2 client cannot use a server that has
+  only a P-521 certificate.
 - `SSL_get_extms_support` returns 0 for TLS 1.2, because rustls does not say.
 - Our client always asks for a stapled OCSP response. On a server, the callback for it also runs when a session is
   resumed.

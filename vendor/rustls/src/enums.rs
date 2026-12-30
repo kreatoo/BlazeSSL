@@ -530,7 +530,9 @@ impl SignatureScheme {
             | Self::RSA_PKCS1_SHA512
             | Self::RSA_PSS_SHA256
             | Self::RSA_PSS_SHA384
-            | Self::RSA_PSS_SHA512 => Some(SignatureAlgorithm::RSA),
+            | Self::RSA_PSS_SHA512
+            // `rsa_pss_pss_*`, for keys which are limited to PSS
+            | Self::Unknown(0x0809..=0x080b) => Some(SignatureAlgorithm::RSA),
             Self::ECDSA_SHA1_Legacy
             | Self::ECDSA_NISTP256_SHA256
             | Self::ECDSA_NISTP384_SHA384

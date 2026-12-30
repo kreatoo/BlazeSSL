@@ -1118,10 +1118,10 @@ impl NotThreadSafe<Ssl> {
             let _callbacks = SslCallbackContext::new(self.get().pointer);
             match hello {
                 None => accepted
-                    .into_connection(config)
+                    .into_connection(config.clone())
                     .map(|conn| Connection::from(conn).into())
                     .map_err(|(error, alert)| (error, alert_record(alert))),
-                Some((hello, params)) => accept_quic(config, &hello, params),
+                Some((hello, params)) => accept_quic(config.clone(), &hello, params),
             }
         };
 
@@ -1147,7 +1147,7 @@ impl NotThreadSafe<Ssl> {
                 // The server's OCSP callback fails the handshake by leaving us without one.
                 let error = Error::ssl(match self.get().status_failed {
                     true => ctrl_support::CLIENTHELLO_TLSEXT,
-                    false => error::NO_SHARED_CIPHER,
+                    false => self.get().why_no_certificate_fits(&config),
                 });
                 Io::begin(self)?.refuse_client(error.alert());
                 Err(Stop::broken(error))

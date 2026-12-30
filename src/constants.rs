@@ -7,6 +7,8 @@ use openssl_sys::{
 use rustls::internal::msgs::enums::AlertLevel;
 use rustls::{AlertDescription, NamedGroup, SignatureScheme};
 
+use crate::ctrl_support::is_rsa_pss_pss;
+
 pub fn alert_desc_to_long_string(value: c_int) -> &'static CStr {
     match AlertDescription::from(value as u8) {
         AlertDescription::CloseNotify => c"close notify",
@@ -112,6 +114,7 @@ pub fn alert_level_to_long_string(value: u8) -> &'static CStr {
 pub fn sig_scheme_to_type_nid(scheme: SignatureScheme) -> Option<c_int> {
     use SignatureScheme::*;
     match scheme {
+        _ if is_rsa_pss_pss(scheme) => Some(NID_rsassaPss),
         RSA_PKCS1_SHA256 | RSA_PKCS1_SHA384 | RSA_PKCS1_SHA512 => Some(NID_rsaEncryption),
         RSA_PSS_SHA256 | RSA_PSS_SHA384 | RSA_PSS_SHA512 => Some(NID_rsassaPss),
         ECDSA_NISTP256_SHA256 | ECDSA_NISTP384_SHA384 | ECDSA_NISTP521_SHA512 => {

@@ -10,7 +10,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor};
 use rustls::{
     CipherSuite, ClientConnection, CommonState, Connection, HandshakeKind, NamedGroup,
-    ProtocolVersion, ServerConfig, SupportedProtocolVersion,
+    ProtocolVersion, ServerConfig, SignatureScheme, SupportedProtocolVersion,
 };
 
 use not_thread_safe::Shared;
@@ -625,8 +625,8 @@ pub struct SslContext {
     groups: Vec<&'static dyn SupportedKxGroup>,
     group_tuples: Vec<usize>,
     group_shares: Vec<usize>,
-    sigalgs: Option<Vec<rustls::SignatureScheme>>,
-    client_sigalgs: Option<Vec<rustls::SignatureScheme>>,
+    sigalgs: Option<Vec<SignatureScheme>>,
+    client_sigalgs: Option<Vec<SignatureScheme>>,
     client_cert_types: Option<Vec<u8>>,
     status_type: c_int,
     status_cb: ctrl_support::StatusCb,
@@ -1118,8 +1118,8 @@ struct Ssl {
     groups: Vec<&'static dyn SupportedKxGroup>,
     group_tuples: Vec<usize>,
     group_shares: Vec<usize>,
-    sigalgs: Option<Vec<rustls::SignatureScheme>>,
-    client_sigalgs: Option<Vec<rustls::SignatureScheme>>,
+    sigalgs: Option<Vec<SignatureScheme>>,
+    client_sigalgs: Option<Vec<SignatureScheme>>,
     client_cert_types: Option<Vec<u8>>,
     status_type: c_int,
     msg_callback_arg: *mut c_void,
@@ -1322,6 +1322,26 @@ impl Ssl {
             true => ProtocolVersion::TLSv1_3,
             false => ProtocolVersion::TLSv1_2,
         }
+    }
+
+    /// The error for the client whose hello we read, when no certificate fits.
+    fn why_no_certificate_fits(&self, config: &ServerConfig) -> c_int {
+        let rsa_suites = config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .map(|suite| u16::from(suite.suite()))
+            .any(|suite| {
+                sign::signed_by_rsa(suite) == Some(true) && self.hello.ciphers.contains(&suite)
+            });
+        let offered: Vec<SignatureScheme> = self
+            .hello
+            .signature_algorithms
+            .iter()
+            .map(|scheme| SignatureScheme::from(*scheme))
+            .collect();
+        self.auth_keys
+            .why_none_fits(self.server_version(), rsa_suites, &offered)
     }
 
     /// Keep what the client hello says that rustls does not show.

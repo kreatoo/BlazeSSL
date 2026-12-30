@@ -7,20 +7,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "certs.h"
+
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
-
-static void check(int ok, const char *what) {
-  if (!ok) {
-    printf("failed: %s\n", what);
-    ERR_print_errors_fp(stdout);
-    exit(1);
-  }
-}
 
 static void print_error(const char *who) {
   unsigned long e = ERR_peek_error();
@@ -55,30 +49,6 @@ static void reasons(void) {
   }
 }
 
-static X509 *make_cert(const char *name, EVP_PKEY *key, X509 *issuer,
-                       EVP_PKEY *issuer_key, int version) {
-  X509 *cert = X509_new();
-  check(cert != NULL, "X509_new");
-  check(X509_set_version(cert, version - 1), "version");
-  ASN1_INTEGER_set(X509_get_serialNumber(cert), issuer ? 2 : 1);
-  X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
-  X509_gmtime_adj(X509_getm_notAfter(cert), 86400);
-  X509_NAME *subject = X509_NAME_new();
-  X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
-                             (const unsigned char *)name, -1, -1, 0);
-  X509_set_subject_name(cert, subject);
-  X509_set_issuer_name(cert, issuer ? X509_get_subject_name(issuer) : subject);
-  X509_NAME_free(subject);
-  X509_set_pubkey(cert, key);
-  check(X509_sign(cert, issuer_key, EVP_sha256()) > 0, "sign");
-  return cert;
-}
-
-struct identity {
-  EVP_PKEY *key;
-  X509 *cert;
-};
-
 static SSL_CTX *context(const SSL_METHOD *method, int version,
                         const struct identity *own, X509 *trusted) {
   SSL_CTX *ctx = SSL_CTX_new(method);
@@ -87,6 +57,7 @@ static SSL_CTX *context(const SSL_METHOD *method, int version,
   SSL_CTX_set_max_proto_version(ctx, version);
   check(SSL_CTX_use_certificate(ctx, own->cert), "certificate");
   check(SSL_CTX_use_PrivateKey(ctx, own->key), "key");
+  check(SSL_CTX_check_private_key(ctx), "key and certificate match");
   if (trusted) {
     X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), trusted);
   }

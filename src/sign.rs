@@ -10,7 +10,9 @@ use rustls::sign;
 use rustls::{NamedGroup, ProtocolVersion};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
-use crate::ctrl_support::StatusCallback;
+use crate::ctrl_support::{
+    is_rsa_pss_pss, StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
+};
 use crate::error;
 use crate::evp_pkey::{
     ecdsa_sha256, ecdsa_sha384, ecdsa_sha512, ed25519, rsa_pkcs1_sha256, rsa_pkcs1_sha384,
@@ -253,8 +255,7 @@ impl CertifiedKeySet {
         let key = OwnedX509::parse_der(end.as_ref())
             .ok_or_else(|| error::Error::bad_data("cannot parse certificate"))?
             .public_key();
-        refuse_rsa_pss(&key)?;
-        let alg = key.algorithm();
+        let alg = slot(&key);
         self.last_algorithm = Some(alg);
 
         let tail = self.pending_cert_chain_tail.take();
@@ -269,8 +270,7 @@ impl CertifiedKeySet {
     }
 
     pub fn commit_private_key(&mut self, key: EvpPkey) -> Result<(), error::Error> {
-        refuse_rsa_pss(&key)?;
-        let alg = key.algorithm();
+        let alg = slot(&key);
         self.last_algorithm = Some(alg);
 
         let tail = self.pending_cert_chain_tail.take();
@@ -301,6 +301,37 @@ impl CertifiedKeySet {
         let mut resolver = ResolverByAlgorithm::new(&self.by_algorithm, extra_chain, policy);
         resolver.status = status;
         Some(Arc::new(resolver))
+    }
+
+    /// The error for a client that none of our certificates fits.
+    ///
+    /// In TLS 1.2 the kind of certificate belongs to the cipher suite, which OpenSSL chooses first.
+    /// It counts a plain RSA certificate even if the client accepts no signature by it.
+    pub fn why_none_fits(
+        &self,
+        version: ProtocolVersion,
+        rsa_suites: bool,
+        offered: &[SignatureScheme],
+    ) -> core::ffi::c_int {
+        let has = |slot| {
+            self.item(slot)
+                .is_some_and(|item| item.constructed.is_some())
+        };
+        let signature = match version {
+            ProtocolVersion::TLSv1_3 => self
+                .by_algorithm
+                .values()
+                .any(|item| item.constructed.is_some()),
+            _ => {
+                rsa_suites
+                    && (has(SignatureAlgorithm::RSA)
+                        || has(RSA_PSS_SLOT) && offered.iter().copied().any(is_rsa_pss_pss))
+            }
+        };
+        match signature {
+            true => error::NO_SUITABLE_SIGNATURE_ALGORITHM,
+            false => error::NO_SHARED_CIPHER,
+        }
     }
 
     /// For `SSL_get_certificate`
@@ -415,24 +446,8 @@ impl OpenSslCertifiedKey {
     }
 
     pub(super) fn keys_match(&self) -> bool {
-        match sign::CertifiedKey::new(
-            self.rustls_chain.clone(),
-            Arc::new(OpenSslKey {
-                key: self.key.clone(),
-                chosen: None,
-                record: None,
-            }),
-        )
-        .keys_match()
-        {
-            // Note: we allow "Unknown" to be treated as success here. This is returned
-            //   when it wasn't possible to get the SPKI for the private key, and so we
-            //   aren't certain if it matches or not.
-            Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {
-                true
-            }
-            _ => false,
-        }
+        // SAFETY: we own both.
+        unsafe { X509_check_private_key(self.borrow_cert(), self.borrow_key()) == 1 }
     }
 
     fn borrow_cert(&self) -> *mut X509 {
@@ -497,12 +512,13 @@ impl ResolverByAlgorithm {
         fits: impl Fn(&Candidate, SignatureScheme) -> bool,
     ) -> Option<(&Candidate, SignatureScheme)> {
         self.policy.order(offered).into_iter().find_map(|scheme| {
-            if !is_signable(scheme) {
-                return None;
-            }
+            let evp = evp_scheme(scheme)?;
             self.keys
                 .get(&u8::from(scheme_algorithm(&scheme)))
                 .filter(|candidate| fits(candidate, scheme))
+                .filter(|candidate| {
+                    !is_rsa_pss_pss(scheme) || candidate.key.allows_digest(evp.as_ref())
+                })
                 .map(|candidate| (candidate, scheme))
         })
     }
@@ -589,11 +605,7 @@ impl ResolvesServerCert for ResolverByAlgorithm {
                 .iter()
                 .filter(|suite| other.contains(suite))
                 .find_map(|suite| {
-                    let rsa = match suite {
-                        0xc02f | 0xc030 | 0xcca8 => true,
-                        0xc02b | 0xc02c | 0xcca9 => false,
-                        _ => return None,
-                    };
+                    let rsa = signed_by_rsa(*suite)?;
                     self.choose(offered, |candidate, _| {
                         let algorithm = candidate.key.algorithm();
                         if (algorithm == SignatureAlgorithm::RSA) != rsa {
@@ -618,8 +630,13 @@ impl ResolvesServerCert for ResolverByAlgorithm {
     }
 }
 
-fn is_signable(scheme: SignatureScheme) -> bool {
-    evp_scheme(scheme).is_some()
+/// Whether a TLS 1.2 cipher suite needs an RSA or an ECDSA certificate.
+pub fn signed_by_rsa(suite: u16) -> Option<bool> {
+    match suite {
+        0xc02f | 0xc030 | 0xcca8 => Some(true),
+        0xc02b | 0xc02c | 0xcca9 => Some(false),
+        _ => None,
+    }
 }
 
 fn is_pkcs1(scheme: SignatureScheme) -> bool {
@@ -631,11 +648,11 @@ fn is_pkcs1(scheme: SignatureScheme) -> bool {
     )
 }
 
-fn evp_scheme(scheme: SignatureScheme) -> Option<Box<dyn EvpScheme + Send + Sync>> {
+pub fn evp_scheme(scheme: SignatureScheme) -> Option<Box<dyn EvpScheme + Send + Sync>> {
     Some(match scheme {
-        SignatureScheme::RSA_PSS_SHA256 => rsa_pss_sha256(),
-        SignatureScheme::RSA_PSS_SHA384 => rsa_pss_sha384(),
-        SignatureScheme::RSA_PSS_SHA512 => rsa_pss_sha512(),
+        SignatureScheme::RSA_PSS_SHA256 | RSA_PSS_PSS_SHA256 => rsa_pss_sha256(),
+        SignatureScheme::RSA_PSS_SHA384 | RSA_PSS_PSS_SHA384 => rsa_pss_sha384(),
+        SignatureScheme::RSA_PSS_SHA512 | RSA_PSS_PSS_SHA512 => rsa_pss_sha512(),
         SignatureScheme::RSA_PKCS1_SHA256 => rsa_pkcs1_sha256(),
         SignatureScheme::RSA_PKCS1_SHA384 => rsa_pkcs1_sha384(),
         SignatureScheme::RSA_PKCS1_SHA512 => rsa_pkcs1_sha512(),
@@ -647,13 +664,15 @@ fn evp_scheme(scheme: SignatureScheme) -> Option<Box<dyn EvpScheme + Send + Sync
     })
 }
 
-fn refuse_rsa_pss(key: &EvpPkey) -> Result<(), error::Error> {
+/// Where a key goes among the certificates. RSA-PSS keys have their own place, as in OpenSSL.
+fn slot(key: &EvpPkey) -> SignatureAlgorithm {
     match key.is_rsa_pss() {
-        // It would take the place of an RSA key, and sign as one.
-        true => Err(error::Error::not_supported("RSA-PSS keys")),
-        false => Ok(()),
+        true => RSA_PSS_SLOT,
+        false => key.algorithm(),
     }
 }
+
+const RSA_PSS_SLOT: SignatureAlgorithm = SignatureAlgorithm::Unknown(9);
 
 fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
     match key {
@@ -669,6 +688,7 @@ fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
 fn scheme_algorithm(scheme: &SignatureScheme) -> SignatureAlgorithm {
     use SignatureScheme::*;
     match *scheme {
+        scheme if is_rsa_pss_pss(scheme) => RSA_PSS_SLOT,
         RSA_PKCS1_SHA1 | RSA_PKCS1_SHA256 | RSA_PKCS1_SHA384 | RSA_PKCS1_SHA512
         | RSA_PSS_SHA256 | RSA_PSS_SHA384 | RSA_PSS_SHA512 => SignatureAlgorithm::RSA,
         ECDSA_SHA1_Legacy
@@ -681,6 +701,10 @@ fn scheme_algorithm(scheme: &SignatureScheme) -> SignatureAlgorithm {
     }
 }
 
+extern "C" {
+    fn X509_check_private_key(cert: *const X509, key: *const EVP_PKEY) -> core::ffi::c_int;
+}
+
 #[derive(Debug)]
 struct OpenSslKey {
     key: EvpPkey,
@@ -691,7 +715,11 @@ struct OpenSslKey {
 
 impl sign::SigningKey for OpenSslKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn sign::Signer>> {
-        let scheme = self.chosen.filter(|scheme| offered.contains(scheme))?;
+        let scheme = self.chosen.filter(|scheme| {
+            // We chose it from the peer's list, but for a TLS 1.2 server rustls only leaves the
+            // schemes that it knows for the cipher suite.
+            offered.contains(scheme) || is_rsa_pss_pss(*scheme)
+        })?;
         let pscheme = evp_scheme(scheme)?;
         if let Some(mut slot) = self.record.as_ref().and_then(|record| record.lock().ok()) {
             *slot = Some(scheme);
@@ -742,7 +770,7 @@ mod pss_tests {
     use super::*;
 
     #[test]
-    fn rsa_pss_keys_are_refused() {
+    fn rsa_pss_keys_have_their_own_place() {
         // SAFETY: each pointer is checked before it is used.
         let key = unsafe {
             let ctx = EVP_PKEY_CTX_new_id(openssl_sys::EVP_PKEY_RSA_PSS, ptr::null_mut());
@@ -754,6 +782,21 @@ mod pss_tests {
             key
         };
         let key = EvpPkey::new_incref(key);
-        assert!(CertifiedKeySet::default().commit_private_key(key).is_err());
+        assert_eq!(key.algorithm(), SignatureAlgorithm::RSA);
+        let mut keys = CertifiedKeySet::default();
+        keys.commit_private_key(key.clone()).unwrap();
+        assert!(keys.item(SignatureAlgorithm::RSA).is_none());
+        assert!(keys.item(RSA_PSS_SLOT).is_some());
+
+        let public = EvpPkey::from_public_key_info(&key.subject_public_key_info()).unwrap();
+        assert!(public.is_rsa_pss());
+        let scheme = evp_scheme(RSA_PSS_PSS_SHA256).unwrap();
+        let mut signature = key.sign(scheme.as_ref(), b"hello").unwrap();
+        assert!(public.verify(scheme.as_ref(), b"hello", &signature));
+        assert!(!public.verify(scheme.as_ref(), b"hullo", &signature));
+        let other = evp_scheme(RSA_PSS_PSS_SHA384).unwrap();
+        assert!(!public.verify(other.as_ref(), b"hello", &signature));
+        signature[10] ^= 1;
+        assert!(!public.verify(scheme.as_ref(), b"hello", &signature));
     }
 }

@@ -1,12 +1,13 @@
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{c_char, c_int, c_long, CStr};
 use core::{fmt, ptr};
 use std::slice;
 
 use openssl_sys::{
-    i2d_PUBKEY, EVP_DigestSign, EVP_DigestSignInit, EVP_MD_CTX_free, EVP_MD_CTX_new,
-    EVP_PKEY_CTX_set_rsa_padding, EVP_PKEY_CTX_set_rsa_pss_saltlen, EVP_PKEY_CTX_set_signature_md,
-    EVP_PKEY_free, EVP_PKEY_up_ref, EVP_sha256, EVP_sha384, EVP_sha512, OPENSSL_free, EVP_MD,
-    EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
+    d2i_PUBKEY, i2d_PUBKEY, EVP_DigestSign, EVP_DigestSignInit, EVP_DigestVerify,
+    EVP_DigestVerifyInit, EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_set_rsa_padding,
+    EVP_PKEY_CTX_set_rsa_pss_saltlen, EVP_PKEY_CTX_set_signature_md, EVP_PKEY_free,
+    EVP_PKEY_up_ref, EVP_sha256, EVP_sha384, EVP_sha512, OPENSSL_free, EVP_MD, EVP_MD_CTX,
+    EVP_PKEY, EVP_PKEY_CTX, RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
 };
 
 /// Safe, owning wrapper around an OpenSSL EVP_PKEY.
@@ -29,6 +30,30 @@ impl EvpPkey {
     pub fn from_donated(pkey: *mut EVP_PKEY) -> Self {
         debug_assert!(!pkey.is_null());
         Self { pkey }
+    }
+
+    /// Read a DER-encoded `SubjectPublicKeyInfo`.
+    pub fn from_public_key_info(info: &[u8]) -> Option<Self> {
+        let mut start = info.as_ptr();
+        // SAFETY: libcrypto reads at most the length we give.
+        let pkey = unsafe {
+            d2i_PUBKEY(
+                ptr::null_mut(),
+                &mut start,
+                c_long::try_from(info.len()).ok()?,
+            )
+        };
+        (!pkey.is_null()).then_some(Self { pkey })
+    }
+
+    /// Check a signature made with `sign`.
+    pub fn verify(&self, scheme: &dyn EvpScheme, message: &[u8], signature: &[u8]) -> bool {
+        SignCtx::for_verify(scheme.digest(), self.borrow_ref())
+            .and_then(|mut ctx| {
+                scheme.configure_ctx(&mut ctx)?;
+                Some(ctx.verify(message, signature))
+            })
+            .unwrap_or(false)
     }
 
     /// Sign a message, returning the signature.
@@ -56,6 +81,17 @@ impl EvpPkey {
     /// keys and announces with other code points.
     pub fn is_rsa_pss(&self) -> bool {
         self.is_a(c"RSA-PSS")
+    }
+
+    /// Whether an RSA-PSS key may sign with the digest of `scheme`. Its parameters can name one.
+    pub fn allows_digest(&self, scheme: &dyn EvpScheme) -> bool {
+        // Setting up is refused if not. SAFETY: these only change the error queue.
+        unsafe { ERR_set_mark() };
+        let allowed = SignCtx::new(scheme.digest(), self.borrow_ref())
+            .and_then(|mut ctx| scheme.configure_ctx(&mut ctx))
+            .is_some();
+        unsafe { ERR_pop_to_mark() };
+        allowed
     }
 
     /// The TLS number of an ECDSA key's curve, if it is one rustls has signature schemes for.
@@ -276,6 +312,32 @@ impl SignCtx {
         Some(Self { md_ctx, pkey_ctx })
     }
 
+    fn for_verify(md: *mut EVP_MD, pkey: *mut EVP_PKEY) -> Option<Self> {
+        let mut ctx = Self {
+            md_ctx: unsafe { EVP_MD_CTX_new() },
+            pkey_ctx: ptr::null_mut(),
+        };
+        // SAFETY: `ctx` frees what it has, also if this fails.
+        let ok = unsafe {
+            EVP_DigestVerifyInit(ctx.md_ctx, &mut ctx.pkey_ctx, md, ptr::null_mut(), pkey)
+        };
+        (ok == 1).then_some(ctx)
+    }
+
+    fn verify(self, message: &[u8], signature: &[u8]) -> bool {
+        // SAFETY: each pointer goes with its length.
+        let ok = unsafe {
+            EVP_DigestVerify(
+                self.md_ctx,
+                signature.as_ptr(),
+                signature.len(),
+                message.as_ptr(),
+                message.len(),
+            )
+        };
+        ok == 1
+    }
+
     fn set_signature_md(&mut self, md: *const EVP_MD) -> Option<()> {
         unsafe { EVP_PKEY_CTX_set_signature_md(self.pkey_ctx, md) == 1 }.then_some(())
     }
@@ -333,6 +395,8 @@ impl Drop for SignCtx {
 }
 
 extern "C" {
+    fn ERR_set_mark() -> c_int;
+    fn ERR_pop_to_mark() -> c_int;
     pub fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
     fn EVP_PKEY_get_group_name(
         pkey: *const EVP_PKEY,
@@ -355,9 +419,7 @@ mod tests {
         let mut old_ptr = ptr::null_mut();
         let mut data_ptr = data.secret_der().as_ptr();
         let data_len = data.secret_der().len();
-        let pkey = unsafe {
-            d2i_AutoPrivateKey(&mut old_ptr, &mut data_ptr, data_len as core::ffi::c_long)
-        };
+        let pkey = unsafe { d2i_AutoPrivateKey(&mut old_ptr, &mut data_ptr, data_len as c_long) };
 
         if pkey.is_null() {
             None

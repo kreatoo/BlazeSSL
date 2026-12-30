@@ -24,8 +24,12 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
 };
 
-use crate::ctrl_support::StatusCallback;
+use crate::ctrl_support::{
+    is_rsa_pss_pss, StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
+};
 use crate::entry::{SSL_CTX_cert_verify_cb_func, SSL_verify_cb, SSL};
+use crate::evp_pkey::EvpPkey;
+use crate::sign::evp_scheme;
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::VerifyMode;
 
@@ -328,6 +332,9 @@ impl Verifier {
             ));
         }
         self.state.set_sig_scheme(dss.scheme);
+        if is_rsa_pss_pss(dss.scheme) {
+            return self.check_rsa_pss_pss(message, dss);
+        }
         verify_tls12_signature_with_raw_key(
             message,
             &self.state.peer_key.lock().unwrap(),
@@ -347,6 +354,9 @@ impl Verifier {
             ));
         }
         self.state.set_sig_scheme(dss.scheme);
+        if is_rsa_pss_pss(dss.scheme) {
+            return self.check_rsa_pss_pss(message, dss);
+        }
         verify_tls13_signature_with_raw_key(
             message,
             &self.state.peer_key.lock().unwrap(),
@@ -355,22 +365,44 @@ impl Verifier {
         )
     }
 
-    fn scheme_allowed(&self, scheme: SignatureScheme) -> bool {
-        match &self.policy.sigalgs {
-            Some(list) => list.contains(&scheme),
-            None => self
-                .provider
-                .signature_verification_algorithms
-                .supported_schemes()
-                .contains(&scheme),
+    /// Check a signature by an RSA-PSS key, which rustls cannot do.
+    fn check_rsa_pss_pss(
+        &self,
+        message: &[u8],
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let key = EvpPkey::from_public_key_info(&self.state.peer_key.lock().unwrap());
+        let valid = key.is_some_and(|key| {
+            key.is_rsa_pss()
+                && evp_scheme(dss.scheme)
+                    .is_some_and(|scheme| key.verify(scheme.as_ref(), message, dss.signature()))
+        });
+        // SAFETY: no arguments. A failed check leaves errors that are not ours to report.
+        unsafe { ERR_clear_error() };
+        match valid {
+            true => Ok(HandshakeSignatureValid::assertion()),
+            false => Err(Error::InvalidCertificate(CertificateError::BadSignature)),
         }
     }
 
-    fn verify_schemes(&self) -> Vec<SignatureScheme> {
-        let supported = self
+    fn scheme_allowed(&self, scheme: SignatureScheme) -> bool {
+        match &self.policy.sigalgs {
+            Some(list) => list.contains(&scheme),
+            None => self.supported_schemes().contains(&scheme),
+        }
+    }
+
+    fn supported_schemes(&self) -> Vec<SignatureScheme> {
+        let mut schemes = self
             .provider
             .signature_verification_algorithms
             .supported_schemes();
+        schemes.extend([RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512]);
+        schemes
+    }
+
+    fn verify_schemes(&self) -> Vec<SignatureScheme> {
+        let supported = self.supported_schemes();
         let configured = if self.policy.peer_is_client {
             self.policy
                 .client_sigalgs

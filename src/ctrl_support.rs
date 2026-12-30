@@ -40,6 +40,18 @@ use crate::callbacks::SslCallbackContext;
 use crate::engine;
 use crate::error::Error;
 
+/// Signatures by RSA keys that are limited to PSS, which rustls has no names for.
+pub const RSA_PSS_PSS_SHA256: SignatureScheme = SignatureScheme::Unknown(0x0809);
+pub const RSA_PSS_PSS_SHA384: SignatureScheme = SignatureScheme::Unknown(0x080a);
+pub const RSA_PSS_PSS_SHA512: SignatureScheme = SignatureScheme::Unknown(0x080b);
+
+pub fn is_rsa_pss_pss(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        RSA_PSS_PSS_SHA256 | RSA_PSS_PSS_SHA384 | RSA_PSS_PSS_SHA512
+    )
+}
+
 /// The OpenSSL default signature algorithms, in OpenSSL's order, restricted to
 /// those our signer and verifier support.
 pub fn default_sigalgs() -> Vec<SignatureScheme> {
@@ -48,6 +60,9 @@ pub fn default_sigalgs() -> Vec<SignatureScheme> {
         SignatureScheme::ECDSA_NISTP384_SHA384,
         SignatureScheme::ECDSA_NISTP521_SHA512,
         SignatureScheme::ED25519,
+        RSA_PSS_PSS_SHA256,
+        RSA_PSS_PSS_SHA384,
+        RSA_PSS_PSS_SHA512,
         SignatureScheme::RSA_PSS_SHA256,
         SignatureScheme::RSA_PSS_SHA384,
         SignatureScheme::RSA_PSS_SHA512,
@@ -461,13 +476,16 @@ pub fn sigalg_digest_nid(scheme: SignatureScheme) -> core::ffi::c_int {
         SignatureScheme::RSA_PKCS1_SHA1 | SignatureScheme::ECDSA_SHA1_Legacy => SHA1,
         SignatureScheme::RSA_PKCS1_SHA256
         | SignatureScheme::ECDSA_NISTP256_SHA256
-        | SignatureScheme::RSA_PSS_SHA256 => SHA256,
+        | SignatureScheme::RSA_PSS_SHA256
+        | RSA_PSS_PSS_SHA256 => SHA256,
         SignatureScheme::RSA_PKCS1_SHA384
         | SignatureScheme::ECDSA_NISTP384_SHA384
-        | SignatureScheme::RSA_PSS_SHA384 => SHA384,
+        | SignatureScheme::RSA_PSS_SHA384
+        | RSA_PSS_PSS_SHA384 => SHA384,
         SignatureScheme::RSA_PKCS1_SHA512
         | SignatureScheme::ECDSA_NISTP521_SHA512
-        | SignatureScheme::RSA_PSS_SHA512 => SHA512,
+        | SignatureScheme::RSA_PSS_SHA512
+        | RSA_PSS_PSS_SHA512 => SHA512,
         _ => 0,
     }
 }
@@ -484,8 +502,11 @@ pub fn sigalg_name(scheme: SignatureScheme) -> &'static CStr {
         SignatureScheme::RSA_PKCS1_SHA512 => c"rsa_pkcs1_sha512",
         SignatureScheme::ECDSA_NISTP521_SHA512 => c"ecdsa_secp521r1_sha512",
         SignatureScheme::RSA_PSS_SHA256 => c"rsa_pss_rsae_sha256",
+        RSA_PSS_PSS_SHA256 => c"rsa_pss_pss_sha256",
         SignatureScheme::RSA_PSS_SHA384 => c"rsa_pss_rsae_sha384",
+        RSA_PSS_PSS_SHA384 => c"rsa_pss_pss_sha384",
         SignatureScheme::RSA_PSS_SHA512 => c"rsa_pss_rsae_sha512",
+        RSA_PSS_PSS_SHA512 => c"rsa_pss_pss_sha512",
         SignatureScheme::ED25519 => c"ed25519",
         SignatureScheme::ED448 => c"ed448",
         _ => c"unknown",
@@ -502,6 +523,9 @@ fn is_supported_sigalg(scheme: SignatureScheme) -> bool {
             | SignatureScheme::RSA_PSS_SHA256
             | SignatureScheme::RSA_PSS_SHA384
             | SignatureScheme::RSA_PSS_SHA512
+            | RSA_PSS_PSS_SHA256
+            | RSA_PSS_PSS_SHA384
+            | RSA_PSS_PSS_SHA512
             | SignatureScheme::ECDSA_NISTP256_SHA256
             | SignatureScheme::ECDSA_NISTP384_SHA384
             | SignatureScheme::ECDSA_NISTP521_SHA512
@@ -518,8 +542,11 @@ fn sigalg_by_iana_name(name: &str) -> Option<SignatureScheme> {
         "ed25519" => SignatureScheme::ED25519,
         "ed448" => SignatureScheme::ED448,
         "rsa_pss_rsae_sha256" | "pss+sha256" => SignatureScheme::RSA_PSS_SHA256,
+        "rsa_pss_pss_sha256" => RSA_PSS_PSS_SHA256,
         "rsa_pss_rsae_sha384" | "pss+sha384" => SignatureScheme::RSA_PSS_SHA384,
+        "rsa_pss_pss_sha384" => RSA_PSS_PSS_SHA384,
         "rsa_pss_rsae_sha512" | "pss+sha512" => SignatureScheme::RSA_PSS_SHA512,
+        "rsa_pss_pss_sha512" => RSA_PSS_PSS_SHA512,
         "rsa_pkcs1_sha256" | "rsa+sha256" => SignatureScheme::RSA_PKCS1_SHA256,
         "rsa_pkcs1_sha384" | "rsa+sha384" => SignatureScheme::RSA_PKCS1_SHA384,
         "rsa_pkcs1_sha512" | "rsa+sha512" => SignatureScheme::RSA_PKCS1_SHA512,
@@ -535,9 +562,6 @@ fn sigalg_is_openssl_known(name: &str) -> bool {
     matches!(
         lower.as_str(),
         "ed448"
-            | "rsa_pss_pss_sha256"
-            | "rsa_pss_pss_sha384"
-            | "rsa_pss_pss_sha512"
             | "dsa_sha1"
             | "dsa_sha256"
             | "dsa_sha384"
