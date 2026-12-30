@@ -24,20 +24,20 @@ part of `libssl.so.3`. Upstream history is kept so fixes can be merged in both d
 | 2. First programs | 17 functions: PostgreSQL, libpq, Redis, Valkey, memcached, MariaDB client | Their own TLS tests pass on both builds |
 | 3. Servers and languages | 143 functions: HAProxy, Apache, nginx, PHP, Python, Ruby, Node.js | Same, program by program |
 | 4. Benchmark and harden | Full OpenSSL comparison, fuzzing, packages | Results on arm64 and x86-64 |
-| 5. The tail | 106 functions: Postfix, stunnel, libcurl's QUIC, Perl's Net::SSLeay | Optional |
+| 5. The tail | 106 functions: Postfix, stunnel, Perl's Net::SSLeay; DTLS | Optional |
 
 The function counts come from scanning 38 real programs. See `docs/research/consumer-usage-4.md`.
 
 ## Status
 
-Phase 0 is finished. Every row below is the output of `ci/test.sh` on x86-64.
+Phases 0 and 1 are finished. Every row below is the output of `ci/test.sh` on x86-64.
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 72 of 72 | 31 of 31 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Eleven
 tests, in `tests/compare.rs`, are new. Python on Arch still uses OpenSSL 3.
@@ -55,6 +55,34 @@ Phase 1:
 - [x] First benchmark, see [BENCHMARKS.md](BENCHMARKS.md)
 - [x] The choice of crypto library: AWS-LC, see [BENCHMARKS.md](BENCHMARKS.md#engines)
 
+## Filling the gaps in rustls
+
+Some of what rustls lacks is worth adding, on top of existing Rust code rather than from scratch: new handshake code is
+where security bugs appear. The counts are packages that call the functions, in Debian 13 (3.x) and Arch (4.x), from
+`docs/research/program-usage.json`.
+
+| Order | Feature | Debian | Arch | Phase | How |
+|---:|---|---:|---:|---|---|
+| 1 | Client CA lists | 106 | 57 | 2 | Nothing in rustls is known to be in the way |
+| 1 | Key logging | 33 | 35 | 2 | rustls's `KeyLog` |
+| 1 | Export of keying material | 23 | 31 | 2 | rustls's exporter |
+| 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`, for nginx, HAProxy, curl, libngtcp2 |
+| 3 | External pre-shared keys | 27 | 21 | 3 | A patched rustls, until it has them |
+| 4 | DTLS 1.2 and 1.3 | 21 | 23 | 5 | [dimpl](https://github.com/algesten/dimpl) |
+| - | OpenSSL's own QUIC connections | 2 | 1 | Not planned | `quinn-proto` could do it |
+| - | SRP | 6 | 2 | Not planned | |
+
+- **QUIC in other libraries.** They want the raw traffic secrets, which `rustls::quic` hides but passes to `KeyLog`. rustls's
+  `Acceptor` does not do QUIC, so the callbacks that look at the client hello need another way to run. To be tried
+  first, because the rest depends on it.
+- **Pre-shared keys.** rustls has an open request (rustls/rustls#174) and an open pull request for TLS 1.3
+  (rustls/rustls#3490). Carrying a patch means updating it with every rustls release. TLS 1.2 is separate work. Before
+  starting, look again at what rustls has merged.
+- **DTLS.** dimpl is made for WebRTC: no RSA certificates, no session resumption, and it leaves certificate checks to us.
+  RSA at least has to be added, upstream if they want it.
+- **OpenSSL's own QUIC connections** need about 40 functions for hardly any programs.
+- **SRP** is deprecated in OpenSSL and has only CBC and 3DES suites, which rustls refuses by design.
+
 ## Design rules
 
 1. **Export every OpenSSL function.** Functions that are not written yet push an error onto the OpenSSL
@@ -69,7 +97,7 @@ Phase 1:
 
 ## Features rustls cannot provide today
 
-These fail cleanly instead of working:
+These fail cleanly instead of working, until [filled in](#filling-the-gaps-in-rustls):
 
 - TLS 1.0 and 1.1, CBC and static-RSA cipher suites, renegotiation, custom extensions (refused by design)
 - DTLS, SRP, external pre-shared keys, post-handshake client authentication, early data (0-RTT)
