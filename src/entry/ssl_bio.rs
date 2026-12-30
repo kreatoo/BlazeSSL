@@ -8,6 +8,7 @@ use openssl_sys::{
     SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN,
 };
 
+use super::dup::_SSL_dup;
 use super::*;
 use crate::bio::{bio_method_st, BIO_info_cb, BIO, BIO_METHOD};
 use crate::entry::small::_SSL_clear;
@@ -298,8 +299,22 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
                 ret.into()
             }
             DUP => {
-                let _ = Error::not_supported("copying a BIO with an SSL").raise();
-                0
+                // As in `bio_ssl.c`: the new `BIO` gets a copy of this `SSL`, and the counters.
+                let target = BIO_get_data(arg.cast::<BIO>()).cast::<Data>();
+                if ssl.is_null() || target.is_null() {
+                    return 0;
+                }
+                let copy = _SSL_dup(ssl);
+                if copy.is_null() {
+                    return 0;
+                }
+                let source = BIO_get_data(bio).cast::<Data>();
+                let (bytes, timeout) = ((*source).renegotiate_bytes, (*source).renegotiate_timeout);
+                let old = mem::replace(&mut (*target).ssl, copy);
+                _SSL_free(old);
+                (*target).renegotiate_bytes = bytes;
+                (*target).renegotiate_timeout = timeout;
+                1
             }
             EOF if BIO_test_flags(bio, FLAG_IN_EOF) != 0 => 1,
             _ => BIO_ctrl(_SSL_get_rbio(ssl), cmd, num, arg),

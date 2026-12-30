@@ -15,11 +15,13 @@ pub struct OutboundPlainMessage<'a> {
     pub typ: ContentType,
     pub version: ProtocolVersion,
     pub payload: OutboundChunks<'a>,
+    /// Zero bytes after the content type, to pad a TLS 1.3 record. The record layer sets it.
+    pub(crate) padding: usize,
 }
 
 impl OutboundPlainMessage<'_> {
     pub(crate) fn encoded_len(&self, record_layer: &RecordLayer) -> usize {
-        HEADER_SIZE + record_layer.encrypted_len(self.payload.len())
+        HEADER_SIZE + record_layer.encrypted_len(self.typ, self.payload.len())
     }
 
     pub(crate) fn to_unencrypted_opaque(&self) -> OutboundOpaqueMessage {
@@ -227,6 +229,11 @@ impl PrefixedPayload {
 
     pub fn extend_from_chunks(&mut self, chunks: &OutboundChunks<'_>) {
         chunks.copy_to_vec(&mut self.0)
+    }
+
+    /// Append `count` zero bytes, the padding of a TLS 1.3 record.
+    pub(crate) fn extend_zeros(&mut self, count: usize) {
+        self.0.resize(self.0.len() + count, 0)
     }
 
     pub fn truncate(&mut self, len: usize) {

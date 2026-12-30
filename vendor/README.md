@@ -5,6 +5,13 @@
 
 - `src/msgs/deframer/buffers.rs`: read whole records, and keep the buffer between them, while the peer sends a lot.
   rustls reads at most 4 KiB at a time and allocates its buffer again for each record.
+- `src/record_layer.rs`, `src/msgs/message/outbound.rs`, `src/msgs/message/mod.rs`, `src/msgs/fragmenter.rs`,
+  `src/common_state.rs`, `src/crypto/aws_lc_rs/tls13.rs`, `src/crypto/ring/tls13.rs`, `src/client/client_conn.rs`,
+  `src/client/builder.rs`, `src/server/server_conn.rs`, `src/server/builder.rs`: pad TLS 1.3 records to block sizes, as
+  OpenSSL's `tls13_add_record_padding` does, for `SSL_set_block_padding_ex`. `ClientConfig` and `ServerConfig` have
+  `block_padding` and `handshake_padding`, which are 0 by default, so nothing changes unless they are set. The record
+  layer sets each `OutboundPlainMessage::padding`, which the TLS 1.3 encrypters write after the content type. TLS 1.2
+  records have none.
 - `src/webpki/verify.rs`: add `verify_tls12_signature_with_raw_key`, like the function that rustls has for TLS 1.3.
   With a certificate, webpki refuses those of X.509 version 1, which OpenSSL accepts.
 - `src/enums.rs`: count the `rsa_pss_pss_*` signature schemes as RSA, so that they work in TLS 1.2.

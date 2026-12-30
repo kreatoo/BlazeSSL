@@ -3,6 +3,8 @@
 //! Where a function would have to report something this library does not track, it is left out
 //! and `unimplemented.rs` answers instead.
 
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use super::*;
 
 /// `SSL_CONF_FLAG_CMDLINE` and `SSL_CONF_FLAG_FILE` from `ssl.h`.
@@ -135,11 +137,21 @@ entry! {
 }
 
 // There is no compression: rustls does not offer it, and TLS 1.2 compression is never negotiated.
-// OpenSSL lists zlib here in the builds we compare with, which this cannot match.
+// OpenSSL lists zlib here in the builds we compare with, which this cannot match. The list the
+// application sets is only given back, as in OpenSSL: no connection uses it.
+
+/// The list from `SSL_COMP_set0_compression_methods`. Like OpenSSL's, it is kept until exit.
+static COMP_METHODS: AtomicPtr<stack_st_void> = AtomicPtr::new(ptr::null_mut());
 
 entry! {
     pub fn _SSL_COMP_get_compression_methods() -> *mut stack_st_void {
-        ptr::null_mut()
+        COMP_METHODS.load(Ordering::Acquire)
+    }
+}
+
+entry! {
+    pub fn _SSL_COMP_set0_compression_methods(meths: *mut stack_st_void) -> *mut stack_st_void {
+        COMP_METHODS.swap(meths, Ordering::AcqRel)
     }
 }
 

@@ -172,6 +172,8 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             resumption: Resumption::default(),
             kx_selector: &PostQuantumAndClassical,
             max_fragment_size: None,
+            block_padding: 0,
+            handshake_padding: 0,
             client_auth_cert_resolver,
             versions: self.state.versions,
             enable_sni: true,

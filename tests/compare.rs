@@ -10,6 +10,12 @@ use pretty_assertions::assert_eq;
 
 #[test]
 #[ignore]
+fn dup() {
+    compare("dup");
+}
+
+#[test]
+#[ignore]
 fn selection() {
     compare("selection");
 }
@@ -144,6 +150,12 @@ fn names() {
 #[ignore]
 fn info() {
     compare("info");
+}
+
+#[test]
+#[ignore]
+fn padding() {
+    compare("padding");
 }
 
 #[test]

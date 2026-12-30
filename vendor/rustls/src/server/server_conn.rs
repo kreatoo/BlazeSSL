@@ -316,6 +316,15 @@ pub struct ServerConfig {
     /// [ServerConnection::new]: crate::server::ServerConnection::new
     pub max_fragment_size: Option<usize>,
 
+    /// The block size that TLS 1.3 application data records are padded to. Zero, the default,
+    /// adds no padding. A record is padded with zeros so that its content and content type are a
+    /// multiple of this size, and never beyond `max_fragment_size`.
+    pub block_padding: usize,
+
+    /// The block size that TLS 1.3 handshake and alert records are padded to, as for
+    /// `block_padding`. Zero, the default, adds no padding.
+    pub handshake_padding: usize,
+
     /// How to store client sessions.
     ///
     /// See [ServerConfig#sharing-resumption-storage-between-serverconfigs]
@@ -1096,6 +1105,8 @@ impl Accepted {
             return Err((err, AcceptedAlert::empty()));
         }
 
+        self.connection
+            .set_block_padding(config.block_padding, config.handshake_padding);
         self.connection.enable_secret_extraction = config.enable_secret_extraction;
 
         let state = hs::ExpectClientHello::new(config, ServerExtensionsInput::default());
@@ -1251,6 +1262,7 @@ impl ConnectionCore<ServerConnectionData> {
     ) -> Result<Self, Error> {
         let mut common = CommonState::new(Side::Server);
         common.set_max_fragment_size(config.max_fragment_size)?;
+        common.set_block_padding(config.block_padding, config.handshake_padding);
         common.enable_secret_extraction = config.enable_secret_extraction;
         common.fips = config.fips();
         Ok(Self::new(

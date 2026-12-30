@@ -147,6 +147,7 @@ impl PlainMessage {
             version: self.version,
             typ: self.typ,
             payload: self.payload.bytes().into(),
+            padding: 0,
         }
     }
 }

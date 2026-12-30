@@ -212,6 +212,15 @@ pub struct ClientConfig {
     /// [ClientConnection::new]: crate::client::ClientConnection::new
     pub max_fragment_size: Option<usize>,
 
+    /// The block size that TLS 1.3 application data records are padded to. Zero, the default,
+    /// adds no padding. A record is padded with zeros so that its content and content type are a
+    /// multiple of this size, and never beyond `max_fragment_size`.
+    pub block_padding: usize,
+
+    /// The block size that TLS 1.3 handshake and alert records are padded to, as for
+    /// `block_padding`. Zero, the default, adds no padding.
+    pub handshake_padding: usize,
+
     /// How to decide what client auth certificate/keys to use.
     pub client_auth_cert_resolver: Arc<dyn ResolvesClientCert>,
 
@@ -1016,6 +1025,7 @@ impl ConnectionCore<ClientConnectionData> {
     ) -> Result<Self, Error> {
         let mut common_state = CommonState::new(Side::Client);
         common_state.set_max_fragment_size(config.max_fragment_size)?;
+        common_state.set_block_padding(config.block_padding, config.handshake_padding);
         common_state.protocol = proto;
         common_state.enable_secret_extraction = config.enable_secret_extraction;
         common_state.fips = config.fips();

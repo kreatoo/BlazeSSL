@@ -206,13 +206,14 @@ impl MessageEncrypter for Tls13MessageEncrypter {
         msg: OutboundPlainMessage<'_>,
         seq: u64,
     ) -> Result<OutboundOpaqueMessage, Error> {
-        let total_len = self.encrypted_payload_len(msg.payload.len());
+        let total_len = self.encrypted_payload_len(msg.payload.len() + msg.padding);
         let mut payload = PrefixedPayload::with_capacity(total_len);
 
         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
         let aad = aead::Aad::from(make_tls13_aad(total_len));
         payload.extend_from_chunks(&msg.payload);
         payload.extend_from_slice(&msg.typ.to_array());
+        payload.extend_zeros(msg.padding);
 
         self.enc_key
             .seal_in_place_append_tag(nonce, aad, &mut payload)

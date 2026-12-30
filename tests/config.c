@@ -404,18 +404,23 @@ void test_no_ticket(void) {
   SSL_free(ssl);
 }
 
+// Without SSL_OP_TLSEXT_PADDING, which is part of "Bugs" before OpenSSL 4.1 and
+// nothing since.
+static uint64_t shown(uint64_t options) { return options & ~(uint64_t)0x10; }
+
 void set_options_values(SSL_CONF_CTX *cctx, SSL_CTX *ctx, SSL *ssl,
                         uint64_t opts, const char *values) {
   // Put the CTX and SSL_CTX into a known options state beforehand.
   if (ctx != NULL) {
     SSL_CTX_clear_options(ctx, UINT64_MAX);
     SSL_CTX_set_options(ctx, opts);
-    printf("\t\tSSL_CTX_get_options before: 0x%lx\n", SSL_CTX_get_options(ctx));
+    printf("\t\tSSL_CTX_get_options before: 0x%lx\n",
+           shown(SSL_CTX_get_options(ctx)));
   }
   if (ssl != NULL) {
     SSL_clear_options(ssl, UINT64_MAX);
     SSL_set_options(ssl, opts);
-    printf("\t\tSSL_get_options before: 0x%lx\n", SSL_get_options(ssl));
+    printf("\t\tSSL_get_options before: 0x%lx\n", shown(SSL_get_options(ssl)));
   }
 
   // Apply the Options command
@@ -424,10 +429,11 @@ void set_options_values(SSL_CONF_CTX *cctx, SSL_CTX *ctx, SSL *ssl,
          SSL_CONF_cmd(cctx, "Options", values));
 
   if (ctx != NULL) {
-    printf("\t\tSSL_CTX_get_options after: 0x%lx\n", SSL_CTX_get_options(ctx));
+    printf("\t\tSSL_CTX_get_options after: 0x%lx\n",
+           shown(SSL_CTX_get_options(ctx)));
   }
   if (ssl != NULL) {
-    printf("\t\tSSL_get_options after: 0x%lx\n", SSL_get_options(ssl));
+    printf("\t\tSSL_get_options after: 0x%lx\n", shown(SSL_get_options(ssl)));
   }
 }
 
@@ -435,9 +441,42 @@ void test_options_session_ticket_variations(SSL_CONF_CTX *cctx, SSL_CTX *ctx,
                                             SSL *ssl) {
   // Try NULL
   set_options_values(cctx, ctx, ssl, 0, NULL);
-  // NOTE: we don't try invalid/unknown values because Rustls will ignore them
-  // without error
-  //    while OpenSSL will erorr.
+  // Every option, and lists that are not right.
+  static const char *const values[] = {
+      "SessionTicket",
+      "EmptyFragments",
+      "Bugs",
+      "Compression",
+      "ServerPreference",
+      "NoResumptionOnRenegotiation",
+      "DHSingle",
+      "ECDHSingle",
+      "UnsafeLegacyRenegotiation",
+      "UnsafeLegacyServerConnect",
+      "ClientRenegotiation",
+      "EncryptThenMac",
+      "NoRenegotiation",
+      "AllowNoDHEKEX",
+      "PrioritizeChaCha",
+      "MiddleboxCompat",
+      "AntiReplay",
+      "ExtendedMasterSecret",
+      "CANames",
+      "KTLS",
+      "nonsense",
+      "",
+      "KTLS,",
+      "KTLS,nonsense",
+      "+KTLS, bugs",
+      "- KTLS",
+      "kTLS , -SessionTicket",
+  };
+  for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+    char off[64];
+    snprintf(off, sizeof(off), "-%s", values[i]);
+    set_options_values(cctx, ctx, ssl, 0, values[i]);
+    set_options_values(cctx, ctx, ssl, UINT64_MAX >> 16, off);
+  }
 
   // Test enabling the option when it has not been disabled, and when it has
   // been disabled

@@ -478,6 +478,8 @@ pub(crate) fn client_config(
         .with_client_cert_resolver(resolver);
     config.kx_selector = ctrl_support::key_share_selector(&ssl.group_shares);
     config.max_fragment_size = ssl.record_size_limit();
+    config.block_padding = ssl.block_padding;
+    config.handshake_padding = ssl.handshake_padding;
     config.alpn_protocols.clone_from(&ssl.alpn);
     if let Some(log) = ssl.key_log() {
         config.key_log = log;

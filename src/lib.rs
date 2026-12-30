@@ -630,6 +630,11 @@ pub struct SslContext {
     max_cert_list: c_long,
     max_send_fragment: usize,
     split_send_fragment: usize,
+    /// The block sizes for TLS 1.3 records, from `SSL_set_block_padding_ex`.
+    block_padding: usize,
+    handshake_padding: usize,
+    /// Stored and returned, as in OpenSSL. The callback that would use it refuses the handshake.
+    record_padding_arg: *mut c_void,
     max_pipelines: c_long,
     cert_flags: u32,
     verify_mode: VerifyMode,
@@ -696,6 +701,9 @@ impl SslContext {
             max_cert_list: 100 * 1024,
             max_send_fragment: 16384,
             split_send_fragment: 16384,
+            block_padding: 0,
+            handshake_padding: 0,
+            record_padding_arg: ptr::null_mut(),
             max_pipelines: 1,
             cert_flags: 0,
             verify_mode: VerifyMode::default(),
@@ -1132,6 +1140,11 @@ struct Ssl {
     max_cert_list: c_long,
     max_send_fragment: usize,
     split_send_fragment: usize,
+    /// The block sizes for TLS 1.3 records, from `SSL_set_block_padding_ex`.
+    block_padding: usize,
+    handshake_padding: usize,
+    /// Stored and returned, as in OpenSSL. The callback that would use it refuses the handshake.
+    record_padding_arg: *mut c_void,
     max_pipelines: c_long,
     cert_flags: u32,
     num_tickets: usize,
@@ -1239,6 +1252,9 @@ impl Ssl {
             max_cert_list: inner.max_cert_list,
             max_send_fragment: inner.max_send_fragment,
             split_send_fragment: inner.split_send_fragment,
+            block_padding: inner.block_padding,
+            handshake_padding: inner.handshake_padding,
+            record_padding_arg: inner.record_padding_arg,
             max_pipelines: inner.max_pipelines,
             cert_flags: inner.cert_flags,
             num_tickets: inner.num_tickets,
@@ -1871,6 +1887,8 @@ impl Ssl {
         // the client was told that it arrived. OpenSSL refuses it too, unless that is in use.
         config.max_early_data_size = 0;
         config.max_fragment_size = self.record_size_limit();
+        config.block_padding = self.block_padding;
+        config.handshake_padding = self.handshake_padding;
 
         let cache = self
             .session_ctx

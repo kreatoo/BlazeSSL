@@ -772,7 +772,15 @@ impl CommonState {
 
     pub(crate) fn set_max_fragment_size(&mut self, new: Option<usize>) -> Result<(), Error> {
         self.message_fragmenter
-            .set_max_fragment_size(new)
+            .set_max_fragment_size(new)?;
+        self.record_layer
+            .set_max_plaintext(self.message_fragmenter.max_fragment_len());
+        Ok(())
+    }
+
+    /// Pad the TLS 1.3 records that are written from now on to these block sizes, as OpenSSL does.
+    pub(crate) fn set_block_padding(&mut self, block: usize, handshake: usize) {
+        self.record_layer.set_padding(block, handshake);
     }
 
     pub(crate) fn get_alpn_protocol(&self) -> Option<&[u8]> {

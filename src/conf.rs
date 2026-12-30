@@ -323,36 +323,44 @@ impl SslConfigCtx {
             return Ok(ActionResult::ValueRequired);
         };
 
-        for part in opts.split(',').map(|part| part.trim()) {
-            let flag = match part.starts_with('-') {
-                true => OptionFlag::Disable,
-                false => OptionFlag::Enable,
+        for name in opts.split(',').map(str::trim) {
+            let (name, on) = match name.as_bytes().first() {
+                Some(b'+') => (&name[1..], true),
+                Some(b'-') => (&name[1..], false),
+                _ => (name, true),
             };
-            match part {
-                "SessionTicket" | "-SessionTicket" => self.session_ticket_option(flag)?,
-                _ => {}
-            }
+            let option = OPTIONS
+                .iter()
+                .find(|option| option.name.eq_ignore_ascii_case(name))
+                .filter(|option| match option.server_only {
+                    true => self.flags.is_server(),
+                    false => self.flags.is_server() || self.flags.is_client(),
+                })
+                .ok_or_else(|| Error::bad_data("unrecognized option"))?;
+            self.set_option(option, on != option.inverted);
         }
 
         Ok(ActionResult::Applied)
     }
 
-    fn session_ticket_option(&mut self, flag: OptionFlag) -> Result<(), Error> {
-        if !self.flags.is_server() {
-            return Err(Error::bad_data(
-                "SessionTicket is only supported for servers",
-            ));
-        }
-        let apply = |opts: &mut u64| match flag {
-            OptionFlag::Disable => *opts |= crate::SSL_OP_NO_TICKET,
-            OptionFlag::Enable => *opts &= !crate::SSL_OP_NO_TICKET,
+    fn set_option(&self, option: &NamedOption, on: bool) {
+        let apply = |options: &mut u64, cert_flags: &mut u32| match (option.value, on) {
+            (OptionValue::Option(bits), true) => *options |= bits,
+            (OptionValue::Option(bits), false) => *options &= !bits,
+            (OptionValue::CertFlag(bits), true) => *cert_flags |= bits,
+            (OptionValue::CertFlag(bits), false) => *cert_flags &= !bits,
         };
         match &self.state {
-            State::ApplyingToCtx(ctx) => apply(&mut ctx.get_mut().raw_options),
-            State::ApplyingToSsl(ssl) => apply(&mut ssl.get_mut().raw_options),
+            State::ApplyingToCtx(ctx) => {
+                let ctx = &mut *ctx.get_mut();
+                apply(&mut ctx.raw_options, &mut ctx.cert_flags)
+            }
+            State::ApplyingToSsl(ssl) => {
+                let ssl = &mut *ssl.get_mut();
+                apply(&mut ssl.raw_options, &mut ssl.cert_flags)
+            }
             State::Validating => {}
         }
-        Ok(())
     }
 
     fn parse_protocol_version(proto: Option<&str>) -> Option<u16> {
@@ -557,13 +565,86 @@ impl From<Flags> for c_uint {
     }
 }
 
-/// Representation of whether an "Options" value flag should be enabled or disabled.
-enum OptionFlag {
-    /// The option flag value begins with '-' indicating it should be disabled.
-    Disable,
-    /// The option flag does not begin with '-' indicating it should be enabled.
-    Enable,
+#[derive(Clone, Copy)]
+enum OptionValue {
+    /// Bits for `SSL_set_options`.
+    Option(u64),
+    /// Bits for `SSL_set_cert_flags`.
+    CertFlag(u32),
 }
+
+/// A name that the "Options" command accepts.
+struct NamedOption {
+    name: &'static str,
+    value: OptionValue,
+    /// The name turns the bits off.
+    inverted: bool,
+    server_only: bool,
+}
+
+const fn option(name: &'static str, bits: u64) -> NamedOption {
+    NamedOption {
+        name,
+        value: OptionValue::Option(bits),
+        inverted: false,
+        server_only: false,
+    }
+}
+
+const fn inverted(name: &'static str, bits: u64) -> NamedOption {
+    NamedOption {
+        inverted: true,
+        ..option(name, bits)
+    }
+}
+
+const fn server(name: &'static str, bits: u64) -> NamedOption {
+    NamedOption {
+        server_only: true,
+        ..option(name, bits)
+    }
+}
+
+/// `SSL_OP_ALL`
+const ALL_BUGS: u64 = 1 << 31 | 1 << 11 | 1 << 6 | 1 << 4;
+/// `SSL_CERT_FLAG_TLS_STRICT`
+const CERT_FLAG_TLS_STRICT: u32 = 1;
+
+/// `ssl_option_list` in OpenSSL's `ssl_conf.c`.
+const OPTIONS: &[NamedOption] = &[
+    inverted("SessionTicket", crate::SSL_OP_NO_TICKET),
+    inverted("EmptyFragments", 1 << 11),
+    option("Bugs", ALL_BUGS),
+    inverted("Compression", 1 << 17),
+    server("ServerPreference", crate::SSL_OP_CIPHER_SERVER_PREFERENCE),
+    server("NoResumptionOnRenegotiation", 1 << 16),
+    // these two have no bits any more
+    server("DHSingle", 0),
+    server("ECDHSingle", 0),
+    option("UnsafeLegacyRenegotiation", 1 << 18),
+    option("UnsafeLegacyServerConnect", 1 << 2),
+    option("ClientRenegotiation", 1 << 8),
+    inverted("EncryptThenMac", 1 << 19),
+    option("NoRenegotiation", 1 << 30),
+    option("AllowNoDHEKEX", 1 << 10),
+    option("PreferNoDHEKEX", 1 << 35),
+    option("PrioritizeChaCha", 1 << 21),
+    option("MiddleboxCompat", 1 << 20),
+    inverted("AntiReplay", 1 << 24),
+    inverted("ExtendedMasterSecret", 1),
+    inverted("CANames", 1 << 9),
+    option("KTLS", 1 << 3),
+    NamedOption {
+        value: OptionValue::CertFlag(CERT_FLAG_TLS_STRICT),
+        ..option("StrictCertCheck", 0)
+    },
+    inverted("TxCertificateCompression", 1 << 32),
+    inverted("RxCertificateCompression", 1 << 33),
+    option("KTLSTxZerocopySendfile", 1 << 34),
+    option("IgnoreUnexpectedEOF", 1 << 7),
+    #[cfg(ossl_abi = "4")]
+    option("LegacyECPointFormats", 1 << 36),
+];
 
 /// All the [`Command`]s that are supported by [`SslConfigCtx`].
 const SUPPORTED_COMMANDS: &[Command] = &[
@@ -646,8 +727,6 @@ const SUPPORTED_COMMANDS: &[Command] = &[
     },
     // Some commands that would be reasonable to implement in the future:
     //  - ClientCAFile/ClientCAPath
-    //  - Options
-    //    - CANames (?)
     //  - Groups/-groups
     //  - SignatureAlgorithms/-sigalgs
     //  - RequestCAFile

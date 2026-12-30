@@ -1757,12 +1757,15 @@ macro_rules! entry_stub {
 pub(crate) mod ca_lists;
 pub mod ciphers;
 mod client_hello;
+mod config_file;
 mod ctrl;
+mod dup;
 mod export;
 mod files;
 mod handshake_values;
 mod info;
 mod names;
+mod padding;
 mod session_text;
 mod sessions;
 mod sigalgs;
@@ -1890,10 +1893,45 @@ entry_stub! {
     pub fn _SSL_verify_client_post_handshake(_ssl: *mut SSL) -> c_int;
 }
 
-// no renegotiation
+// no renegotiation: rustls cannot do it. OpenSSL's refusals are the same here, and any other
+// request is refused as not supported.
 
-entry_stub! {
-    pub fn _SSL_renegotiate(_ssl: *mut SSL) -> c_int;
+entry! {
+    pub fn _SSL_renegotiate(ssl: *mut SSL) -> c_int {
+        refuse_renegotiation(ssl, "SSL_renegotiate")
+    }
+}
+
+entry! {
+    pub fn _SSL_renegotiate_abbreviated(ssl: *mut SSL) -> c_int {
+        refuse_renegotiation(ssl, "SSL_renegotiate_abbreviated")
+    }
+}
+
+/// `SSL_R_NO_RENEGOTIATION` and `SSL_OP_NO_RENEGOTIATION`, from `sslerr.h` and `ssl.h`.
+const SSL_R_NO_RENEGOTIATION: c_int = 339;
+const SSL_OP_NO_RENEGOTIATION: u64 = 1 << 30;
+
+/// `can_renegotiate` in OpenSSL, with its reasons. A request that passes those checks is refused,
+/// because it cannot be done. A NULL `SSL` gives 0 without an error, as in OpenSSL 4.
+fn refuse_renegotiation(ssl: *mut SSL, what: &str) -> c_int {
+    let Some(ssl) = clone_arc(ssl) else {
+        return 0;
+    };
+    let (tls13, no_renegotiation) = {
+        let ssl = ssl.get();
+        let version = ssl.conn().and_then(|conn| conn.protocol_version());
+        let tls13 = version.map(u16::from) == Some(0x0304);
+        (tls13, ssl.get_options() & SSL_OP_NO_RENEGOTIATION != 0)
+    };
+    if tls13 {
+        Error::ssl(error::WRONG_SSL_VERSION).raise();
+    } else if no_renegotiation {
+        Error::ssl(SSL_R_NO_RENEGOTIATION).raise();
+    } else {
+        Error::not_supported(what).raise();
+    }
+    0
 }
 
 // No kTLS/sendfile support

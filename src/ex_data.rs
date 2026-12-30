@@ -1,5 +1,5 @@
 use core::ffi::{c_int, c_void};
-use core::ptr;
+use core::{mem, ptr};
 
 use crate::entry::{SSL, SSL_CTX};
 use crate::error::Error;
@@ -56,6 +56,18 @@ impl ExData {
             sk: data.sk,
         };
         CRYPTO_free_ex_data(CRYPTO_EX_INDEX_SSL_SESSION, owner, &mut data);
+    }
+
+    /// Moves the data out, to be copied into while nothing is borrowed. This object is left with no
+    /// data and no owner, so it frees nothing.
+    pub(crate) fn take(&mut self) -> Self {
+        let taken = Self {
+            ex_data: mem::take(&mut self.ex_data),
+            ty: self.ty,
+            owner: self.owner,
+        };
+        self.owner = ptr::null_mut();
+        taken
     }
 
     /// Have no data, without freeing what there was.

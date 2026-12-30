@@ -63,6 +63,8 @@ Phase 2:
 - [x] `SSL_clear`, `SSL_get_fd` and other small functions
 - [x] TLS tests of PostgreSQL, Redis, Valkey, memcached, MariaDB and PgBouncer with OpenSSL 3 and 4. Three tests fail, which
   need cipher suites that rustls does not have, see [PROGRAMS.md](PROGRAMS.md)
+- [x] Block padding of TLS 1.3 records, with `SSL_set_block_padding` and `SSL_set_block_padding_ex` and their context
+  versions. The padding callbacks are refused, see below
 
 ## Filling the gaps in rustls
 
@@ -171,8 +173,12 @@ Smaller differences in other functions:
 - `SSL_CTX_new_ex` refuses a property query, because providers do not supply our algorithms.
 - `SSL_rstate_string` always says "read header", and `SSL_set_read_ahead` only stores its value.
 - There are no compression methods. OpenSSL lists zlib where it was built with it, but does not use it by default.
+  `SSL_COMP_get_compression_methods` gives back a list that the application set, which no connection uses.
 - An empty `EVP_PKEY` is refused as a private key. OpenSSL takes it, and only `SSL_CTX_check_private_key` fails.
-- A `BIO` with an `SSL` cannot be copied with `BIO_dup_chain`, because there is no `SSL_dup` yet.
+- `SSL_dup` copies the certificate settings of a new `SSL` instead of sharing them with the original, so a later change
+  to one does not reach the other. A session is shared, as in OpenSSL.
+- `SSL_config` and `SSL_CTX_config` read the file that `OPENSSL_CONF` names, or the default file, when they are called.
+  OpenSSL uses the file it loaded when it started, so the two differ if that file has changed since.
 - A TLS 1.3 client never sends the names set with `SSL_set0_CA_list`. With `SSL_CERT_FLAG_TLS_STRICT`, a client does not
   check its certificate against the names from the server.
 
@@ -201,6 +207,9 @@ Smaller differences in settings:
   time of the call, not those at the ClientHello. A client's peer list is the CertificateRequest list that rustls passes
   to its certificate resolver, so schemes that rustls drops for the version are missing. `SSL_check_chain` is refused.
 - Message and debug callbacks, read-ahead, split fragments and pipelines are accepted without effect.
+- Record padding callbacks are not supported: the record is made while the connection is borrowed, so the application
+  cannot be called there. `SSL_set_record_padding_callback` returns 0, and `SSL_CTX_set_record_padding_callback`, which
+  returns nothing, makes handshakes fail.
 - The groups offered by default are those of OpenSSL 3.5 and later, also in the library for older 3.x releases.
 
 Smaller differences in cipher suites:

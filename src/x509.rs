@@ -586,6 +586,11 @@ impl OwnedVerifyParam {
         ret
     }
 
+    /// Inherit the settings of `parent` into this one, as `X509_VERIFY_PARAM_inherit` does.
+    pub fn inherit_from(&self, parent: &Self) {
+        unsafe { X509_VERIFY_PARAM_inherit(self.raw, parent.raw) };
+    }
+
     /// Leaks our pointer to the caller, who may change the settings. We retain ownership.
     pub fn pointer(&self) -> *mut X509_VERIFY_PARAM {
         self.raw

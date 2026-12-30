@@ -2,8 +2,10 @@ use alloc::boxed::Box;
 use core::cmp::min;
 
 use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
+use crate::enums::ContentType;
 use crate::error::Error;
 use crate::log::trace;
+use crate::msgs::fragmenter::MAX_FRAGMENT_LEN;
 use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
 
 #[derive(PartialEq)]
@@ -33,6 +35,12 @@ pub(crate) struct RecordLayer {
     // should be swallowed by the caller.  This struct tracks the amount
     // of message size this is allowed for.
     trial_decryption_len: Option<usize>,
+
+    // Record padding, which only TLS 1.3 records get. Zero block sizes mean none.
+    block_padding: usize,
+    handshake_padding: usize,
+    max_plaintext: usize,
+    padding_enabled: bool,
 }
 
 impl RecordLayer {
@@ -48,6 +56,10 @@ impl RecordLayer {
             encrypt_state: DirectionState::Invalid,
             decrypt_state: DirectionState::Invalid,
             trial_decryption_len: None,
+            block_padding: 0,
+            handshake_padding: 0,
+            max_plaintext: MAX_FRAGMENT_LEN,
+            padding_enabled: false,
         }
     }
 
@@ -106,10 +118,11 @@ impl RecordLayer {
     /// panics if the requisite keying material hasn't been established yet.
     pub(crate) fn encrypt_outgoing(
         &mut self,
-        plain: OutboundPlainMessage<'_>,
+        mut plain: OutboundPlainMessage<'_>,
     ) -> OutboundOpaqueMessage {
         debug_assert!(self.encrypt_state == DirectionState::Active);
         assert!(self.next_pre_encrypt_action() != PreEncryptAction::Refuse);
+        plain.padding = self.padding_for(plain.typ, plain.payload.len());
         let seq = self.write_seq;
         self.write_seq += 1;
         self.message_encrypter
@@ -161,6 +174,8 @@ impl RecordLayer {
     ) {
         self.prepare_message_encrypter(cipher, max_messages);
         self.start_encrypting();
+        // Only TLS 1.3 installs its keys this way, and only TLS 1.3 pads records.
+        self.padding_enabled = true;
     }
 
     /// Set and start using the given `MessageDecrypter` for future incoming
@@ -222,9 +237,45 @@ impl RecordLayer {
         self.read_seq
     }
 
-    pub(crate) fn encrypted_len(&self, payload_len: usize) -> usize {
+    /// The length of the ciphertext for `payload_len` bytes of `typ`, with any padding.
+    pub(crate) fn encrypted_len(&self, typ: ContentType, payload_len: usize) -> usize {
+        let padding = self.padding_for(typ, payload_len);
         self.message_encrypter
-            .encrypted_payload_len(payload_len)
+            .encrypted_payload_len(payload_len + padding)
+    }
+
+    /// Set the block sizes that TLS 1.3 records are padded to, from now on. Zero means none.
+    pub(crate) fn set_padding(&mut self, block: usize, handshake: usize) {
+        self.block_padding = block;
+        self.handshake_padding = handshake;
+    }
+
+    /// Set the largest TLS 1.3 record, which is the largest content plus its content type.
+    pub(crate) fn set_max_plaintext(&mut self, max_plaintext: usize) {
+        self.max_plaintext = max_plaintext;
+    }
+
+    /// The zero bytes that pad a record of `payload_len` bytes of `typ`, as in OpenSSL.
+    ///
+    /// The padding brings the content and the content type to a multiple of the block size,
+    /// and is cut short so that the record stays within the largest one.
+    fn padding_for(&self, typ: ContentType, payload_len: usize) -> usize {
+        if !self.padding_enabled {
+            return 0;
+        }
+        let block = match typ {
+            ContentType::ApplicationData => self.block_padding,
+            ContentType::Handshake | ContentType::Alert => self.handshake_padding,
+            _ => 0,
+        };
+        let record_len = payload_len.saturating_add(1);
+        if block == 0 || record_len >= self.max_plaintext {
+            return 0;
+        }
+        match record_len % block {
+            0 => 0,
+            remainder => (block - remainder).min(self.max_plaintext - record_len),
+        }
     }
 
     fn doing_trial_decryption(&mut self, requested: usize) -> bool {

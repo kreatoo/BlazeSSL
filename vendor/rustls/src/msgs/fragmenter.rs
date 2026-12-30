@@ -49,7 +49,13 @@ impl MessageFragmenter {
             typ,
             version,
             payload,
+            padding: 0,
         })
+    }
+
+    /// The largest content of one fragment, which is the largest record less its header.
+    pub(crate) fn max_fragment_len(&self) -> usize {
+        self.max_frag
     }
 
     /// Set the maximum fragment size that will be produced.

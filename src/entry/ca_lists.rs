@@ -30,11 +30,11 @@ const SSL_OP_DISABLE_TLSEXT_CA_NAMES: u64 = 1 << 9;
 const ERR_LIB_SYS: c_int = 2;
 const ERR_LIB_X509: c_int = 11;
 const ERR_LIB_CRYPTO: c_int = 15;
-const ERR_LIB_SSL: c_int = 20;
+pub(super) const ERR_LIB_SSL: c_int = 20;
 const ERR_LIB_BIO: c_int = 32;
 const ERR_RFLAG_FATAL: c_int = 1 << 18;
 const ERR_RFLAG_COMMON: c_int = 2 << 18;
-const ERR_R_PASSED_NULL_PARAMETER: c_int = 258 | ERR_RFLAG_FATAL | ERR_RFLAG_COMMON;
+pub(super) const ERR_R_PASSED_NULL_PARAMETER: c_int = 258 | ERR_RFLAG_FATAL | ERR_RFLAG_COMMON;
 const ERR_R_CRYPTO_LIB: c_int = ERR_LIB_CRYPTO | ERR_RFLAG_COMMON;
 const ERR_R_X509_LIB: c_int = ERR_LIB_X509 | ERR_RFLAG_COMMON;
 const ERR_R_SYS_LIB: c_int = ERR_LIB_SYS | ERR_RFLAG_COMMON;
@@ -49,7 +49,7 @@ const BIO_SET_FILENAME_READ: c_long = 0x01 | 0x02;
 const OSSL_STORE_INFO_NAME: c_int = 1;
 const OSSL_STORE_INFO_CERT: c_int = 5;
 
-fn raise(lib: c_int, reason: c_int) {
+pub(super) fn raise(lib: c_int, reason: c_int) {
     unsafe {
         ERR_new();
         ERR_set_error(lib, reason, ptr::null());
