@@ -318,6 +318,11 @@ impl Tls12Session {
         }
     }
 
+    /// The session id, which may be empty if there is a ticket.
+    pub fn session_id(&self) -> &[u8] {
+        self.session_id.as_ref()
+    }
+
     /// Encode this ticket into `buf` for persistence.
     pub fn encode(&self, buf: &mut Vec<u8>) {
         self.suite.common.suite.encode(buf);
@@ -406,8 +411,14 @@ impl ClientSessionCommon {
         &self.peer_identity
     }
 
-    pub(crate) fn ticket(&self) -> &[u8] {
+    /// The ticket. Empty for a TLS 1.2 session that only has a session id.
+    pub fn ticket(&self) -> &[u8] {
         (*self.ticket).bytes()
+    }
+
+    /// How long the server lets us use this.
+    pub fn lifetime(&self) -> Duration {
+        self.lifetime
     }
 }
 

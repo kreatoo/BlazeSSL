@@ -53,7 +53,7 @@ use crate::entry::{_SSL_use_PrivateKey, _SSL_use_certificate, SSL, SSL_SESSION};
 use crate::error::Error;
 use crate::ffi::clone_arc;
 use crate::not_thread_safe::{NotThreadSafe, Shared};
-use crate::session::{self, ClientValue, Names, ValueFields, TLS1_2, TLS1_3};
+use crate::session::{self, ClientValue, Names, TLS1_2, TLS1_3};
 use crate::sign::SigningPolicy;
 use crate::tls;
 use crate::verifier::Verifier;
@@ -798,13 +798,12 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
                 // The server may have sent a new ticket.
                 Some(offered) if news.facts.version == TLS1_2 => {
                     if let Some(value) = tls12 {
-                        let fields = ValueFields::read(&value);
-                        let renewed = fields.ticket != offered.get().extra.ticket;
-                        if renewed && !fields.ticket.is_empty() {
+                        let renewed = value.ticket() != offered.get().extra.ticket;
+                        if renewed && !value.ticket().is_empty() {
                             if let Some(copy) = session::duplicate(&offered) {
                                 {
                                     let mut inner = copy.get_mut();
-                                    fill_tls12(&mut inner, value, fields);
+                                    fill_tls12(&mut inner, value);
                                 }
                                 set_own(&copy);
                                 set_current(ssl, copy);
@@ -839,8 +838,7 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
                     .as_ref()
                     .and_then(|name| CString::new(name.as_str()).ok());
                 if let Some(value) = tls12 {
-                    let fields = ValueFields::read(&value);
-                    fill_tls12(&mut inner, value, fields);
+                    fill_tls12(&mut inner, value);
                 }
             }
             set_own(&session);
@@ -854,16 +852,15 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         let Some(session) = own().and_then(|session| session::duplicate(&session)) else {
             return;
         };
-        let fields = ValueFields::read(&value);
         {
             let mut inner = session.get_mut();
-            inner.id = session::sha256(&fields.ticket);
+            inner.id = session::sha256(value.ticket());
             inner.creation_time = TimeBase::now();
             let extra = &mut inner.extra;
             extra.not_resumable = false;
             extra.fresh = false;
-            extra.ticket = fields.ticket;
-            extra.ticket_lifetime_hint = fields.lifetime_secs.into();
+            extra.ticket = value.ticket().to_vec();
+            extra.ticket_lifetime_hint = value.lifetime().as_secs();
             extra.max_early_data = value.max_early_data_size();
             extra.client = Some(ClientValue::Tls13(Arc::new(Mutex::new(Some(value)))));
         }
@@ -873,17 +870,18 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
     }
 }
 
-fn fill_tls12(session: &mut SslSession, value: Tls12Session, fields: ValueFields) {
+fn fill_tls12(session: &mut SslSession, value: Tls12Session) {
     // OpenSSL names a session with a ticket after the ticket.
-    session.id = match fields.ticket.is_empty() {
-        true => fields.session_id,
-        false => session::sha256(&fields.ticket),
+    let has_ticket = !value.ticket().is_empty();
+    session.id = match has_ticket {
+        true => session::sha256(value.ticket()),
+        false => value.session_id().to_vec(),
     };
-    session.extra.ticket_lifetime_hint = match fields.ticket.is_empty() {
-        true => 0,
-        false => fields.lifetime_secs.into(),
+    session.extra.ticket_lifetime_hint = match has_ticket {
+        true => value.lifetime().as_secs(),
+        false => 0,
     };
-    session.extra.ticket = fields.ticket;
+    session.extra.ticket = value.ticket().to_vec();
     session.extra.client = Some(ClientValue::Tls12(value));
 }
 
