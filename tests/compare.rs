@@ -116,6 +116,12 @@ fn fixed_version() {
     compare("fixed_version");
 }
 
+#[test]
+#[ignore]
+fn key_match() {
+    compare("key_match");
+}
+
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
 /// made for, and a late ticket stays with the connection that received it.
 #[test]

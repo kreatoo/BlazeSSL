@@ -27,7 +27,6 @@ use crate::ffi::{
     try_ref_from_ptr, try_slice, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
 };
 use crate::not_thread_safe::{NotThreadSafe, Shared};
-use crate::sign::OpenSslCertifiedKey;
 use crate::verifier::{ssl_ex_data_index, ChainCallback};
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::{conf, quic, ContextRef, HandshakeState};
@@ -510,9 +509,14 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_CTX_check_private_key(_ctx: *const SSL_CTX) -> c_int {
-        log::trace!("not implemented: _SSL_CTX_check_private_key, returning success");
-        C_INT_SUCCESS
+    pub fn _SSL_CTX_check_private_key(ctx: *const SSL_CTX) -> c_int {
+        if ctx.is_null() {
+            return Error::ssl(error::NO_CERTIFICATE_ASSIGNED).raise().into();
+        }
+        match try_clone_arc!(ctx).get().check_private_key() {
+            Ok(()) => C_INT_SUCCESS,
+            Err(e) => e.raise().into(),
+        }
     }
 }
 
@@ -1391,9 +1395,11 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_check_private_key(_ssl: *const SSL) -> c_int {
-        log::trace!("not implemented: _SSL_check_private_key, returning success");
-        C_INT_SUCCESS
+    pub fn _SSL_check_private_key(ssl: *const SSL) -> c_int {
+        match try_clone_arc!(ssl).get().check_private_key() {
+            Ok(()) => C_INT_SUCCESS,
+            Err(e) => e.raise().into(),
+        }
     }
 }
 
@@ -1672,27 +1678,6 @@ pub type SSL_CONF_CTX = conf::SslConfigCtx;
 impl Castable for SSL_CONF_CTX {
     type Ownership = OwnershipBox; // SSL_CONF_CTX does not do reference counting.
     type RustType = NotThreadSafe<Self>;
-}
-
-entry! {
-    pub fn _X509_check_private_key(cert: *mut X509, pkey: *mut EVP_PKEY) -> c_int {
-        if cert.is_null() || pkey.is_null() {
-            return 0;
-        }
-
-        let chain = vec![CertificateDer::from(
-            OwnedX509::new_incref(cert).der_bytes(),
-        )];
-        let Ok(certified_key) = OpenSslCertifiedKey::new(chain, EvpPkey::new_incref(pkey)) else {
-            return 0;
-        };
-
-        if certified_key.keys_match() {
-            C_INT_SUCCESS
-        } else {
-            0
-        }
-    }
 }
 
 /// Normal OpenSSL return value convention success indicator.

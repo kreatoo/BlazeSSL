@@ -921,6 +921,10 @@ impl SslContext {
         self.auth_keys.commit_private_key(key)
     }
 
+    fn check_private_key(&self) -> Result<(), error::Error> {
+        self.auth_keys.check_private_key()
+    }
+
     fn get_certificate(&self) -> *mut X509 {
         self.auth_keys.borrow_current_cert()
     }
@@ -1632,6 +1636,10 @@ impl Ssl {
 
     fn commit_private_key(&mut self, key: evp_pkey::EvpPkey) -> Result<(), error::Error> {
         self.auth_keys.commit_private_key(key)
+    }
+
+    fn check_private_key(&self) -> Result<(), error::Error> {
+        self.auth_keys.check_private_key()
     }
 
     fn set_verify(&mut self, mode: VerifyMode) {

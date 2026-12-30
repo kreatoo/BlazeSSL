@@ -424,10 +424,18 @@ impl OwnedX509 {
         }
     }
 
-    pub fn public_key(&self) -> EvpPkey {
+    /// The public key, unless libcrypto does not know that kind of key.
+    pub fn public_key(&self) -> Option<EvpPkey> {
         // SAFETY: `X509_get0_pubkey` returns borrow of X509's public key ref.
         // `EvpPkey::new_incref` obtains its own ref.
-        EvpPkey::new_incref(unsafe { X509_get0_pubkey(self.raw) })
+        let key = unsafe { X509_get0_pubkey(self.raw) };
+        (!key.is_null()).then(|| EvpPkey::new_incref(key))
+    }
+
+    /// Whether `key` belongs to this certificate. If not, the reason is on the error queue.
+    pub fn matches(&self, key: &EvpPkey) -> bool {
+        // SAFETY: we own both.
+        unsafe { X509_check_private_key(self.raw, key.borrow_ref()) == 1 }
     }
 
     /// Give out our reference.
@@ -670,6 +678,7 @@ extern "C" {
         len: c_long,
     ) -> *mut X509_NAME;
     fn X509_get_subject_name(a: *const X509) -> *const X509_NAME;
+    fn X509_check_private_key(cert: *const X509, key: *const EVP_PKEY) -> c_int;
     fn X509_get_X509_PUBKEY(x: *const X509) -> *const c_void;
     fn i2d_X509_PUBKEY(key: *const c_void, out: *mut *mut c_uchar) -> c_int;
     fn X509_up_ref(x: *mut X509) -> c_int;

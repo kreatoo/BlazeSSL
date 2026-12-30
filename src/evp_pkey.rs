@@ -77,6 +77,11 @@ impl EvpPkey {
         }
     }
 
+    /// Whether TLS has certificates with this kind of key.
+    pub fn is_for_certificates(&self) -> bool {
+        self.algorithm() != rustls::SignatureAlgorithm::Unknown(0) || self.is_a(c"DSA")
+    }
+
     /// An RSA key restricted to PSS signatures, which OpenSSL keeps apart from plain RSA
     /// keys and announces with other code points.
     pub fn is_rsa_pss(&self) -> bool {

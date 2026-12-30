@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use openssl_sys::{EVP_PKEY, X509};
+use openssl_sys::{ERR_clear_error, EVP_PKEY, X509};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -252,25 +252,38 @@ impl CertifiedKeySet {
         &mut self,
         end: CertificateDer<'static>,
     ) -> Result<(), error::Error> {
-        let key = OwnedX509::parse_der(end.as_ref())
-            .ok_or_else(|| error::Error::bad_data("cannot parse certificate"))?
-            .public_key();
-        let alg = slot(&key);
+        let cert = OwnedX509::parse_der(end.as_ref())
+            .ok_or_else(|| error::Error::bad_data("cannot parse certificate"))?;
+        let key = cert
+            .public_key()
+            .ok_or_else(|| error::Error::ssl(error::X509_LIB))?;
+        let alg = slot(&key)?;
         self.last_algorithm = Some(alg);
 
         let tail = self.pending_cert_chain_tail.take();
         let item = self.item_mut(alg);
         item.adopt_chain_tail(tail);
-        item.without_key = match item.key {
-            Some(_) => None,
-            None => OwnedX509::parse_der(end.as_ref()).map(Arc::new),
-        };
+        if let Some(key) = &item.key {
+            if !cert.matches(key) {
+                // The application is replacing both, and the new key comes next.
+                item.key = None;
+                item.constructed = None;
+            }
+            // OpenSSL does this in both cases
+            unsafe { ERR_clear_error() };
+        }
+        item.without_key = item.key.is_none().then_some(cert).map(Arc::new);
         item.cert_end_entity = Some(end);
         item.promote()
     }
 
     pub fn commit_private_key(&mut self, key: EvpPkey) -> Result<(), error::Error> {
-        let alg = slot(&key);
+        let alg = slot(&key)?;
+        if let Some(cert) = self.item(alg).and_then(KeySetItem::certificate) {
+            if !cert.matches(&key) {
+                return Err(error::Error::queued());
+            }
+        }
         self.last_algorithm = Some(alg);
 
         let tail = self.pending_cert_chain_tail.take();
@@ -278,6 +291,21 @@ impl CertifiedKeySet {
         item.adopt_chain_tail(tail);
         item.key = Some(key);
         item.promote()
+    }
+
+    /// For `SSL_check_private_key`
+    pub fn check_private_key(&self) -> Result<(), error::Error> {
+        let item = self.last_algorithm.and_then(|alg| self.item(alg));
+        let cert = item
+            .and_then(KeySetItem::certificate)
+            .ok_or_else(|| error::Error::ssl(error::NO_CERTIFICATE_ASSIGNED))?;
+        let key = item
+            .and_then(|item| item.key.as_ref())
+            .ok_or_else(|| error::Error::ssl(error::NO_PRIVATE_KEY_ASSIGNED))?;
+        match cert.matches(key) {
+            true => Ok(()),
+            false => Err(error::Error::queued()),
+        }
     }
 
     pub fn client_resolver_with(
@@ -350,8 +378,8 @@ impl CertifiedKeySet {
     pub fn borrow_current_key(&self) -> *mut EVP_PKEY {
         self.last_algorithm
             .and_then(|alg| self.item(alg))
-            .and_then(|item| item.constructed.as_ref())
-            .map(|ck| ck.borrow_key())
+            .and_then(|item| item.key.as_ref())
+            .map(|key| key.borrow_ref())
             .unwrap_or(ptr::null_mut())
     }
 
@@ -388,6 +416,10 @@ pub struct KeySetItem {
 }
 
 impl KeySetItem {
+    fn certificate(&self) -> Option<OwnedX509> {
+        OwnedX509::parse_der(self.cert_end_entity.as_ref()?.as_ref())
+    }
+
     fn adopt_chain_tail(&mut self, cert_chain_tail: Option<Vec<CertificateDer<'static>>>) {
         if let Some(tail) = cert_chain_tail {
             self.set_chain_tail(Some(tail));
@@ -445,17 +477,8 @@ impl OpenSslCertifiedKey {
         })
     }
 
-    pub(super) fn keys_match(&self) -> bool {
-        // SAFETY: we own both.
-        unsafe { X509_check_private_key(self.borrow_cert(), self.borrow_key()) == 1 }
-    }
-
     fn borrow_cert(&self) -> *mut X509 {
         self.openssl_chain.borrow_top_ref()
-    }
-
-    fn borrow_key(&self) -> *mut EVP_PKEY {
-        self.key.borrow_ref()
     }
 }
 
@@ -665,10 +688,11 @@ pub fn evp_scheme(scheme: SignatureScheme) -> Option<Box<dyn EvpScheme + Send + 
 }
 
 /// Where a key goes among the certificates. RSA-PSS keys have their own place, as in OpenSSL.
-fn slot(key: &EvpPkey) -> SignatureAlgorithm {
-    match key.is_rsa_pss() {
-        true => RSA_PSS_SLOT,
-        false => key.algorithm(),
+fn slot(key: &EvpPkey) -> Result<SignatureAlgorithm, error::Error> {
+    match (key.is_rsa_pss(), key.is_for_certificates()) {
+        (true, _) => Ok(RSA_PSS_SLOT),
+        (_, true) => Ok(key.algorithm()),
+        _ => Err(error::Error::ssl(error::UNKNOWN_CERTIFICATE_TYPE)),
     }
 }
 
@@ -699,10 +723,6 @@ fn scheme_algorithm(scheme: &SignatureScheme) -> SignatureAlgorithm {
         ED448 => SignatureAlgorithm::ED448,
         _ => SignatureAlgorithm::Unknown(0),
     }
-}
-
-extern "C" {
-    fn X509_check_private_key(cert: *const X509, key: *const EVP_PKEY) -> core::ffi::c_int;
 }
 
 #[derive(Debug)]
