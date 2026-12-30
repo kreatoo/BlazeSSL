@@ -1,10 +1,12 @@
 # Running real programs against BlazeSSL
 
 Scripts in this directory run a program's own TLS test suite twice inside a
-Debian 13 container (OpenSSL 3.5, `libssl.so.3`):
+Debian 13 container (OpenSSL 3.5, `libssl.so.3`) or Ubuntu 26.10 container
+(OpenSSL 4.0, `libssl.so.4`); each script detects the ABI with
+`pkg-config --modversion openssl`:
 
-1. **system** — the system's OpenSSL `libssl.so.3`
-2. **ours** — BlazeSSL's `libssl.so.3` through `LD_LIBRARY_PATH`
+1. **system** — the system's `libssl.so.3` or `libssl.so.4`
+2. **ours** — BlazeSSL's `libssl.so.3` or `libssl.so.4` through `LD_LIBRARY_PATH`
    (without `RUST_LOG`: BlazeSSL warnings go to stderr, and tests that expect
    an empty stderr would otherwise fail from log lines alone)
 
@@ -12,7 +14,7 @@ Each script downloads and checksum-verifies the pinned upstream source
 release, builds it with its own TLS options, runs the project's TLS tests,
 and prints PASS/FAIL per test (and failing output) for both runs. For the
 `ours` run it also prints `LIBSSL_PROOF_OK` after checking with
-`LD_DEBUG=libs` and/or `/proc/PID/maps` that BlazeSSL's `libssl.so.3` is the
+`LD_DEBUG=libs` and/or `/proc/PID/maps` that BlazeSSL's `libssl.so.3` or `libssl.so.4` is the
 library actually loaded.
 
 | Script | Project | Version | TLS test selection |
@@ -62,6 +64,11 @@ docker run --rm \
   -e WORK_ROOT=/work/run -e RESULT_DIR=/work/results/postgres \
   blazessl-debian-13 sh ci/programs/postgres.sh
 ```
+
+On OpenSSL 4, Redis and Valkey use Debian 13's `tcl-tls 1.8.0-2` and its
+`libssl.so.3` for the Tcl test client, while their servers use OpenSSL 4. Their
+tests need Tcl 8.6, and Ubuntu 26.10 has the TLS package only for Tcl 9. This
+part of the scripts is for arm64.
 
 Setting `WARN_DIAG=1` adds a separate `RUST_LOG=warn` diagnostic run (not
 part of the pass/fail results) and writes the reported unsupported functions

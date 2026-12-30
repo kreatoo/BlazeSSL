@@ -1,22 +1,44 @@
 # Programs' own TLS tests
 
-These programs were built in Debian 13 on arm64, and their own TLS tests were run with OpenSSL 3.5.10 and then with our
-`libssl.so.3`, on 30 December 2026. Both the server and the test client used our library, which was checked each time.
+These programs were built on arm64, and their own TLS tests were run with OpenSSL and then with our library, on
+30 December 2026. Each time it was checked which library was in use. The scripts are in [ci/programs](../ci/programs).
 
-| Program | What was run | Checks with OpenSSL | Checks with ours | Our commit |
+## OpenSSL 3
+
+Debian 13 with OpenSSL 3.5.10, `libssl.so.3`. The server and the test client both used the library.
+
+| Program | What was run | With OpenSSL | With ours | Our commit |
 |---|---|---|---|---|
 | PostgreSQL 17.6 | `src/test/ssl` and `ssl_passphrase_callback` | 251 pass | 251 pass | `ece3d45` |
-| PgBouncer 1.26.2 | the pytest files that use TLS | 142 pass, 7 skipped | 142 pass, the same 7 skipped | `ece3d45` |
-| memcached 1.6.38 | the TLS tests | 34 pass | 34 pass | `ece3d45` |
-| MariaDB 11.4.5 | the SSL tests in `mysql-test` | 14 pass | 13 pass, 1 fails | `ece3d45` |
-| MariaDB Connector/C 3.4.5 | `tls` and `ssl` | 4 checks fail | the same 4 fail | `ece3d45` |
+| PgBouncer 1.26.2 | the pytest files that use TLS | 142 pass, 7 skipped | the same | `ece3d45` |
+| memcached 1.6.38 | the TLS tests | 34 pass, 1 skipped | the same | `ece3d45` |
+| MariaDB 11.4.5 | the SSL tests in `mysql-test` | 14 pass, 1 skipped | 13 pass, 1 fails, 1 skipped | `ece3d45` |
+| MariaDB Connector/C 3.4.5 | `tls` and `ssl` | 4 checks of `ssl` fail | the same 4 fail | `ece3d45` |
 | Redis 7.4.12 | `runtest --tls` | 3452 pass | 2 tests fail, 3453 checks pass | `f898336` |
 | Valkey 8.0.14 | `runtest --tls` | 4108 pass | 2 tests fail, 4123 checks pass | `f898336` |
 
-These results are for `libssl.so.3`. The scripts are in [ci/programs](../ci/programs). PostgreSQL's server, `psql` and Python's
-client were Debian's for PgBouncer, and used our library too.
+## OpenSSL 4
 
-The numbers of checks for Redis and Valkey come from two ways of counting, so they do not compare exactly.
+Ubuntu 26.10 with OpenSSL 4.0.3, `libssl.so.4`.
+
+| Program | With OpenSSL | With ours | Our commit |
+|---|---|---|---|
+| PostgreSQL 17.6 | 248 pass, 3 fail | the same | `05eb394` |
+| PgBouncer 1.26.2 | 144 pass, 5 skipped | the same | `05eb394` |
+| memcached 1.6.38 | 34 pass, 1 skipped | the same | `05eb394` |
+| MariaDB 11.4.5 | 21 pass, 2 fail, 1 skipped | 20 pass, 3 fail, 1 skipped | `ac6f9ff` |
+| MariaDB Connector/C 3.4.5 | 4 checks of `ssl` fail | the same 4 fail | `ac6f9ff` |
+| Redis 7.4.12 | 3463 pass | 2 tests fail, 3456 checks pass | `ac6f9ff` |
+| Valkey 8.0.14 | 4127 pass | 2 tests fail, 4114 checks pass | `ac6f9ff` |
+
+- What fails with OpenSSL itself, in PostgreSQL and in MariaDB's `main.ssl_crl`, expects the words of an error message that
+  OpenSSL 4 changed.
+- The Tcl client of Redis and Valkey used Debian 13's OpenSSL 3, because it does not exist for OpenSSL 4 and Tcl 8.6. Their
+  servers used `libssl.so.4`.
+- MariaDB counts variants of a test separately here, so the numbers differ from those above.
+
+The numbers of checks for Redis and Valkey vary from run to run: a test of replication cuts connections at random for 20
+seconds, and counts each cut. The logs with OpenSSL 4 were compared by name. The same tests ran, except for the two below.
 
 ## What fails
 

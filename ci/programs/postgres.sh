@@ -32,6 +32,16 @@ PKGS="build-essential bison flex libreadline-dev zlib1g-dev libipc-run-perl tcl 
 : "${WORK_DIR:=$WORK_ROOT/$NAME}"
 : "${RESULT_DIR:=$WORK_ROOT/results/$NAME}"
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
+
+# Detect the OpenSSL ABI of this container (3 on Debian 13, 4 on Ubuntu 26.10).
+SSL_ABI=$(pkg-config --modversion openssl | cut -d. -f1)
+case "$SSL_ABI" in
+  3|4) ;;
+  *) echo "error: unsupported OpenSSL ABI '$SSL_ABI'" >&2; exit 1 ;;
+esac
+SSL_LIB="libssl.so.$SSL_ABI"
+SSL_LIB_RE=$(printf '%s' "$SSL_LIB" | sed 's/\./\\./g')
+export SSL_ABI SSL_LIB SSL_LIB_RE
 export BLAZE_LIB_DIR WORK_ROOT CACHE_DIR WORK_DIR RESULT_DIR JOBS
 
 if [ "$(id -u)" = 0 ]; then
@@ -60,8 +70,8 @@ if [ "$(id -u)" = 0 ]; then
     env HOME="$TESTHOME" "$0" "$@"
 fi
 
-[ -f "$BLAZE_LIB_DIR/libssl.so.3" ] || {
-  echo "error: $BLAZE_LIB_DIR/libssl.so.3 not found" >&2
+[ -f "$BLAZE_LIB_DIR/$SSL_LIB" ] || {
+  echo "error: $BLAZE_LIB_DIR/$SSL_LIB not found" >&2
   exit 1
 }
 mkdir -p "$WORK_DIR/dl" "$RESULT_DIR"
@@ -130,12 +140,12 @@ run_mode() {
       LD_DEBUG=libs LD_LIBRARY_PATH="$BLAZE_LIB_DIR:$LIBPQDIR" "$bin" --version \
         > /dev/null 2>> "$proof"
     done
-    if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-      grep -E "calling init: .*libssl\.so\.3" "$proof" | sort -u
-      echo "LIBSSL_PROOF_OK: psql/postgres loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+    if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+      grep -E "calling init: .*$SSL_LIB_RE" "$proof" | sort -u
+      echo "LIBSSL_PROOF_OK: psql/postgres loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
     else
-      echo "LIBSSL_PROOF_FAILED: $BLAZE_LIB_DIR/libssl.so.3 not seen in LD_DEBUG output" >&2
-      grep -E 'libssl\.so\.3' "$proof" | head -n 10 >&2 || true
+      echo "LIBSSL_PROOF_FAILED: $BLAZE_LIB_DIR/$SSL_LIB not seen in LD_DEBUG output" >&2
+      grep -E "$SSL_LIB_RE" "$proof" | head -n 10 >&2 || true
     fi
   fi
   set -e

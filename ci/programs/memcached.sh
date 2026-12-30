@@ -32,6 +32,16 @@ PKGS="build-essential libevent-dev libssl-dev perl libio-socket-ssl-perl curl ca
 : "${WORK_DIR:=$WORK_ROOT/$NAME}"
 : "${RESULT_DIR:=$WORK_ROOT/results/$NAME}"
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
+
+# Detect the OpenSSL ABI of this container (3 on Debian 13, 4 on Ubuntu 26.10).
+SSL_ABI=$(pkg-config --modversion openssl | cut -d. -f1)
+case "$SSL_ABI" in
+  3|4) ;;
+  *) echo "error: unsupported OpenSSL ABI '$SSL_ABI'" >&2; exit 1 ;;
+esac
+SSL_LIB="libssl.so.$SSL_ABI"
+SSL_LIB_RE=$(printf '%s' "$SSL_LIB" | sed 's/\./\\./g')
+export SSL_ABI SSL_LIB SSL_LIB_RE
 export BLAZE_LIB_DIR WORK_ROOT CACHE_DIR WORK_DIR RESULT_DIR JOBS
 
 if [ "$(id -u)" = 0 ]; then
@@ -60,8 +70,8 @@ if [ "$(id -u)" = 0 ]; then
     env HOME="$TESTHOME" "$0" "$@"
 fi
 
-[ -f "$BLAZE_LIB_DIR/libssl.so.3" ] || {
-  echo "error: $BLAZE_LIB_DIR/libssl.so.3 not found" >&2
+[ -f "$BLAZE_LIB_DIR/$SSL_LIB" ] || {
+  echo "error: $BLAZE_LIB_DIR/$SSL_LIB not found" >&2
   exit 1
 }
 mkdir -p "$WORK_DIR/dl" "$RESULT_DIR"
@@ -110,12 +120,12 @@ run_mode() {
     proof="$out/libssl-proof.log"
     LD_DEBUG=libs "$SRC/memcached-debug" --version > /dev/null 2> "$proof"
     LD_DEBUG=libs perl -MIO::Socket::SSL -e 1 > /dev/null 2>> "$proof"
-    if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-      grep -E "calling init: .*libssl\.so\.3" "$proof" | sort -u
-      echo "LIBSSL_PROOF_OK: perl IO::Socket::SSL test client loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
-      echo "LIBSSL_PROOF_OK: memcached-debug loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+    if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+      grep -E "calling init: .*$SSL_LIB_RE" "$proof" | sort -u
+      echo "LIBSSL_PROOF_OK: perl IO::Socket::SSL test client loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
+      echo "LIBSSL_PROOF_OK: memcached-debug loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
     else
-      echo "LIBSSL_PROOF_FAILED (LD_DEBUG): $BLAZE_LIB_DIR/libssl.so.3 not seen" >&2
+      echo "LIBSSL_PROOF_FAILED (LD_DEBUG): $BLAZE_LIB_DIR/$SSL_LIB not seen" >&2
     fi
     # Also verify the mapping of a live TLS listener.
     "$SRC/memcached-debug" -Z -p 11299 -U 0 \
@@ -124,15 +134,15 @@ run_mode() {
     mpid=$!
     sleep 1
     if [ -r "/proc/$mpid/maps" ]; then
-      line=$(grep 'libssl\.so\.3' "/proc/$mpid/maps" 2>/dev/null | head -n 1 || true)
+      line=$(grep -E "$SSL_LIB_RE" "/proc/$mpid/maps" 2>/dev/null | head -n 1 || true)
       if [ -n "$line" ]; then
         echo "$line"
         case "$line" in
-          *"$BLAZE_LIB_DIR/libssl.so.3"*) echo "LIBSSL_PROOF_OK: /proc/$mpid/maps shows $BLAZE_LIB_DIR/libssl.so.3" ;;
+          *"$BLAZE_LIB_DIR/$SSL_LIB"*) echo "LIBSSL_PROOF_OK: /proc/$mpid/maps shows $BLAZE_LIB_DIR/$SSL_LIB" ;;
           *) echo "LIBSSL_PROOF_FAILED: /proc/$mpid/maps shows $line" >&2 ;;
         esac
       else
-        echo "LIBSSL_PROOF_FAILED: libssl.so.3 not in /proc/$mpid/maps" >&2
+        echo "LIBSSL_PROOF_FAILED: $SSL_LIB not in /proc/$mpid/maps" >&2
       fi
     else
       echo "LIBSSL_PROOF_FAILED: could not start memcached TLS listener" >&2

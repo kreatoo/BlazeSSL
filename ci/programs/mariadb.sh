@@ -40,6 +40,16 @@ PKGS="build-essential bison flex cmake libaio-dev libncurses-dev libpam0g-dev li
 : "${WORK_DIR:=$WORK_ROOT/$NAME}"
 : "${RESULT_DIR:=$WORK_ROOT/results/$NAME}"
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
+
+# Detect the OpenSSL ABI of this container (3 on Debian 13, 4 on Ubuntu 26.10).
+SSL_ABI=$(pkg-config --modversion openssl | cut -d. -f1)
+case "$SSL_ABI" in
+  3|4) ;;
+  *) echo "error: unsupported OpenSSL ABI '$SSL_ABI'" >&2; exit 1 ;;
+esac
+SSL_LIB="libssl.so.$SSL_ABI"
+SSL_LIB_RE=$(printf '%s' "$SSL_LIB" | sed 's/\./\\./g')
+export SSL_ABI SSL_LIB SSL_LIB_RE
 export BLAZE_LIB_DIR WORK_ROOT CACHE_DIR WORK_DIR RESULT_DIR JOBS
 
 if [ "$(id -u)" = 0 ]; then
@@ -68,8 +78,8 @@ if [ "$(id -u)" = 0 ]; then
     env HOME="$TESTHOME" "$0" "$@"
 fi
 
-[ -f "$BLAZE_LIB_DIR/libssl.so.3" ] || {
-  echo "error: $BLAZE_LIB_DIR/libssl.so.3 not found" >&2
+[ -f "$BLAZE_LIB_DIR/$SSL_LIB" ] || {
+  echo "error: $BLAZE_LIB_DIR/$SSL_LIB not found" >&2
   exit 1
 }
 mkdir -p "$WORK_DIR/dl" "$RESULT_DIR"
@@ -96,7 +106,7 @@ if [ ! -f "$SRC/.built" ]; then
   cd "$WORK_DIR"
   [ -d "$SRC" ] || tar -xzf "$WORK_DIR/dl/$MARIADB_TARBALL"
   echo "building MariaDB $MARIADB_VERSION..." >&2
-  cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
+  cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_INSTALL_PREFIX="$INSTALL" \
     -DWITH_SSL=system -DWITH_UNIT_TESTS=OFF -DWITH_EMBEDDED_SERVER=OFF \
     -DWITH_MARIABACKUP=OFF -DWITH_SYSTEMD=no -DINSTALL_MYSQLTESTDIR=mysql-test \
@@ -131,8 +141,8 @@ if [ ! -f "$CCSRC/.built" ]; then
   echo "building Connector/C $CC_VERSION..." >&2
   # -DRUN_TLS=1 builds the connector's tls test (normally enabled when pip
   # sees pyOpenSSL); python3-openssl provides the module it imports.
-  cmake -S "$CCSRC" -B "$CCBUILD" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DWITH_SSL=OPENSSL -DRUN_TLS=1 -DCERT_PATH="$CERTS" \
+  cmake -S "$CCSRC" -B "$CCBUILD" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DWITH_SSL=OPENSSL -DRUN_TLS=1 -DCERT_PATH="$CERTS" -DCMAKE_C_STANDARD=17 \
     > "$RESULT_DIR/build-connector.log" 2>&1
   cmake --build "$CCBUILD" -j "$JOBS" >> "$RESULT_DIR/build-connector.log" 2>&1
   touch "$CCSRC/.built"
@@ -175,19 +185,19 @@ run_mtr_mode() {
       LD_DEBUG=libs LD_LIBRARY_PATH="$BLAZE_LIB_DIR${LIBDIRS:+:$LIBDIRS}" \
         "$bin" --version > /dev/null 2>> "$proof"
     done
-    if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-      grep -E "calling init: .*libssl\.so\.3" "$proof" | sort -u
-      echo "LIBSSL_PROOF_OK: MariaDB binaries loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+    if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+      grep -E "calling init: .*$SSL_LIB_RE" "$proof" | sort -u
+      echo "LIBSSL_PROOF_OK: MariaDB binaries loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
     else
-      echo "LIBSSL_PROOF_FAILED: $BLAZE_LIB_DIR/libssl.so.3 not seen in LD_DEBUG output" >&2
-      grep -E 'libssl\.so\.3' "$proof" | head -n 10 >&2 || true
+      echo "LIBSSL_PROOF_FAILED: $BLAZE_LIB_DIR/$SSL_LIB not seen in LD_DEBUG output" >&2
+      grep -E "$SSL_LIB_RE" "$proof" | head -n 10 >&2 || true
     fi
   fi
   set -e
 
   : > "$RESULT_DIR/$NAME-$mode.tests"
-  grep -E '^main\.[^ ]+[[:space:]]+\[ (pass|fail|skipped|disabled) \]' "$out/mtr.log" 2>/dev/null \
-    | sed -E 's/^(main\.[^ ]+)[[:space:]]+\[ (pass|fail|skipped|disabled) \].*/\2 \1/' \
+  grep -E "^main\.[^ ]+( '[^']+')?[[:space:]]+\[ (pass|fail|skipped|disabled) \]" "$out/mtr.log" 2>/dev/null \
+    | sed -E "s/^(main\.[^ ]+( '[^']+')?)[[:space:]]+\[ (pass|fail|skipped|disabled) \].*/\3 \1/" \
     | awk '{ st=toupper($1); if (st=="PASS") print "PASS " $2; else if (st=="FAIL") print "FAIL " $2; else print "SKIP " $2 " (" $1 ")" }' \
     >> "$RESULT_DIR/$NAME-$mode.tests" || true
 
@@ -201,7 +211,7 @@ run_mtr_mode() {
   awk '{ c[$1]++ } END { for (k in c) printf "%s: %d\n", k, c[k] }' \
     "$RESULT_DIR/$NAME-$mode.tests" | sort || true
   echo "--- failing mtr output ($mode) ---"
-  grep -n -E '^main\.[^ ]+[[:space:]]+\[ fail \]|^Failed test|Result content mismatch|^--- |^\+\+\+ |^@@' "$out/mtr.log" \
+  grep -n -E "^main\.[^ ]+( '[^']+')?[[:space:]]+\[ fail \]|^Failed test|Result content mismatch|^--- |^\+\+\+ |^@@" "$out/mtr.log" \
     | head -n 400 || true
   echo "--- mtr exit code ($mode): $(cat "$out/mtr.rc") ---"
 }
@@ -236,17 +246,17 @@ run_connector_mode() {
     > "$out/conn-init.log" 2>&1
 
   if [ -r "/proc/$spid/maps" ]; then
-    line=$(grep 'libssl\.so\.3' "/proc/$spid/maps" 2>/dev/null | head -n 1 || true)
+    line=$(grep -E "$SSL_LIB_RE" "/proc/$spid/maps" 2>/dev/null | head -n 1 || true)
     if [ -n "$line" ]; then
       echo "$line"
       if [ "$mode" = ours ]; then
         case "$line" in
-          *"$BLAZE_LIB_DIR/libssl.so.3"*) echo "LIBSSL_PROOF_OK: /proc/$spid/maps (mariadbd) shows $BLAZE_LIB_DIR/libssl.so.3" ;;
+          *"$BLAZE_LIB_DIR/$SSL_LIB"*) echo "LIBSSL_PROOF_OK: /proc/$spid/maps (mariadbd) shows $BLAZE_LIB_DIR/$SSL_LIB" ;;
           *) echo "LIBSSL_PROOF_FAILED: /proc/$spid/maps shows $line" >&2 ;;
         esac
       fi
     else
-      echo "LIBSSL_PROOF_FAILED: libssl.so.3 not in /proc/$spid/maps" >&2
+      echo "LIBSSL_PROOF_FAILED: $SSL_LIB not in /proc/$spid/maps" >&2
     fi
   else
     echo "LIBSSL_PROOF_FAILED: mariadbd did not stay running" >&2
@@ -265,11 +275,11 @@ run_connector_mode() {
     LIBDIRS=$(find "$INSTALL/lib" -type d -name mariadb 2>/dev/null | head -n 1)
     LD_DEBUG=libs LD_LIBRARY_PATH="$BLAZE_LIB_DIR${LIBDIRS:+:$LIBDIRS}" \
       "$INSTALL/bin/mariadb" --version > /dev/null 2> "$proof"
-    if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-      grep -E "calling init: .*libssl\.so\.3" "$proof" | sort -u
-      echo "LIBSSL_PROOF_OK: mariadb client loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+    if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+      grep -E "calling init: .*$SSL_LIB_RE" "$proof" | sort -u
+      echo "LIBSSL_PROOF_OK: mariadb client loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
     else
-      echo "LIBSSL_PROOF_FAILED: connector client did not load $BLAZE_LIB_DIR/libssl.so.3" >&2
+      echo "LIBSSL_PROOF_FAILED: connector client did not load $BLAZE_LIB_DIR/$SSL_LIB" >&2
     fi
   fi
   kill "$spid" 2>/dev/null || true

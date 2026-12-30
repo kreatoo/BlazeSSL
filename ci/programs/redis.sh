@@ -32,6 +32,20 @@ PKGS="build-essential pkg-config libssl-dev tcl tcl-tls tcl8.6 curl ca-certifica
 : "${WORK_DIR:=$WORK_ROOT/$NAME}"
 : "${RESULT_DIR:=$WORK_ROOT/results/$NAME}"
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
+
+# Detect the OpenSSL ABI of this container (3 on Debian 13, 4 on Ubuntu 26.10).
+SSL_ABI=$(pkg-config --modversion openssl | cut -d. -f1)
+case "$SSL_ABI" in
+  3|4) ;;
+  *) echo "error: unsupported OpenSSL ABI '$SSL_ABI'" >&2; exit 1 ;;
+esac
+SSL_LIB="libssl.so.$SSL_ABI"
+SSL_LIB_RE=$(printf '%s' "$SSL_LIB" | sed 's/\./\\./g')
+export SSL_ABI SSL_LIB SSL_LIB_RE
+if [ "$SSL_ABI" = 4 ]; then
+  TCLLIBPATH=/opt/debian-tcltls/tcltk/aarch64-linux-gnu
+  export TCLLIBPATH
+fi
 export BLAZE_LIB_DIR WORK_ROOT CACHE_DIR WORK_DIR RESULT_DIR JOBS
 
 if [ "$(id -u)" = 0 ]; then
@@ -43,6 +57,40 @@ if [ "$(id -u)" = 0 ]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends $missing
+  fi
+  if [ "$SSL_ABI" = 4 ]; then
+    # Ubuntu 26.10's tcl-tls 2.0.1 is Tcl-9-only. Use Debian 13's exact
+    # tcl-tls 1.8.0-2 package plus its libssl.so.3/libcrypto.so.3 from
+    # libssl3t64, in a private prefix where only the Tcl test client finds
+    # them (different sonames from the servers' libssl.so.4). arm64 only.
+    if [ ! -f /opt/debian-tcltls/lib/libssl.so.3 ]; then
+      for deb in tcl-tls_1.8.0-2_arm64.deb libssl3t64_3.5.10-1_deb13u1_arm64.deb; do
+        url="https://deb.debian.org/debian/pool/main/t/tcltls/$deb"
+        sha=5e6357a7581cdfdc50636be4cb8e7c5accd34c6e5c2383331836b206777e591b
+        [ "$deb" = libssl3t64_3.5.10-1_deb13u1_arm64.deb ] && \
+          url="https://deb.debian.org/debian-security/pool/updates/main/o/openssl/libssl3t64_3.5.10-1~deb13u1_arm64.deb" && \
+          sha=4b4eaf64e5c5eccbbd561f30620f4e37e66b32de0cde5f90c7c44f5c2a42fc56
+        if [ ! -f "/tmp/$deb" ]; then
+          if [ -n "${CACHE_DIR:-}" ] && [ -f "$CACHE_DIR/$deb" ]; then
+            cp "$CACHE_DIR/$deb" "/tmp/$deb"
+          else
+            curl -fsSL "$url" -o "/tmp/$deb"
+          fi
+        fi
+        echo "$sha  /tmp/$deb" | sha256sum -c -
+      done
+      mkdir -p /opt/debian-tcltls/lib /opt/debian-tcltls/tcltk/aarch64-linux-gnu /tmp/deb-extract
+      dpkg-deb -x /tmp/tcl-tls_1.8.0-2_arm64.deb /tmp/deb-extract
+      dpkg-deb -x /tmp/libssl3t64_3.5.10-1_deb13u1_arm64.deb /tmp/deb-extract
+      cp -a /tmp/deb-extract/usr/lib/tcltk/aarch64-linux-gnu/tls1.8.0 \
+        /opt/debian-tcltls/tcltk/aarch64-linux-gnu/
+      cp -a /tmp/deb-extract/usr/lib/aarch64-linux-gnu/libssl.so.3 \
+        /tmp/deb-extract/usr/lib/aarch64-linux-gnu/libcrypto.so.3 /opt/debian-tcltls/lib/
+      rm -rf /tmp/deb-extract
+    fi
+    # Remove Ubuntu's Tcl-9-only tcl-tls so "package require tls" (no version)
+    # in the test helpers selects Debian's tcl-tls 1.8.0-2.
+    rm -rf /usr/lib/tcltk/aarch64-linux-gnu/tcltls2.0.1 /usr/lib/tls1.8.0
   fi
   if ! id tester >/dev/null 2>&1; then
     if getent passwd 1000 >/dev/null 2>&1; then
@@ -60,8 +108,8 @@ if [ "$(id -u)" = 0 ]; then
     env HOME="$TESTHOME" "$0" "$@"
 fi
 
-[ -f "$BLAZE_LIB_DIR/libssl.so.3" ] || {
-  echo "error: $BLAZE_LIB_DIR/libssl.so.3 not found" >&2
+[ -f "$BLAZE_LIB_DIR/$SSL_LIB" ] || {
+  echo "error: $BLAZE_LIB_DIR/$SSL_LIB not found" >&2
   exit 1
 }
 mkdir -p "$WORK_DIR/dl" "$RESULT_DIR"
@@ -103,6 +151,10 @@ run_mode() {
     unset LD_LIBRARY_PATH 2>/dev/null || true
     unset RUST_LOG 2>/dev/null || true
   fi
+  if [ "$SSL_ABI" = 4 ]; then
+    LD_LIBRARY_PATH="/opt/debian-tcltls/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH TCLLIBPATH=/opt/debian-tcltls/tcltk/aarch64-linux-gnu
+  fi
 
   set +e
   cd "$SRC"
@@ -114,13 +166,24 @@ run_mode() {
   if [ "$mode" = ours ]; then
     proof="$out/libssl-proof.log"
     LD_DEBUG=libs "$SRC/src/redis-server" --version > /dev/null 2> "$proof"
-    printf 'package require tls\n' | LD_DEBUG=libs tclsh > /dev/null 2>> "$proof"
-    if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-      grep -E "calling init: .*libssl\.so\.3" "$proof" | sort -u
-      echo "LIBSSL_PROOF_OK: tcl-tls test client loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
-      echo "LIBSSL_PROOF_OK: redis-server loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+    printf 'package require tls\n' | LD_DEBUG=libs tclsh > /dev/null 2> "$out/ld-debug-tcl.log"
+    # With OpenSSL 4 the test client keeps its own OpenSSL 3, see above.
+    if [ "$SSL_ABI" = 4 ]; then
+      client_lib=/opt/debian-tcltls/lib/libssl.so.3
     else
-      echo "LIBSSL_PROOF_FAILED (LD_DEBUG): $BLAZE_LIB_DIR/libssl.so.3 not seen" >&2
+      client_lib="$BLAZE_LIB_DIR/$SSL_LIB"
+    fi
+    loaded=$(sed -n 's/.*calling init: \(.*libssl\.so\.[34]\)$/\1/p' "$out/ld-debug-tcl.log" | sort -u)
+    if [ "$loaded" = "$client_lib" ]; then
+      echo "LIBSSL_PROOF_OK: tcl-tls test client loaded $client_lib and no other libssl"
+    else
+      echo "LIBSSL_PROOF_FAILED: tcl-tls test client loaded '$loaded', not $client_lib" >&2
+    fi
+    if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+      grep -E "calling init: .*$SSL_LIB_RE" "$proof" | sort -u
+      echo "LIBSSL_PROOF_OK: redis-server loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
+    else
+      echo "LIBSSL_PROOF_FAILED (LD_DEBUG): $BLAZE_LIB_DIR/$SSL_LIB not seen" >&2
     fi
     # Also show the mapped libssl.so.3 of a real TLS listener via /proc/PID/maps.
     "$SRC/src/redis-server" --port 0 --tls-port 26379 \
@@ -133,15 +196,15 @@ run_mode() {
     while [ $i -lt 40 ] && [ ! -s "$out/redis-proof.pid" ]; do i=$((i + 1)); sleep 0.1; done
     if [ -s "$out/redis-proof.pid" ]; then
       pid=$(cat "$out/redis-proof.pid")
-      line=$(grep 'libssl\.so\.3' "/proc/$pid/maps" 2>/dev/null | head -n 1 || true)
+      line=$(grep -E "$SSL_LIB_RE" "/proc/$pid/maps" 2>/dev/null | head -n 1 || true)
       if [ -n "$line" ]; then
         echo "$line"
         case "$line" in
-          *"$BLAZE_LIB_DIR/libssl.so.3"*) echo "LIBSSL_PROOF_OK: /proc/$pid/maps shows $BLAZE_LIB_DIR/libssl.so.3" ;;
+          *"$BLAZE_LIB_DIR/$SSL_LIB"*) echo "LIBSSL_PROOF_OK: /proc/$pid/maps shows $BLAZE_LIB_DIR/$SSL_LIB" ;;
           *) echo "LIBSSL_PROOF_FAILED: /proc/$pid/maps shows $line" >&2 ;;
         esac
       else
-        echo "LIBSSL_PROOF_FAILED: libssl.so.3 not in /proc/$pid/maps" >&2
+        echo "LIBSSL_PROOF_FAILED: $SSL_LIB not in /proc/$pid/maps" >&2
       fi
       kill "$pid" 2>/dev/null || true
     else
@@ -203,6 +266,7 @@ run_mode ours-rest \
 if [ "${WARN_DIAG:-0}" = 1 ]; then
   echo "=== redis separate RUST_LOG=warn diagnostic run ===" >&2
   LD_LIBRARY_PATH="$BLAZE_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  [ "$SSL_ABI" = 4 ] && LD_LIBRARY_PATH="/opt/debian-tcltls/lib:$LD_LIBRARY_PATH"
   RUST_LOG=warn
   export LD_LIBRARY_PATH RUST_LOG
   cd "$SRC"

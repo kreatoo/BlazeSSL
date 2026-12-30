@@ -32,7 +32,7 @@ URL="https://github.com/pgbouncer/pgbouncer/releases/download/pgbouncer_1_26_2/$
 SHA256=bc3c7241160cda1648d34a89bea317b2a0be5db0a276b4232b4a880d603956d7
 PG_BIN=/usr/lib/postgresql/17/bin
 TEST_FILES="test/test_ssl.py test/test_ssl_eof.py test/test_ssl_pending.py test/test_auth.py test/test_limits.py test/test_timeouts.py"
-PKGS="build-essential pkg-config libevent-dev libssl-dev postgresql-17 postgresql-client-17 python3-psycopg python3-pytest python3-pytest-asyncio python3-pytest-timeout python3-pytest-xdist python3-filelock curl ca-certificates procps pandoc"
+PKGS="build-essential pkg-config libevent-dev libssl-dev python3-psycopg python3-pytest python3-pytest-asyncio python3-pytest-timeout python3-pytest-xdist python3-filelock curl ca-certificates procps pandoc"
 
 : "${BLAZE_LIB_DIR:=/opt/blazessl/lib}"
 : "${WORK_ROOT:=/tmp/blazessl-programs}"
@@ -40,9 +40,24 @@ PKGS="build-essential pkg-config libevent-dev libssl-dev postgresql-17 postgresq
 : "${WORK_DIR:=$WORK_ROOT/$NAME}"
 : "${RESULT_DIR:=$WORK_ROOT/results/$NAME}"
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 2)}
+
+# Detect the OpenSSL ABI of this container (3 on Debian 13, 4 on Ubuntu 26.10).
+SSL_ABI=$(pkg-config --modversion openssl | cut -d. -f1)
+case "$SSL_ABI" in
+  3|4) ;;
+  *) echo "error: unsupported OpenSSL ABI '$SSL_ABI'" >&2; exit 1 ;;
+esac
+SSL_LIB="libssl.so.$SSL_ABI"
+SSL_LIB_RE=$(printf '%s' "$SSL_LIB" | sed 's/\./\\./g')
+export SSL_ABI SSL_LIB SSL_LIB_RE
 export BLAZE_LIB_DIR WORK_ROOT CACHE_DIR WORK_DIR RESULT_DIR JOBS PG_BIN TEST_FILES
 
 if [ "$(id -u)" = 0 ]; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  pg_pkg=$(apt-cache search --names-only '^postgresql-[0-9]+$' 2>/dev/null | awk '{print $1}' | sort -V | tail -n 1)
+  [ -n "$pg_pkg" ] || pg_pkg=postgresql-17
+  PKGS="$PKGS $pg_pkg"
   missing=""
   for p in $PKGS; do
     dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
@@ -68,8 +83,8 @@ if [ "$(id -u)" = 0 ]; then
     env HOME="$TESTHOME" "$0" "$@"
 fi
 
-[ -f "$BLAZE_LIB_DIR/libssl.so.3" ] || {
-  echo "error: $BLAZE_LIB_DIR/libssl.so.3 not found" >&2
+[ -f "$BLAZE_LIB_DIR/$SSL_LIB" ] || {
+  echo "error: $BLAZE_LIB_DIR/$SSL_LIB not found" >&2
   exit 1
 }
 mkdir -p "$WORK_DIR/dl" "$RESULT_DIR"
@@ -94,6 +109,10 @@ if [ ! -f "$SRC/.built" ]; then
   touch .built
 fi
 
+if [ ! -x "$PG_BIN/initdb" ]; then
+  latest=$(find /usr/lib/postgresql -maxdepth 3 -type f -name initdb 2>/dev/null | sort -V | tail -n 1)
+  [ -n "$latest" ] && PG_BIN=$(dirname "$latest")
+fi
 PATH="$PG_BIN:$PATH"
 BOUNCER_EXE="$SRC/pgbouncer"
 export PATH BOUNCER_EXE
@@ -103,6 +122,7 @@ export PATH BOUNCER_EXE
 watch_maps() {
   python3 -c '
 import os, sys, time
+ssl_lib = os.environ["SSL_LIB"]
 out = open(sys.argv[1], "w")
 seen = set()
 deadline = time.time() + 900
@@ -115,7 +135,7 @@ while time.time() < deadline:
             if "pgbouncer" not in cmd and "postgres" not in cmd:
                 continue
             for line in open("/proc/" + pid + "/maps"):
-                if "libssl.so.3" in line and (pid, line) not in seen:
+                if ssl_lib in line and (pid, line) not in seen:
                     seen.add((pid, line))
                     out.write("pid=%s cmd=%s %s" % (pid, cmd[:120], line))
                     out.flush()
@@ -160,26 +180,26 @@ run_mode() {
       [ -x "$bin" ] || continue
       proof="$out/ld-debug-$label.log"
       LD_DEBUG=libs "$bin" --version > /dev/null 2> "$proof"
-      if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-        grep -E "calling init: .*libssl\.so\.3" "$proof" | head -n 1
-        echo "LIBSSL_PROOF_OK: $label loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+      if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+        grep -E "calling init: .*$SSL_LIB_RE" "$proof" | head -n 1
+        echo "LIBSSL_PROOF_OK: $label loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
       else
-        echo "LIBSSL_PROOF_FAILED: $label did not load $BLAZE_LIB_DIR/libssl.so.3" >&2
+        echo "LIBSSL_PROOF_FAILED: $label did not load $BLAZE_LIB_DIR/$SSL_LIB" >&2
       fi
     done
     proof="$out/ld-debug-psycopg.log"
     LD_DEBUG=libs python3 -c 'import psycopg; print(psycopg.pq.version())' > /dev/null 2> "$proof"
-    if grep -q "calling init: $BLAZE_LIB_DIR/libssl.so.3" "$proof"; then
-      grep -E "calling init: .*libssl\.so\.3" "$proof" | head -n 1
-      echo "LIBSSL_PROOF_OK: python3-psycopg loaded $BLAZE_LIB_DIR/libssl.so.3 (LD_DEBUG=libs)"
+    if grep -q "calling init: $BLAZE_LIB_DIR/$SSL_LIB" "$proof"; then
+      grep -E "calling init: .*$SSL_LIB_RE" "$proof" | head -n 1
+      echo "LIBSSL_PROOF_OK: python3-psycopg loaded $BLAZE_LIB_DIR/$SSL_LIB (LD_DEBUG=libs)"
     else
-      echo "LIBSSL_PROOF_FAILED: python3-psycopg did not load $BLAZE_LIB_DIR/libssl.so.3" >&2
+      echo "LIBSSL_PROOF_FAILED: python3-psycopg did not load $BLAZE_LIB_DIR/$SSL_LIB" >&2
     fi
-    if grep -q "$BLAZE_LIB_DIR/libssl.so.3" "$out/maps-proof.log"; then
-      grep "$BLAZE_LIB_DIR/libssl.so.3" "$out/maps-proof.log" | sort -u | head -n 6
-      echo "LIBSSL_PROOF_OK: /proc/PID/maps of pytest-spawned pgbouncer/postgres shows $BLAZE_LIB_DIR/libssl.so.3"
+    if grep -q "$BLAZE_LIB_DIR/$SSL_LIB" "$out/maps-proof.log"; then
+      grep "$BLAZE_LIB_DIR/$SSL_LIB" "$out/maps-proof.log" | sort -u | head -n 6
+      echo "LIBSSL_PROOF_OK: /proc/PID/maps of pytest-spawned pgbouncer/postgres shows $BLAZE_LIB_DIR/$SSL_LIB"
     else
-      echo "LIBSSL_PROOF_FAILED: /proc/PID/maps did not show $BLAZE_LIB_DIR/libssl.so.3" >&2
+      echo "LIBSSL_PROOF_FAILED: /proc/PID/maps did not show $BLAZE_LIB_DIR/$SSL_LIB" >&2
     fi
   fi
   set -e
