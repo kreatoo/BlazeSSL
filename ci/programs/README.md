@@ -25,6 +25,7 @@ library actually loaded.
 | `memcached.sh` | memcached | 1.6.38 | `--enable-tls`, `SSL_TEST=1 prove -v t/ssl_*.t` |
 | `mariadb.sh` | MariaDB server + Connector/C | 11.4.5 / 3.4.5 | `mysql-test-run.pl main.ssl* main.openssl*`; `ctest` `tls` and `ssl` |
 | `pgbouncer.sh` | PgBouncer | 1.26.2 | `--with-openssl`; pytest TLS files with Debian `postgresql-17` and `python3-psycopg` |
+| `mosquitto.sh` | Mosquitto (broker, library and clients) | 2.1.4 | `WITH_TLS_PSK=yes`; the test files in `test/broker`, `test/lib` and `test/client` that use TLS or pre-shared keys |
 
 ## Checksums
 
@@ -38,6 +39,8 @@ All downloads are checked with SHA-256 before use.
   PgBouncer 1.26.2: these projects do not publish a checksum file for these
   tarballs; the SHA-256 is pinned in the script from the downloaded tarball
   and verified on every run.
+- Mosquitto 2.1.4: the SHA-256 is pinned in the script from the downloaded
+  tarball and verified on every run.
 
 ## Running
 
@@ -70,8 +73,8 @@ On OpenSSL 4, Redis and Valkey use Debian 13's `tcl-tls 1.8.0-2` and its
 tests need Tcl 8.6, and Ubuntu 26.10 has the TLS package only for Tcl 9. This
 part of the scripts is for arm64.
 
-Setting `WARN_DIAG=1` adds a separate `RUST_LOG=warn` diagnostic run (not
-part of the pass/fail results) and writes the reported unsupported functions
+Except in `mosquitto.sh`, setting `WARN_DIAG=1` adds a separate
+`RUST_LOG=warn` diagnostic run (not part of the pass/fail results) and writes the reported unsupported functions
 to `<name>-unsupported.txt`.
 
 Results are written under `$RESULT_DIR`:

@@ -1,7 +1,7 @@
 # Programs' own TLS tests
 
-These programs were built on arm64. Their own TLS tests ran with OpenSSL, and then with BlazeSSL. The runs took
-place on 30 December 2026. Each run checked which library was in use. The scripts are in
+These programs were built on arm64, except Mosquitto, which was built on x86-64. Their own TLS tests ran with
+OpenSSL, and then with BlazeSSL. The runs took place on 30 December 2026. Each run checked which library was in use. The scripts are in
 [ci/programs](https://github.com/kreatoo/BlazeSSL/blob/main/ci/programs).
 
 ## OpenSSL 3
@@ -17,6 +17,7 @@ Debian 13 with OpenSSL 3.5.10, `libssl.so.3`. The server and the test client bot
 | MariaDB Connector/C 3.4.5 | `tls` and `ssl` | 4 checks of `ssl` fail | the same 4 fail | `ece3d45` |
 | Redis 7.4.12 | `runtest --tls` | 3452 pass | 2 tests fail, 3453 checks pass | `f898336` |
 | Valkey 8.0.14 | `runtest --tls` | 4108 pass | 2 tests fail, 4123 checks pass | `f898336` |
+| Mosquitto 2.1.4 | the test files that use TLS or pre-shared keys | 42 pass | 42 pass | `8a62354` |
 
 ## OpenSSL 4
 
@@ -31,11 +32,13 @@ Ubuntu 26.10 with OpenSSL 4.0.3, `libssl.so.4`.
 | MariaDB Connector/C 3.4.5 | 4 checks of `ssl` fail | the same 4 fail | `ac6f9ff` |
 | Redis 7.4.12 | 3463 pass | 2 tests fail, 3456 checks pass | `ac6f9ff` |
 | Valkey 8.0.14 | 4127 pass | 2 tests fail, 4114 checks pass | `ac6f9ff` |
+| Mosquitto 2.1.4 | 42 pass | 42 pass | `8a62354` |
 
 - The failures with OpenSSL itself, in PostgreSQL and in MariaDB's `main.ssl_crl`, come from an error message
   that OpenSSL 4 changed. These tests expect the words of the old message.
 - The Tcl client of Redis and Valkey used Debian 13's OpenSSL 3, because the client does not exist for OpenSSL 4 and
   Tcl 8.6. Their servers used `libssl.so.4`.
+- Of the 42 Mosquitto files, 11 check only options and settings. Three connect with a pre-shared key.
 - MariaDB counts the variants of a test separately here. So its numbers differ from the numbers above.
 
 The numbers of checks for Redis and Valkey vary from run to run. A replication test cuts connections at random

@@ -65,6 +65,7 @@ Phase 2:
 - [x] `SSL_clear`, `SSL_get_fd` and other small functions
 - [x] TLS tests of PostgreSQL, Redis, Valkey, memcached, MariaDB and PgBouncer with OpenSSL 3 and 4. Three tests
   fail. They need cipher suites that rustls does not have. See [PROGRAMS](https://kreatoo.github.io/BlazeSSL/ssl/manual/programs/index.html).
+- [x] TLS tests of Mosquitto with OpenSSL 3 and 4, with pre-shared keys. All pass.
 - [x] Block padding of TLS 1.3 records, with `SSL_set_block_padding` and `SSL_set_block_padding_ex` and their
   context versions. BlazeSSL refuses the padding callbacks. See the compatibility chapter.
 
