@@ -34,13 +34,13 @@ Phases 0 and 1 are finished. Every row below is the output of `ci/test.sh` on x8
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 75 of 75 | 31 of 31 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 83 of 83 | 42 of 42 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 83 of 83 | 42 of 42 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 83 of 83 | 42 of 42 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 83 of 83 | 42 of 42 | nginx, haproxy, curl, openssl |
 
-Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. Eleven
-tests, in `tests/compare.rs`, are new. Python on Arch still uses OpenSSL 3.
+Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04 and 11 of 20 on Debian 13. The
+21 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -61,8 +61,9 @@ Phase 2:
 - [x] Client CA lists
 - [x] Key logging and export of keying material
 - [x] `SSL_clear`, `SSL_get_fd` and other small functions
-- [x] TLS tests of PostgreSQL, Redis, Valkey, memcached and MariaDB, see [PROGRAMS.md](PROGRAMS.md)
-- [ ] TLS tests of PgBouncer
+- [x] TLS tests of PostgreSQL, Redis, Valkey, memcached, MariaDB and PgBouncer with OpenSSL 3, see
+  [PROGRAMS.md](PROGRAMS.md)
+- [ ] The same with OpenSSL 4
 
 ## Filling the gaps in rustls
 

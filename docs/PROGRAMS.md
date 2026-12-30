@@ -6,11 +6,15 @@ These programs were built in Debian 13 on arm64, and their own TLS tests were ru
 | Program | What was run | Checks with OpenSSL | Checks with ours | Our commit |
 |---|---|---|---|---|
 | PostgreSQL 17.6 | `src/test/ssl` and `ssl_passphrase_callback` | 251 pass | 251 pass | `ece3d45` |
+| PgBouncer 1.26.2 | the pytest files that use TLS | 142 pass, 7 skipped | 142 pass, the same 7 skipped | `ece3d45` |
 | memcached 1.6.38 | the TLS tests | 34 pass | 34 pass | `ece3d45` |
 | MariaDB 11.4.5 | the SSL tests in `mysql-test` | 14 pass | 13 pass, 1 fails | `ece3d45` |
 | MariaDB Connector/C 3.4.5 | `tls` and `ssl` | 4 checks fail | the same 4 fail | `ece3d45` |
 | Redis 7.4.12 | `runtest --tls` | 3452 pass | 2 tests fail, 3453 checks pass | `f898336` |
 | Valkey 8.0.14 | `runtest --tls` | 4108 pass | 2 tests fail, 4123 checks pass | `f898336` |
+
+These results are for `libssl.so.3`. The scripts are in [ci/programs](../ci/programs). PostgreSQL's server, `psql` and Python's
+client were Debian's for PgBouncer, and used our library too.
 
 The numbers of checks for Redis and Valkey come from two ways of counting, so they do not compare exactly.
 
