@@ -103,6 +103,9 @@ change for us, because most types and functions that we use have changed. What i
   checked later, which `SSL_set_retry_verify` needs.
 - Fewer changes of our own in `vendor/rustls`.
 
+After the move, run every benchmark in [BENCHMARKS.md](BENCHMARKS.md) again on the same machine, against OpenSSL and the
+last version with 0.23. The aim is to receive at least as fast as OpenSSL.
+
 ## Before the first release
 
 - Look at the crypto engine again.
