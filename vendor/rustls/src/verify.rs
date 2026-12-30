@@ -270,6 +270,21 @@ pub struct SignatureVerificationInput<'a> {
     pub signature: &'a DigitallySignedStruct,
 }
 
+impl<'a> SignatureVerificationInput<'a> {
+    /// Construct the verification input for a custom verifier.
+    pub fn new(
+        message: &'a [u8],
+        signer: &'a SignerPublicKey<'a>,
+        signature: &'a DigitallySignedStruct,
+    ) -> Self {
+        Self {
+            message,
+            signer,
+            signature,
+        }
+    }
+}
+
 /// Public key used to verify a signature.
 ///
 /// Used as part of [`SignatureVerificationInput`].

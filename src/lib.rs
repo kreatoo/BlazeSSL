@@ -1450,16 +1450,22 @@ impl Ssl {
 
     /// The rustls crypto provider for a new client connection, with its configured groups.
     fn client_crypto_provider(&self) -> Arc<CryptoProvider> {
-        crypto_provider(self.get_groups(), self.enabled_suites())
+        let method_versions = self.ctx.get().method.client_versions;
+        crypto_provider(self.get_groups(), self.enabled_suites(method_versions))
     }
 
     /// Our cipher suites for the versions that are switched on. rustls uses the versions that it
     /// is given suites for.
-    fn enabled_suites(&self) -> Vec<rustls::SupportedCipherSuite> {
+    fn enabled_suites(
+        &self,
+        method_versions: &[&SupportedProtocolVersion],
+    ) -> Vec<rustls::SupportedCipherSuite> {
         let mut suites = self.cipher_suites();
         suites.retain(|suite| {
             let version = engine::suite_version(suite);
-            self.versions.satisfies(version) && !version_disabled(version, self.raw_options)
+            method_versions.iter().any(|v| v.version() == version)
+                && self.versions.satisfies(version)
+                && !version_disabled(version, self.raw_options)
         });
         suites
     }
@@ -1495,12 +1501,7 @@ impl Ssl {
             self.server_version(),
         );
         let method_versions = self.ctx.get().method.server_versions;
-        let mut suites = self.enabled_suites();
-        suites.retain(|suite| {
-            let version = engine::suite_version(suite);
-            method_versions.iter().any(|v| v.version() == version)
-        });
-        crypto_provider(groups, suites)
+        crypto_provider(groups, self.enabled_suites(method_versions))
     }
 
     /// Remember what the client offered, for `SSL_get_client_ciphers`. Suites that rustls does not

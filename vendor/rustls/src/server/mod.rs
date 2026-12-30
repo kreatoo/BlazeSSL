@@ -235,7 +235,8 @@ pub struct ServerSessionKey<'a> {
 }
 
 impl<'a> ServerSessionKey<'a> {
-    pub(crate) fn new(inner: &'a [u8]) -> Self {
+    /// Create a key from a session identifier.
+    pub fn new(inner: &'a [u8]) -> Self {
         Self { inner }
     }
 }

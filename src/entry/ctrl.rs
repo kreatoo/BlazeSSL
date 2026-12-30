@@ -6,8 +6,8 @@ use super::*;
 use crate::ctrl_support::{self, ParsedGroups};
 use crate::ticket::{TicketKeyCb, TICKET_KEYS_LEN};
 use crate::SSL_OP_CIPHER_SERVER_PREFERENCE;
-use rustls::crypto::SupportedKxGroup;
-use rustls::{NamedGroup, ProtocolVersion};
+use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
+use rustls::enums::ProtocolVersion;
 use std::ffi::CStr;
 
 // SSL_CTRL_* command numbers, from OpenSSL's ssl.h.

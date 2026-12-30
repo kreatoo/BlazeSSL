@@ -182,6 +182,11 @@ impl Tls13Session {
         }
     }
 
+    /// The maximum early data size for resumption with this ticket.
+    pub fn max_early_data_size(&self) -> u32 {
+        self.max_early_data_size
+    }
+
     /// Encode this ticket into `buf` for persistence.
     pub fn encode(&self, buf: &mut Vec<u8>) {
         self.suite
@@ -497,12 +502,6 @@ impl ClientAuthDetails {
         auth_context_tls13: Option<Vec<u8>>,
         compressor: Option<&'static dyn compress::CertCompressor>,
     ) -> Result<Self, Error> {
-        if resolver.has_failed() {
-            return Err(Error::Other(OtherError::new(std::io::Error::other(
-                "client certificate resolver failed",
-            ))));
-        }
-
         let server_hello = CredentialRequest {
             negotiated_type,
             root_hint_subjects: root_hint_subjects.unwrap_or_default(),
@@ -520,6 +519,12 @@ impl ClientAuthDetails {
                 auth_context_tls13,
                 compressor,
             });
+        }
+
+        if resolver.has_failed() {
+            return Err(Error::Other(OtherError::new(std::io::Error::other(
+                "client certificate resolver failed",
+            ))));
         }
 
         debug!("Client auth requested but no cert/sigscheme available");

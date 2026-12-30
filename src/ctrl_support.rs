@@ -33,17 +33,17 @@ use core::ffi::CStr;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use rustls::crypto::SupportedKxGroup;
-use rustls::{NamedGroup, SignatureScheme};
+use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
+use rustls::crypto::SignatureScheme;
 
 use crate::callbacks::SslCallbackContext;
 use crate::engine;
 use crate::error::Error;
 
 /// Signatures by RSA keys that are limited to PSS, which rustls has no names for.
-pub const RSA_PSS_PSS_SHA256: SignatureScheme = SignatureScheme::Unknown(0x0809);
-pub const RSA_PSS_PSS_SHA384: SignatureScheme = SignatureScheme::Unknown(0x080a);
-pub const RSA_PSS_PSS_SHA512: SignatureScheme = SignatureScheme::Unknown(0x080b);
+pub const RSA_PSS_PSS_SHA256: SignatureScheme = SignatureScheme(0x0809);
+pub const RSA_PSS_PSS_SHA384: SignatureScheme = SignatureScheme(0x080a);
+pub const RSA_PSS_PSS_SHA512: SignatureScheme = SignatureScheme(0x080b);
 
 pub fn is_rsa_pss_pss(scheme: SignatureScheme) -> bool {
     matches!(

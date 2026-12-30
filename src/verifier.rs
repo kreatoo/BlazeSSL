@@ -8,21 +8,24 @@ use core::ffi::{c_int, c_void};
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
+use std::hash::Hasher;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use openssl_sys::{
     ERR_clear_error, X509_STORE_CTX_free, X509_STORE_CTX_get_error, X509_STORE_CTX_new,
     X509_verify_cert, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM, X509_V_OK,
 };
-use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{
-        verify_tls12_signature_with_raw_key, verify_tls13_signature_with_raw_key, CryptoProvider,
-    },
-    pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
-    server::danger::{ClientCertVerified, ClientCertVerifier},
-    CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
+use rustls::client::danger::{
+    HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
 };
+use rustls::crypto::{
+    verify_tls12_signature_with_raw_key, verify_tls13_signature,
+    CryptoProvider, Identity, SignatureScheme, VerifiedIdentity,
+};
+use rustls::error::CertificateError;
+use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
+use rustls::server::danger::{ClientIdentity, ClientVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignerPublicKey};
 
 use crate::ctrl_support::{
     is_rsa_pss_pss, StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
@@ -323,9 +326,9 @@ impl Verifier {
 
     fn check_tls12_signature(
         &self,
-        message: &[u8],
-        dss: &DigitallySignedStruct,
+        input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, Error> {
+        let dss = input.signature;
         if !self.scheme_allowed(dss.scheme) {
             return Err(Error::General(
                 "peer used a signature algorithm we did not offer".to_string(),
@@ -333,10 +336,11 @@ impl Verifier {
         }
         self.state.set_sig_scheme(dss.scheme);
         if is_rsa_pss_pss(dss.scheme) {
-            return self.check_rsa_pss_pss(message, dss);
+            return self.check_rsa_pss_pss(input.message, dss);
         }
+        // libcrypto's SPKI, so that webpki does not reject X.509 v1 certificates.
         verify_tls12_signature_with_raw_key(
-            message,
+            input.message,
             &self.state.peer_key.lock().unwrap(),
             dss,
             &self.provider.signature_verification_algorithms,
@@ -345,9 +349,9 @@ impl Verifier {
 
     fn check_tls13_signature(
         &self,
-        message: &[u8],
-        dss: &DigitallySignedStruct,
+        input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, Error> {
+        let dss = input.signature;
         if !self.scheme_allowed(dss.scheme) {
             return Err(Error::General(
                 "peer used a signature algorithm we did not offer".to_string(),
@@ -355,14 +359,12 @@ impl Verifier {
         }
         self.state.set_sig_scheme(dss.scheme);
         if is_rsa_pss_pss(dss.scheme) {
-            return self.check_rsa_pss_pss(message, dss);
+            return self.check_rsa_pss_pss(input.message, dss);
         }
-        verify_tls13_signature_with_raw_key(
-            message,
-            &self.state.peer_key.lock().unwrap(),
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        // `verify_tls13_signature` accepts a raw SPKI, so webpki need not parse the cert.
+        let signer = SignerPublicKey::RawPublicKey(&self.state.peer_key.lock().unwrap());
+        let raw = SignatureVerificationInput::new(input.message, &signer, dss);
+        verify_tls13_signature(&raw, &self.provider.signature_verification_algorithms)
     }
 
     /// Check a signature by an RSA-PSS key, which rustls cannot do.
@@ -425,23 +427,26 @@ impl Verifier {
     }
 }
 
-impl ServerCertVerifier for Verifier {
-    fn verify_server_cert(
+fn x509_parts<'a, 'b>(identity: &'b Identity<'a>) -> Result<(&'b CertificateDer<'a>, &'b [CertificateDer<'a>]), Error> {
+    match identity {
+        Identity::X509(cert) => Ok((&cert.end_entity, &cert.intermediates)),
+        // `Identity` is non-exhaustive; 0.24 has only X509 and RawPublicKey.
+        _ => Err(Error::InvalidCertificate(CertificateError::BadEncoding)),
+    }
+}
+
+impl ServerVerifier for Verifier {
+    fn verify_identity<'a>(
         &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        // OpenSSL does not connect the SNI name with the name to verify.
-        _sni_server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        // libcrypto uses the current time, or the one set in the parameters.
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
+        identity: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
+        let (end_entity, intermediates) = x509_parts(identity.identity)?;
         let accepted = self.check(end_entity, intermediates)?;
 
         if accepted || !self.policy.mode.client_must_verify_server() {
             if let Some(status) = self.policy.status {
                 self.report_peer(end_entity, intermediates, true);
-                match status.check(ocsp_response) {
+                match status.check(identity.ocsp_response) {
                     0 => {
                         return Err(Error::InvalidCertificate(
                             CertificateError::InvalidOcspResponse,
@@ -455,7 +460,8 @@ impl ServerCertVerifier for Verifier {
             }
             // As OpenSSL does. The result stays available from `SSL_get_verify_result`.
             unsafe { ERR_clear_error() };
-            Ok(ServerCertVerified::assertion())
+            // OpenSSL sets no expiry on a session from the certificate's validity.
+            Ok(VerifiedIdentity::assertion(identity.identity.clone(), None))
         } else {
             Err(self.rejection())
         }
@@ -463,28 +469,32 @@ impl ServerCertVerifier for Verifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        _cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls12_signature(message, dss)
+        self.check_tls12_signature(input)
     }
 
     fn verify_tls13_signature(
         &self,
-        message: &[u8],
-        _cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls13_signature(message, dss)
+        self.check_tls13_signature(input)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.verify_schemes()
     }
+
+    // `client_session::CurrentVerifier` stands in front of this one.
+    fn hash_config(&self, _: &mut dyn Hasher) {}
+
+    fn request_ocsp_response(&self) -> bool {
+        // 0.23 always sent status_request in the ClientHello.
+        true
+    }
 }
 
-impl ClientCertVerifier for Verifier {
+impl ClientVerifier for Verifier {
     fn offer_client_auth(&self) -> bool {
         self.policy.mode.server_must_attempt_client_auth()
     }
@@ -493,46 +503,41 @@ impl ClientCertVerifier for Verifier {
         self.policy.mode.server_must_verify_client()
     }
 
-    fn verify_client_cert(
+    fn verify_identity<'a>(
         &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
-    ) -> Result<ClientCertVerified, Error> {
+        identity: &ClientIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
+        let (end_entity, intermediates) = x509_parts(identity.identity)?;
         // A client may send no certificate if the mode allows it, but one it does send has to be
         // acceptable.
         match self.check(end_entity, intermediates)? {
-            true => Ok(ClientCertVerified::assertion()),
+            true => Ok(VerifiedIdentity::assertion(identity.identity.clone(), None)),
             false => Err(self.rejection()),
         }
     }
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        _cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls12_signature(message, dss)
+        self.check_tls12_signature(input)
     }
 
     fn verify_tls13_signature(
         &self,
-        message: &[u8],
-        _cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        input: &SignatureVerificationInput<'_>,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.check_tls13_signature(message, dss)
+        self.check_tls13_signature(input)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.verify_schemes()
     }
 
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+    fn root_hint_subjects(&self) -> Arc<[DistinguishedName]> {
         // The names from the configured CA lists, as OpenSSL's `get_ca_names`
         // chooses them.  They are never taken from the trust store.
-        &self.policy.root_hint_subjects
+        Arc::from(self.policy.root_hint_subjects.clone())
     }
 }
 

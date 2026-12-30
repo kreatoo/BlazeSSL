@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::os::raw::{c_int, c_uint};
 use std::sync::Arc;
 
-use rustls::ProtocolVersion;
+use rustls::enums::ProtocolVersion;
 
 use crate::entry::ciphers;
 use crate::error::{Error, BAD_VALUE, UNKNOWN_CMD_NAME};

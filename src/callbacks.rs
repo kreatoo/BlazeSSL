@@ -4,7 +4,7 @@ use core::{ptr, slice};
 use std::sync::Arc;
 
 use openssl_sys::{SSL_TLSEXT_ERR_ALERT_WARNING, SSL_TLSEXT_ERR_NOACK, SSL_TLSEXT_ERR_OK};
-use rustls::AlertDescription;
+use rustls::error::AlertDescription;
 
 use crate::connection::Want;
 use crate::entry::{
@@ -167,7 +167,7 @@ impl ServerNameCallbackConfig {
 
         let ssl = SslCallbackContext::ssl_ptr();
 
-        let unrecognised_name = u8::from(AlertDescription::UnrecognisedName) as c_int;
+        let unrecognised_name = u8::from(AlertDescription::UnrecognizedName) as c_int;
         let mut alert = unrecognised_name;
         let result = unsafe { callback(ssl, &mut alert as *mut c_int, self.context) };
 

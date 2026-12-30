@@ -11,7 +11,7 @@
 use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use core::{fmt, ptr};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openssl_sys::{
     CRYPTO_memcmp, EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_get_iv_length, EVP_CIPHER_CTX_new,
@@ -20,7 +20,7 @@ use openssl_sys::{
     EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_free, EVP_MAC_update, EVP_aes_256_cbc,
     EVP_sha256, RAND_bytes, EVP_CIPHER_CTX, EVP_MAC_CTX, EVP_MD, HMAC_CTX,
 };
-use rustls::server::ProducesTickets;
+use rustls::crypto::TicketProducer;
 
 use crate::cache::{SingleServerCache, TimeBase};
 use crate::callbacks::SslCallbackContext;
@@ -196,13 +196,9 @@ impl fmt::Debug for OpenSslTicketer {
 unsafe impl Send for OpenSslTicketer {}
 unsafe impl Sync for OpenSslTicketer {}
 
-impl ProducesTickets for OpenSslTicketer {
-    fn enabled(&self) -> bool {
-        self.keys_and_callbacks().is_some()
-    }
-
-    fn lifetime(&self) -> u32 {
-        self.timeout.min(MAX_LIFETIME) as u32
+impl TicketProducer for OpenSslTicketer {
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(self.timeout.min(MAX_LIFETIME))
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {

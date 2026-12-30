@@ -3,9 +3,10 @@ use core::{mem, ptr};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::SystemTime;
 
-use rustls::server::StoresServerSessions;
+use rustls::server::{ServerSessionKey, StoresServerSessions};
 
 use crate::entry::{SSL_CTX_new_session_cb, SSL_CTX_sess_get_cb, SSL_CTX_sess_remove_cb, SSL_CTX};
 use crate::not_thread_safe::Shared;
@@ -729,14 +730,14 @@ impl SingleServerCache {
 }
 
 impl StoresServerSessions for SingleServerCache {
-    fn put(&self, id: Vec<u8>, value: Vec<u8>) -> bool {
+    fn put(&self, id: ServerSessionKey<'_>, value: Vec<u8>) -> bool {
         if !self.is_enabled() || !self.may_resume() || self.lacks_context() {
             return false;
         }
 
         let sess = self
             .parent
-            .build_new_session(id, value, self.settings.context.clone());
+            .build_new_session(id.as_ref().to_vec(), value, self.settings.context.clone());
         let is_tls12 = {
             let mut inner = sess.get_mut();
             inner.extra.verify_result = self.settings.verify_state.result();
@@ -752,7 +753,8 @@ impl StoresServerSessions for SingleServerCache {
         self.keep(sess)
     }
 
-    fn get(&self, id: &[u8]) -> Option<Vec<u8>> {
+    fn get(&self, id: ServerSessionKey<'_>) -> Option<Vec<u8>> {
+        let id = id.as_ref();
         if !self.is_enabled() {
             return None;
         }
@@ -771,7 +773,8 @@ impl StoresServerSessions for SingleServerCache {
         None
     }
 
-    fn take(&self, id: &[u8]) -> Option<Vec<u8>> {
+    fn take(&self, id: ServerSessionKey<'_>) -> Option<Vec<u8>> {
+        let id = id.as_ref();
         if !self.is_enabled() {
             return None;
         }
@@ -791,6 +794,11 @@ impl StoresServerSessions for SingleServerCache {
         let value = self.offer(sess.clone())?;
         self.parent.invoke_remove_callback(sess);
         Some(value)
+    }
+
+    fn lifetime(&self) -> Duration {
+        // 0.24 advertises this for stateful TLS 1.3 tickets; RFC 9846 caps it at 7 days.
+        Duration::from_secs(self.parent.get_timeout().min(7 * 24 * 60 * 60))
     }
 
     fn can_cache(&self) -> bool {
@@ -953,16 +961,16 @@ mod tests {
     #[cfg(not(miri))]
     fn a_session_that_was_only_looked_at_is_not_the_connections() {
         let caches = SessionCaches::with_size(5);
-        assert!(connection(&caches).put(vec![1], vec![]));
+        assert!(connection(&caches).put(ServerSessionKey::new(&[1]), vec![]));
 
         // rustls looks a session up, and then makes a full handshake after all.
         let second = connection(&caches);
-        assert!(second.get(&[1]).is_some());
+        assert!(second.get(ServerSessionKey::new(&[1])).is_some());
         second.not_resumed();
         assert!(second.session(false).is_none());
         assert_eq!(second.session(true).unwrap().get().id, [1]);
 
-        assert!(second.put(vec![2], vec![]));
+        assert!(second.put(ServerSessionKey::new(&[2]), vec![]));
         assert_eq!(second.session(false).unwrap().get().id, [2]);
     }
 
