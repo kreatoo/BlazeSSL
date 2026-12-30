@@ -91,6 +91,27 @@ rustls on its own needs about 530 ns for 1 KiB with AES-256 when it is given a h
 records it is about 10% slower than OpenSSL by itself, because it copies the data once more. Its unbuffered API does
 not, and is as fast as OpenSSL there.
 
+## New processes
+
+A program that makes one short connection, such as `curl` or `psql`, also pays for what a process does once. This is the
+whole time of a process that makes a client and a server context and connects them three times in memory, with TLS 1.3 and
+an ECDSA certificate. Medians of three rounds of 100 processes, on the same machine.
+
+| | Time per process |
+|---|---:|
+| OpenSSL 3.5 | 7.9 ms |
+| Ours, with AWS-LC's defaults | 38.1 ms |
+| Ours | 7.2 ms |
+
+By default, AWS-LC seeds its random numbers from small differences in how long the CPU takes (jitter entropy), which costs
+30 ms before the first connection. `.cargo/config.toml` turns that off when AWS-LC is built. The seed then comes from the
+operating system, combined with the CPU's random number instruction if it has one. OpenSSL uses the operating system by
+default too.
+
+Handshakes are faster as well, because AWS-LC no longer runs that slow CPU instruction for every request, only for a new
+seed. With TLS 1.3 and ECDSA, a server makes 5536 full handshakes a second instead of 4588, and a client 1832 instead of
+1570. OpenSSL made 2997 and 1664 in an earlier run on the same machine.
+
 ## Engines
 
 The same machine and program, OpenSSL 3.5, with our library built once for each engine. TLS 1.3 with AES-256-GCM,

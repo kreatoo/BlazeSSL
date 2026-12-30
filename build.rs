@@ -13,6 +13,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DEP_OPENSSL_VERSION_NUMBER");
     println!("cargo:rerun-if-changed=build.rs");
 
+    // `.cargo/config.toml` sets this, but cargo only reads that file when it runs in this directory.
+    println!("cargo:rerun-if-env-changed=AWS_LC_SYS_NO_JITTER_ENTROPY");
+    if env::var("AWS_LC_SYS_NO_JITTER_ENTROPY").as_deref() != Ok("1") {
+        println!(
+            "cargo:warning=set AWS_LC_SYS_NO_JITTER_ENTROPY=1, or each new process loses 30 ms"
+        );
+    }
+
     let num_files = [
         manifest_dir.join("abi/openssl-3.num"),
         manifest_dir.join("abi/openssl-4.num"),

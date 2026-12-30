@@ -1,0 +1,4 @@
+[env]
+# AWS-LC would seed its random numbers from CPU timing, which takes 30 ms in every new process.
+# Without that it asks the operating system, as OpenSSL does. See docs/BENCHMARKS.md.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
