@@ -60,7 +60,10 @@ static void calls(const struct call *list, size_t count) {
   verify(ssl);
 }
 
+// clang-format versions disagree about the spaces here
+// clang-format off
 #define CALL(function, name) {#function, SSL_##function, name}
+// clang-format on
 #define CALLS(...)                                                             \
   do {                                                                         \
     static const struct call list[] = {__VA_ARGS__};                           \
