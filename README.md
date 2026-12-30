@@ -10,6 +10,7 @@ BlazeSSL is a modified fork of
 [rustls-openssl-compat](https://github.com/rustls/rustls-openssl-compat) by the rustls project.
 
 - [Plan](docs/PLAN.md): targets, phases, design rules, and what will not work
+- [Programs' own TLS tests](docs/PROGRAMS.md): PostgreSQL, Redis, Valkey, memcached and MariaDB
 - [Research](docs/research): the OpenSSL binary contract, rustls feature gaps, and which functions real programs use
 - [Function matrix](MATRIX.md)
 

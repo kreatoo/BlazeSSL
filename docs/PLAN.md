@@ -61,7 +61,8 @@ Phase 2:
 - [x] Client CA lists
 - [x] Key logging and export of keying material
 - [x] `SSL_clear`, `SSL_get_fd` and other small functions
-- [ ] TLS tests of PostgreSQL, Redis, Valkey, memcached and MariaDB
+- [x] TLS tests of PostgreSQL, Redis, Valkey, memcached and MariaDB, see [PROGRAMS.md](PROGRAMS.md)
+- [ ] TLS tests of PgBouncer
 
 ## Filling the gaps in rustls
 
