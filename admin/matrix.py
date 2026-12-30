@@ -42,7 +42,7 @@ num3 = read_num("openssl-3.num")
 num4 = read_num("openssl-4.num")
 items = {}
 for name in sorted(set(num3) | set(num4)):
-    items[name] = num4.get(name, num3.get(name, set()))
+    items[name] = num3.get(name, set()) | num4.get(name, set())
 libs = {}
 for name in items:
     libs[name] = ", ".join(
@@ -416,6 +416,9 @@ FOOTNOTES = """
 [^deprecatedin_1_1_0]: deprecated in openssl 1.1.0
 [^deprecatedin_3_0]: deprecated in openssl 3.0
 [^deprecatedin_3_4]: deprecated in openssl 3.4
+[^deprecatedin_4_0]: deprecated in openssl 4.0
+[^deprecatedin_4_1]: deprecated in openssl 4.1
+[^ech]: encrypted client hello (ECH)
 [^stdio]: depends on C stdio `FILE*`
 [^ct]: certificate transparency-specific (NYI in rustls)
 [^nextprotoneg]: next protocol negotiation (NPN) feature -- non-standard precursor to ALPN
@@ -444,7 +447,7 @@ def table():
     for i in sorted(items.keys()):
         lines.append(
             "| "
-            + symbol(i)
+            + " ".join(filter(None, [symbol(i), flags(items[i])]))
             + " | "
             + libs[i]
             + " | "
@@ -461,9 +464,14 @@ def table():
 
 
 def body():
+    rows = table()
+    used = set(re.findall(r"\[\^([a-z0-9_]+)\]", rows))
+    notes = dict(re.findall(r"^\[\^([a-z0-9_]+)\]: (.*)$", FOOTNOTES, re.M))
+    missing = used - set(notes)
+    assert not missing, "no footnote text for %s" % sorted(missing)
     # A blank line between the definitions keeps each one a separate paragraph.
-    footnotes = FOOTNOTES.replace("\n[^", "\n\n[^")
-    return INTRO + "\n" + table() + footnotes + "\n"
+    footnotes = "".join("\n[^%s]: %s\n" % (n, t) for n, t in notes.items() if n in used)
+    return INTRO + "\n" + rows + footnotes
 
 
 if __name__ == "__main__":
