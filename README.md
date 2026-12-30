@@ -1,4 +1,9 @@
-# BlazeSSL
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/BlazeSSL-dark.svg">
+    <img alt="BlazeSSL" src="assets/BlazeSSL.svg" width="432">
+  </picture>
+</h1>
 
 BlazeSSL builds drop-in replacements for OpenSSL's `libssl.so.3` and `libssl.so.4`, so programs that are
 already compiled against OpenSSL can use [rustls](https://github.com/rustls/rustls) without being rebuilt.
