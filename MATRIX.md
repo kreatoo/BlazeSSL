@@ -64,8 +64,8 @@
 | `SSL_CONF_cmd_value_type`  |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_CTX_SRP_CTX_free` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_SRP_CTX_init` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_add1_to_CA_list`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_add_client_CA`  | :white_check_mark: |  |  | :exclamation: [^stub] |
+| `SSL_CTX_add1_to_CA_list`  |  |  |  | :white_check_mark: |
+| `SSL_CTX_add_client_CA`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_CTX_add_client_custom_ext`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_add_custom_ext`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_add_server_custom_ext`  |  |  | :white_check_mark: | :white_check_mark: |
@@ -85,7 +85,7 @@
 | `SSL_CTX_flush_sessions` [^deprecatedin_3_4] |  |  |  | :white_check_mark: |
 | `SSL_CTX_flush_sessions_ex`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_free`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_get0_CA_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_get0_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get0_certificate`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get0_client_cert_type`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get0_ctlog_store` [^ct] |  |  |  | :exclamation: [^stub] |
@@ -96,7 +96,7 @@
 | `SSL_CTX_get1_compressed_cert`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get_cert_store`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_get_ciphers`  |  |  |  | :white_check_mark: |
-| `SSL_CTX_get_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_CTX_get_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_get_client_cert_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get_default_passwd_cb`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_default_passwd_cb_userdata`  |  |  |  | :white_check_mark: |
@@ -132,7 +132,7 @@
 | `SSL_CTX_sess_set_new_cb`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_sess_set_remove_cb`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_sessions`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_set0_CA_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_set0_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set0_ctlog_store` [^ct] |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set0_security_ex_data`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set0_tmp_dh_pkey`  |  |  | :white_check_mark: | :white_check_mark: |
@@ -154,7 +154,7 @@
 | `SSL_CTX_set_cert_verify_callback`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_cipher_list`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_ciphersuites`  | :white_check_mark: |  | :white_check_mark: | :white_check_mark: |
-| `SSL_CTX_set_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_CTX_set_client_CA_list`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_client_cert_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_client_cert_engine` [^engine] |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_set_client_hello_cb`  |  |  | :white_check_mark: | :white_check_mark: |
@@ -278,13 +278,13 @@
 | `SSL_accept_connection`  |  |  |  | :exclamation: [^stub] |
 | `SSL_accept_stream`  |  |  |  | :exclamation: [^stub] |
 | `SSL_add1_host`  |  |  |  | :exclamation: [^stub] |
-| `SSL_add1_to_CA_list`  |  |  |  | :exclamation: [^stub] |
-| `SSL_add_client_CA`  |  |  |  | :exclamation: [^stub] |
-| `SSL_add_dir_cert_subjects_to_stack`  |  |  |  | :exclamation: [^stub] |
+| `SSL_add1_to_CA_list`  |  |  |  | :white_check_mark: |
+| `SSL_add_client_CA`  |  |  |  | :white_check_mark: |
+| `SSL_add_dir_cert_subjects_to_stack`  |  |  |  | :white_check_mark: |
 | `SSL_add_expected_rpk`  |  |  |  | :exclamation: [^stub] |
-| `SSL_add_file_cert_subjects_to_stack`  |  |  |  | :exclamation: [^stub] |
+| `SSL_add_file_cert_subjects_to_stack`  |  |  |  | :white_check_mark: |
 | `SSL_add_ssl_module`  |  |  |  | :exclamation: [^stub] |
-| `SSL_add_store_cert_subjects_to_stack`  |  |  |  | :exclamation: [^stub] |
+| `SSL_add_store_cert_subjects_to_stack`  |  |  |  | :white_check_mark: |
 | `SSL_alert_desc_string`  |  |  |  | :white_check_mark: |
 | `SSL_alert_desc_string_long`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_alert_type_string`  |  |  |  | :white_check_mark: |
@@ -319,14 +319,14 @@
 | `SSL_dane_tlsa_add`  |  |  |  | :exclamation: [^stub] |
 | `SSL_do_handshake`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_dup`  |  |  |  | :exclamation: [^stub] |
-| `SSL_dup_CA_list`  |  |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_dup_CA_list`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_enable_ct` [^ct] |  |  |  | :exclamation: [^stub] |
 | `SSL_export_keying_material`  |  |  |  | :white_check_mark: |
 | `SSL_export_keying_material_early`  |  |  |  | :exclamation: [^stub] |
 | `SSL_extension_supported`  |  |  |  | :exclamation: [^stub] |
 | `SSL_free`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_free_buffers`  |  |  |  | :exclamation: [^stub] |
-| `SSL_get0_CA_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get0_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_get0_alpn_selected`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get0_client_cert_type`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_connection`  |  |  |  | :exclamation: [^stub] |
@@ -338,7 +338,7 @@
 | `SSL_get0_listener`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_next_proto_negotiated` [^nextprotoneg] |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get0_param`  |  |  |  | :white_check_mark: |
-| `SSL_get0_peer_CA_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get0_peer_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_get0_peer_certificate`  |  |  |  | :white_check_mark: |
 | `SSL_get0_peer_rpk`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_peer_scts` [^ct] |  |  |  | :exclamation: [^stub] |
@@ -361,7 +361,7 @@
 | `SSL_get_changed_async_fds`  |  |  | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_get_cipher_list`  |  |  |  | :white_check_mark: |
 | `SSL_get_ciphers`  |  |  |  | :white_check_mark: |
-| `SSL_get_client_CA_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_client_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_get_client_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_get_client_random`  |  |  | :white_check_mark: | :exclamation: [^stub] |
 | `SSL_get_conn_close_info`  |  |  |  | :exclamation: [^stub] |
@@ -453,8 +453,8 @@
 | `SSL_is_tls`  |  |  |  | :white_check_mark: |
 | `SSL_key_update`  |  |  |  | :exclamation: [^stub] |
 | `SSL_listen`  |  |  |  | :exclamation: [^stub] |
-| `SSL_load_client_CA_file`  |  | :white_check_mark: |  | :exclamation: [^stub] |
-| `SSL_load_client_CA_file_ex`  |  |  |  | :exclamation: [^stub] |
+| `SSL_load_client_CA_file`  |  | :white_check_mark: |  | :white_check_mark: |
+| `SSL_load_client_CA_file_ex`  |  |  |  | :white_check_mark: |
 | `SSL_net_read_desired`  |  |  |  | :exclamation: [^stub] |
 | `SSL_net_write_desired`  |  |  |  | :exclamation: [^stub] |
 | `SSL_new`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
@@ -479,7 +479,7 @@
 | `SSL_select_next_proto`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_sendfile`  |  | :white_check_mark: |  | :exclamation: [^stub] |
 | `SSL_session_reused`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_set0_CA_list`  |  |  |  | :exclamation: [^stub] |
+| `SSL_set0_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_set0_rbio`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_set0_security_ex_data`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set0_tmp_dh_pkey`  |  |  |  | :white_check_mark: |
@@ -504,7 +504,7 @@
 | `SSL_set_cert_cb`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_cipher_list`  |  |  |  | :white_check_mark: |
 | `SSL_set_ciphersuites`  |  |  |  | :white_check_mark: |
-| `SSL_set_client_CA_list`  |  |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_set_client_CA_list`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_set_connect_state`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_set_ct_validation_callback` [^ct] |  |  |  | :exclamation: [^stub] |
 | `SSL_set_debug` [^deprecatedin_1_1_0] |  |  |  | :exclamation: [^stub] |

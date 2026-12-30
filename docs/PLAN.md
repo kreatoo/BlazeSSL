@@ -58,7 +58,7 @@ Phase 1:
 Phase 2:
 
 - [x] Password callbacks, and certificates and keys from files
-- [ ] Client CA lists
+- [x] Client CA lists
 - [x] Key logging and export of keying material
 - [x] `SSL_clear`, `SSL_get_fd` and other small functions
 - [ ] TLS tests of PostgreSQL, Redis, Valkey, memcached and MariaDB
@@ -160,6 +160,8 @@ Smaller differences in other functions:
 - `SSL_state_string` knows only the first state of a handshake, its end, and errors.
 - Parameters for finite-field Diffie-Hellman are accepted without effect, because there are no such cipher suites.
 - `SSL_get_client_random` and `SSL_get_server_random` are refused.
+- A TLS 1.3 client never sends the names set with `SSL_set0_CA_list`. With `SSL_CERT_FLAG_TLS_STRICT`, a client does not
+  check its certificate against the names from the server.
 
 Smaller differences with `SSL_set_quic_tls_cbs`:
 

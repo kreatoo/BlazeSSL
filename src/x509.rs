@@ -1,10 +1,10 @@
-use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_void, CStr};
 use core::{ptr, slice};
 
 use openssl_sys::{
-    d2i_X509, i2d_X509, stack_st_X509, OPENSSL_free, OPENSSL_sk_new_null, OPENSSL_sk_num,
-    OPENSSL_sk_push, OPENSSL_sk_value, X509_STORE_free, X509_STORE_new, X509_free, EVP_PKEY,
-    OPENSSL_STACK, X509, X509_STORE, X509_VERIFY_PARAM,
+    d2i_X509, i2d_X509, stack_st_X509, stack_st_X509_NAME, OPENSSL_free, OPENSSL_sk_new_null,
+    OPENSSL_sk_num, OPENSSL_sk_push, OPENSSL_sk_value, X509_STORE_free, X509_STORE_new, X509_free,
+    EVP_PKEY, OPENSSL_STACK, X509, X509_STORE, X509_VERIFY_PARAM,
 };
 use rustls::pki_types::CertificateDer;
 
@@ -143,9 +143,214 @@ impl Clone for OwnedX509Stack {
 impl Drop for OwnedX509Stack {
     fn drop(&mut self) {
         unsafe {
-            OPENSSL_sk_pop_free(self.raw as *mut OPENSSL_STACK, Some(X509_free));
+            OPENSSL_sk_pop_free(self.raw as *mut OPENSSL_STACK, Some(free_x509_ptr));
         }
     }
+}
+
+/// An X.509 distinguished name, owned by the stack or wrapper below.
+#[allow(non_camel_case_types)]
+pub enum X509_NAME {}
+
+/// Safe, owning wrapper around an OpenSSL `STACK_OF(X509_NAME)` object.
+///
+/// The items are owned by the stack.  A null underlying stack is possible only
+/// if allocation failed; an `OwnedX509NameStack` normally comes from `empty`,
+/// `new` or `new_dup`.
+#[derive(Debug)]
+pub struct OwnedX509NameStack {
+    raw: *mut stack_st_X509_NAME,
+}
+
+impl OwnedX509NameStack {
+    /// Make an empty stack.
+    pub fn empty() -> Self {
+        Self {
+            raw: unsafe { OPENSSL_sk_new_null() as *mut stack_st_X509_NAME },
+        }
+    }
+
+    /// Make an empty stack whose comparator compares names with `X509_NAME_cmp`,
+    /// as the stack of names received from a peer does in OpenSSL.
+    pub(crate) fn empty_with_name_cmp() -> Self {
+        Self {
+            raw: unsafe { OPENSSL_sk_new(Some(x509_name_slot_cmp)) as *mut stack_st_X509_NAME },
+        }
+    }
+
+    /// Make one by adopting ownership of an existing pointer.
+    pub fn new(raw: *mut stack_st_X509_NAME) -> Self {
+        Self { raw }
+    }
+
+    /// Duplicate a stack of names, as `SSL_dup_CA_list` does.
+    ///
+    /// A null input gives an empty stack.  Returns `None` if a name could not
+    /// be duplicated or added.
+    pub fn new_dup(other: *const stack_st_X509_NAME) -> Option<Self> {
+        let ret = Self::empty();
+        if ret.raw.is_null() {
+            return None;
+        }
+        let len = match unsafe { OPENSSL_sk_num(other as *const OPENSSL_STACK) } {
+            -1 => 0,
+            x => x as usize,
+        };
+        for index in 0..len {
+            let item = unsafe {
+                OPENSSL_sk_value(other as *const OPENSSL_STACK, index as c_int) as *const X509_NAME
+            };
+            let dup = unsafe { X509_NAME_dup(item) };
+            if dup.is_null() {
+                return None;
+            }
+            if unsafe { OPENSSL_sk_push(ret.raw as *mut OPENSSL_STACK, dup as *const c_void) } <= 0
+            {
+                unsafe { X509_NAME_free(dup) };
+                return None;
+            }
+        }
+        Some(ret)
+    }
+
+    /// Leak our pointer to the caller, giving up ownership.
+    pub fn into_raw(self) -> *mut stack_st_X509_NAME {
+        let raw = self.raw;
+        core::mem::forget(self);
+        raw
+    }
+
+    /// Leaks our pointer to the caller without giving up ownership.
+    pub fn pointer(&self) -> *mut stack_st_X509_NAME {
+        self.raw
+    }
+
+    pub fn len(&self) -> usize {
+        match unsafe { OPENSSL_sk_num(self.raw as *const OPENSSL_STACK) } {
+            -1 => 0,
+            x => x as usize,
+        }
+    }
+
+    /// Plain, borrowed pointer to the item at `index`.
+    pub fn item(&self, index: usize) -> *const X509_NAME {
+        unsafe {
+            OPENSSL_sk_value(self.raw as *const OPENSSL_STACK, index as c_int) as *const X509_NAME
+        }
+    }
+
+    /// Add an owned name to the end of the stack.
+    ///
+    /// On failure the name is freed and false is returned.
+    pub fn push(&mut self, name: OwnedX509Name) -> bool {
+        let raw = name.into_raw();
+        if unsafe { OPENSSL_sk_push(self.raw as *mut OPENSSL_STACK, raw as *const c_void) } > 0 {
+            true
+        } else {
+            unsafe { X509_NAME_free(raw) };
+            false
+        }
+    }
+
+    /// DER encodings of each name in the stack.
+    pub fn ders(&self) -> Vec<Vec<u8>> {
+        (0..self.len())
+            .filter_map(|i| x509_name_der(self.item(i)))
+            .collect()
+    }
+}
+
+impl Drop for OwnedX509NameStack {
+    fn drop(&mut self) {
+        unsafe {
+            OPENSSL_sk_pop_free(self.raw as *mut OPENSSL_STACK, Some(free_x509_name_ptr));
+        }
+    }
+}
+
+/// Safe, owning wrapper around an OpenSSL `X509_NAME`.
+#[derive(Debug)]
+pub struct OwnedX509Name {
+    raw: *mut X509_NAME,
+}
+
+impl OwnedX509Name {
+    /// Adopt an existing reference.
+    pub(crate) fn new(raw: *mut X509_NAME) -> Self {
+        Self { raw }
+    }
+
+    /// Duplicate the subject name of a certificate.
+    pub(crate) fn from_subject(cert: *const X509) -> Option<Self> {
+        let subject = unsafe { X509_get_subject_name(cert) };
+        let raw = unsafe { X509_NAME_dup(subject) };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+
+    /// Parse a DER-encoded `X509_NAME`, requiring that all of `data` is used.
+    pub(crate) fn parse_der(data: &[u8]) -> Option<Self> {
+        let start = data.as_ptr();
+        let mut ptr = start;
+        let raw = unsafe { d2i_X509_NAME(ptr::null_mut(), &mut ptr, data.len() as c_long) };
+        if raw.is_null() {
+            return None;
+        }
+        if (ptr as usize) != (start as usize) + data.len() {
+            unsafe { X509_NAME_free(raw) };
+            return None;
+        }
+        Some(Self { raw })
+    }
+
+    pub(crate) fn der_bytes(&self) -> Option<Vec<u8>> {
+        x509_name_der(self.raw)
+    }
+
+    pub(crate) fn into_raw(self) -> *mut X509_NAME {
+        let raw = self.raw;
+        core::mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for OwnedX509Name {
+    fn drop(&mut self) {
+        unsafe { X509_NAME_free(self.raw) };
+    }
+}
+
+/// The DER encoding of an `X509_NAME`, including its outer SEQUENCE.
+pub(crate) fn x509_name_der(name: *const X509_NAME) -> Option<Vec<u8>> {
+    if name.is_null() {
+        return None;
+    }
+    let mut ptr: *mut c_uchar = ptr::null_mut();
+    let len = unsafe { i2d_X509_NAME(name, &mut ptr) };
+    if len <= 0 || ptr.is_null() {
+        if !ptr.is_null() {
+            unsafe { OPENSSL_free(ptr.cast()) };
+        }
+        return None;
+    }
+    let len = len as usize;
+    let mut v = Vec::with_capacity(len);
+    v.extend_from_slice(unsafe { slice::from_raw_parts(ptr, len) });
+    unsafe { OPENSSL_free(ptr.cast()) };
+    Some(v)
+}
+
+unsafe extern "C" fn x509_name_slot_cmp(a: *const c_void, b: *const c_void) -> c_int {
+    let a = unsafe { *(a as *const *const X509_NAME) };
+    let b = unsafe { *(b as *const *const X509_NAME) };
+    unsafe { X509_NAME_cmp(a, b) }
+}
+
+unsafe extern "C" fn free_x509_ptr(ptr: *mut c_void) {
+    unsafe { X509_free(ptr.cast()) };
+}
+
+unsafe extern "C" fn free_x509_name_ptr(ptr: *mut c_void) {
+    unsafe { X509_NAME_free(ptr.cast()) };
 }
 
 /// Safe, owning wrapper around an OpenSSL X509 object.
@@ -422,6 +627,11 @@ impl Drop for OwnedVerifyParam {
 // SAFETY: `X509` reference counts are atomic, and we never change a certificate.
 unsafe impl Send for OwnedX509Stack {}
 
+// SAFETY: `X509_NAME` contents are only read or duplicated through the stack, and
+// the names are not shared across threads except behind the same ownership rules.
+unsafe impl Send for OwnedX509NameStack {}
+unsafe impl Send for OwnedX509Name {}
+
 unsafe impl Send for OwnedX509Store {}
 unsafe impl Sync for OwnedX509Store {}
 
@@ -429,9 +639,22 @@ extern "C" {
     /// XXX: these missing from openssl-sys(?) investigate why that is.
     fn OPENSSL_sk_pop_free(
         st: *mut OPENSSL_STACK,
-        func: Option<unsafe extern "C" fn(arg1: *mut X509)>,
+        func: Option<unsafe extern "C" fn(arg1: *mut c_void)>,
     );
     fn OPENSSL_sk_dup(st: *const OPENSSL_STACK) -> *mut OPENSSL_STACK;
+    fn OPENSSL_sk_new(
+        comp: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+    ) -> *mut OPENSSL_STACK;
+    fn X509_NAME_dup(a: *const X509_NAME) -> *mut X509_NAME;
+    fn X509_NAME_free(a: *mut X509_NAME);
+    fn X509_NAME_cmp(a: *const X509_NAME, b: *const X509_NAME) -> c_int;
+    fn i2d_X509_NAME(a: *const X509_NAME, out: *mut *mut c_uchar) -> c_int;
+    fn d2i_X509_NAME(
+        a: *mut *mut X509_NAME,
+        inp: *mut *const c_uchar,
+        len: c_long,
+    ) -> *mut X509_NAME;
+    fn X509_get_subject_name(a: *const X509) -> *const X509_NAME;
     fn X509_up_ref(x: *mut X509) -> c_int;
     fn X509_STORE_up_ref(xs: *mut X509_STORE) -> c_int;
     fn X509_STORE_load_file(xs: *mut X509_STORE, file: *const c_char) -> c_int;

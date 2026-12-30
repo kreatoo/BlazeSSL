@@ -271,6 +271,7 @@ impl ResolvesClientCert for CurrentResolver {
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let ssl = working_ssl().ok()?;
+        crate::entry::ca_lists::remember_peer_ca_names(ssl.as_ref(), root_hint_subjects);
         let resolver = {
             let inner = ssl.get();
             let extra_chain = inner
@@ -386,6 +387,9 @@ fn offerable(
 pub(crate) fn client_config(
     ssl: &mut Ssl,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>, Vec<SignatureScheme>), Error> {
+    // A new handshake starts with no names from the peer.
+    let old_peer_ca_names = ssl.peer_ca_names.take();
+    drop(old_peer_ca_names);
     // if absent, use a dummy IP address which disables SNI.
     let server_name = match &ssl.sni_server_name {
         Some(name) => name.clone(),
@@ -657,6 +661,9 @@ fn set_current(ssl: &NotThreadSafe<Ssl>, session: Session) {
 }
 
 fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
+    if news.completed && news.facts.version == TLS1_3 {
+        crate::entry::ca_lists::clear_empty_peer_ca_names(ssl);
+    }
     let Side::Client {
         tls12,
         tickets,

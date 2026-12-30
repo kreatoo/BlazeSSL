@@ -14,7 +14,7 @@ use rustls::{
 };
 
 use not_thread_safe::Shared;
-use x509::{OwnedVerifyParam, OwnedX509Stack, OwnedX509Store};
+use x509::{OwnedVerifyParam, OwnedX509NameStack, OwnedX509Stack, OwnedX509Store};
 
 mod bio;
 mod cache;
@@ -610,6 +610,10 @@ pub struct SslContext {
     verify_store: Option<OwnedX509Store>,
     chain_store: Option<OwnedX509Store>,
     extra_chain_certs: Option<OwnedX509Stack>,
+    /// The generic CA list, used when no non-empty client CA list is set.
+    ca_names: Option<OwnedX509NameStack>,
+    /// The client CA list, sent when requesting a client certificate.
+    client_ca_names: Option<OwnedX509NameStack>,
     security_level: c_int,
     alpn: Vec<Vec<u8>>,
     alpn_callback: callbacks::AlpnCallbackConfig,
@@ -667,6 +671,8 @@ impl SslContext {
             verify_store: None,
             chain_store: None,
             extra_chain_certs: None,
+            ca_names: Some(OwnedX509NameStack::empty()),
+            client_ca_names: Some(OwnedX509NameStack::empty()),
             security_level: DEFAULT_SECURITY_LEVEL,
             alpn: vec![],
             alpn_callback: callbacks::AlpnCallbackConfig::default(),
@@ -1085,6 +1091,9 @@ struct Ssl {
     verify_mode: VerifyMode,
     verify_callback: entry::SSL_verify_cb,
     verify_param: OwnedVerifyParam,
+    ca_names: Option<OwnedX509NameStack>,
+    client_ca_names: Option<OwnedX509NameStack>,
+    peer_ca_names: Option<OwnedX509NameStack>,
     verify_state: Arc<verifier::VerifyState>,
     verify_store: Option<OwnedX509Store>,
     chain_store: Option<OwnedX509Store>,
@@ -1176,6 +1185,9 @@ impl Ssl {
             verify_mode: inner.verify_mode,
             verify_callback: inner.verify_callback,
             verify_param: OwnedVerifyParam::inherit(&inner.verify_param),
+            ca_names: None,
+            client_ca_names: None,
+            peer_ca_names: None,
             verify_state: Arc::default(),
             verify_store: inner.verify_store.clone(),
             chain_store: inner.chain_store.clone(),
@@ -1323,6 +1335,30 @@ impl Ssl {
         self.status_type = match self.hello.wants_ocsp {
             true => TLSEXT_STATUSTYPE_OCSP,
             false => -1,
+        };
+        // The certificate_authorities extension of a TLS 1.3 ClientHello.
+        let peer_names = if self.server_version() == ProtocolVersion::TLSv1_3 {
+            match &self.conn {
+                ConnState::Accepted(accepted) => accepted
+                    .client_hello()
+                    .certificate_authorities()
+                    .map(|names| {
+                        names
+                            .iter()
+                            .map(|name| name.as_ref().to_vec())
+                            .collect::<Vec<_>>()
+                    }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.peer_ca_names = match peer_names {
+            Some(names) => {
+                let refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+                entry::ca_lists::names_from_der(&refs)
+            }
+            None => None,
         };
     }
 
@@ -1555,6 +1591,11 @@ impl Ssl {
     }
 
     fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<verifier::Verifier> {
+        let root_hint_subjects = if self.is_server() {
+            entry::ca_lists::root_hint_subjects(self)
+        } else {
+            Vec::new()
+        };
         let ctx = self.ctx.get();
         let store = self
             .verify_store
@@ -1574,6 +1615,7 @@ impl Ssl {
             sigalgs: self.sigalgs.clone(),
             client_sigalgs: self.client_sigalgs.clone(),
             max_cert_list: self.max_cert_list,
+            root_hint_subjects,
             status: (!self.is_server() && self.status_type == TLSEXT_STATUSTYPE_OCSP).then_some(
                 ctrl_support::StatusCallback {
                     cb: ctx.status_cb,

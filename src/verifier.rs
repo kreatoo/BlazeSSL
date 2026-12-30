@@ -128,6 +128,10 @@ pub struct VerifyPolicy {
 
     /// For a client which asked for a stapled OCSP response, what to do with it.
     pub status: Option<StatusCallback>,
+
+    /// Names to send in a CertificateRequest, from the CA lists of the
+    /// connection and its context.
+    pub root_hint_subjects: Vec<DistinguishedName>,
 }
 
 impl fmt::Debug for VerifyPolicy {
@@ -488,9 +492,9 @@ impl ClientCertVerifier for Verifier {
     }
 
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        // OpenSSL sends the names from `SSL_CTX_set_client_CA_list`, which we do not have yet, and
-        // never the contents of the trust store. No names means any certificate may be tried.
-        &[]
+        // The names from the configured CA lists, as OpenSSL's `get_ca_names`
+        // chooses them.  They are never taken from the trust store.
+        &self.policy.root_hint_subjects
     }
 }
 

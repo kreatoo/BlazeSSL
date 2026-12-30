@@ -10,9 +10,9 @@ use std::sync::OnceLock;
 
 use libc::time_t;
 use openssl_sys::{
-    stack_st_SSL_CIPHER, stack_st_X509, stack_st_X509_NAME, stack_st_void, NID_undef,
-    OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_PKEY, OPENSSL_NPN_NEGOTIATED,
-    OPENSSL_NPN_NO_OVERLAP, SSL_ERROR_SSL, X509, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM,
+    stack_st_SSL_CIPHER, stack_st_X509, stack_st_void, NID_undef, OPENSSL_malloc,
+    TLSEXT_NAMETYPE_host_name, EVP_PKEY, OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP,
+    SSL_ERROR_SSL, X509, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM,
 };
 use rustls::pki_types::CertificateDer;
 
@@ -1703,6 +1703,7 @@ macro_rules! entry_stub {
 }
 
 // These need the macros above.
+pub(crate) mod ca_lists;
 pub mod ciphers;
 mod client_hello;
 mod ctrl;
@@ -1718,48 +1719,12 @@ pub use sessions::*;
 // some extent:
 
 entry_stub! {
-    pub fn _SSL_CTX_add_client_CA(_ctx: *mut SSL_CTX, _x: *mut X509) -> c_int;
-}
-
-entry_stub! {
     pub fn _SSL_CTX_set_client_cert_cb(_ctx: *mut SSL_CTX, _cb: SSL_client_cert_cb_func);
 }
 
 pub type SSL_client_cert_cb_func = Option<
     unsafe extern "C" fn(_ssl: *mut SSL, _x509: *mut *mut X509, _pkey: *mut *mut EVP_PKEY) -> c_int,
 >;
-
-// The SSL_CTX X509_STORE isn't being meaningfully used yet.
-entry_stub! {
-    pub fn _SSL_CTX_get_client_CA_list(_ctx: *const SSL_CTX) -> *mut stack_st_X509_NAME;
-}
-
-entry_stub! {
-    pub fn _SSL_CTX_set_client_CA_list(_ctx: *mut SSL_CTX, _name_list: *mut stack_st_X509_NAME);
-}
-
-entry_stub! {
-    pub fn _SSL_load_client_CA_file(_file: *const c_char) -> *mut stack_st_X509_NAME;
-}
-
-entry_stub! {
-    pub fn _SSL_get_client_CA_list(_ssl: *const SSL) -> *mut stack_st_X509_NAME;
-}
-
-entry_stub! {
-    pub fn _SSL_set_client_CA_list(_ssl: *mut SSL, _name_list: *mut stack_st_X509_NAME);
-}
-
-entry_stub! {
-    pub fn _SSL_dup_CA_list(_sk: *const stack_st_X509_NAME) -> *mut stack_st_X509_NAME;
-}
-
-entry_stub! {
-    pub fn _SSL_add_file_cert_subjects_to_stack(
-        _stack: *mut stack_st_X509_NAME,
-        _file: *const c_char,
-    ) -> c_int;
-}
 
 // no NPN (obsolete precursor to ALPN)
 
