@@ -112,7 +112,7 @@
 | `SSL_CTX_get_recv_max_early_data`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get_security_callback`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_get_security_level`  |  |  |  | :white_check_mark: |
-| `SSL_CTX_get_ssl_method`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_get_ssl_method`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_get_timeout`  |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_CTX_get_verify_callback`  |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_CTX_get_verify_depth`  |  | :white_check_mark: |  | :white_check_mark: |
@@ -418,7 +418,7 @@
 | `SSL_get_srp_userinfo` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
 | `SSL_get_srp_username` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
 | `SSL_get_srtp_profiles` [^srtp] |  |  |  | :exclamation: [^stub] |
-| `SSL_get_ssl_method`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_ssl_method`  |  |  |  | :white_check_mark: |
 | `SSL_get_state`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_get_stream_id`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_stream_read_error_code`  |  |  |  | :exclamation: [^stub] |
@@ -598,9 +598,9 @@
 | `TLSv1_1_client_method` [^deprecatedin_1_1_0] [^tls1_1_method] |  |  |  | :exclamation: [^stub] |
 | `TLSv1_1_method` [^deprecatedin_1_1_0] [^tls1_1_method] |  |  |  | :exclamation: [^stub] |
 | `TLSv1_1_server_method` [^deprecatedin_1_1_0] [^tls1_1_method] |  |  |  | :exclamation: [^stub] |
-| `TLSv1_2_client_method` [^deprecatedin_1_1_0] [^tls1_2_method] |  |  |  | :exclamation: [^stub] |
-| `TLSv1_2_method` [^deprecatedin_1_1_0] [^tls1_2_method] |  |  |  | :exclamation: [^stub] |
-| `TLSv1_2_server_method` [^deprecatedin_1_1_0] [^tls1_2_method] |  |  |  | :exclamation: [^stub] |
+| `TLSv1_2_client_method` [^deprecatedin_1_1_0] [^tls1_2_method] |  |  |  | :white_check_mark: |
+| `TLSv1_2_method` [^deprecatedin_1_1_0] [^tls1_2_method] |  |  |  | :white_check_mark: |
+| `TLSv1_2_server_method` [^deprecatedin_1_1_0] [^tls1_2_method] |  |  |  | :white_check_mark: |
 | `TLSv1_client_method` [^deprecatedin_1_1_0] [^tls1_method] |  |  |  | :exclamation: [^stub] |
 | `TLSv1_method` [^deprecatedin_1_1_0] [^tls1_method] |  |  |  | :exclamation: [^stub] |
 | `TLSv1_server_method` [^deprecatedin_1_1_0] [^tls1_method] |  |  |  | :exclamation: [^stub] |

@@ -427,6 +427,11 @@ impl NotThreadSafe<Ssl> {
             if !self.get().status.role_chosen {
                 return Err(Stop::Refused(Error::ssl(error::CONNECTION_TYPE_NOT_SET)));
             }
+            if self.get().method_lacks_role() {
+                Error::ssl(error::SHOULD_NOT_HAVE_BEEN_CALLED).raise();
+                self.get_mut().status.failure = Failure::Ssl;
+                return Err(Stop::Reported(0));
+            }
             self.finish_handshake()
         })
     }

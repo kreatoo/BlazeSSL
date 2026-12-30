@@ -151,6 +151,38 @@ entry! {
     }
 }
 
+entry! {
+    pub fn _TLSv1_2_method() -> *const SSL_METHOD {
+        &crate::TLS1_2_METHOD
+    }
+}
+
+entry! {
+    pub fn _TLSv1_2_server_method() -> *const SSL_METHOD {
+        &crate::TLS1_2_SERVER_METHOD
+    }
+}
+
+entry! {
+    pub fn _TLSv1_2_client_method() -> *const SSL_METHOD {
+        &crate::TLS1_2_CLIENT_METHOD
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_get_ssl_method(ctx: *const SSL_CTX) -> *const SSL_METHOD {
+        let method: *const SSL_METHOD = try_clone_arc!(ctx).get().method;
+        method
+    }
+}
+
+entry! {
+    pub fn _SSL_get_ssl_method(ssl: *const SSL) -> *const SSL_METHOD {
+        let method: *const SSL_METHOD = try_clone_arc!(ssl).get().ctx.get().method;
+        method
+    }
+}
+
 impl Castable for SSL_METHOD {
     type Ownership = OwnershipRef;
     type RustType = Self;

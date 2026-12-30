@@ -66,6 +66,8 @@ mod x509;
 pub struct SslMethod {
     client_versions: &'static [&'static SupportedProtocolVersion],
     server_versions: &'static [&'static SupportedProtocolVersion],
+    /// It is for one version, so the application's bounds are ignored.
+    fixed: bool,
 }
 
 impl SslMethod {
@@ -84,14 +86,34 @@ impl SslMethod {
 static TLS_CLIENT_METHOD: SslMethod = SslMethod {
     client_versions: rustls::ALL_VERSIONS,
     server_versions: &[],
+    fixed: false,
 };
 static TLS_SERVER_METHOD: SslMethod = SslMethod {
     client_versions: &[],
     server_versions: rustls::ALL_VERSIONS,
+    fixed: false,
 };
 static TLS_METHOD: SslMethod = SslMethod {
     client_versions: rustls::ALL_VERSIONS,
     server_versions: rustls::ALL_VERSIONS,
+    fixed: false,
+};
+
+static ONLY_TLS1_2: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+static TLS1_2_CLIENT_METHOD: SslMethod = SslMethod {
+    client_versions: ONLY_TLS1_2,
+    server_versions: &[],
+    fixed: true,
+};
+static TLS1_2_SERVER_METHOD: SslMethod = SslMethod {
+    client_versions: &[],
+    server_versions: ONLY_TLS1_2,
+    fixed: true,
+};
+static TLS1_2_METHOD: SslMethod = SslMethod {
+    client_versions: ONLY_TLS1_2,
+    server_versions: ONLY_TLS1_2,
+    fixed: true,
 };
 
 /// `SSL_CIPHER` underlying type.
@@ -739,6 +761,9 @@ impl SslContext {
     }
 
     fn set_min_protocol_version(&mut self, ver: u16) {
+        if ver != 0 && self.method.fixed {
+            return;
+        }
         self.versions.min = match ver {
             0 => None,
             _ => Some(ProtocolVersion::from(ver)),
@@ -754,6 +779,9 @@ impl SslContext {
     }
 
     fn set_max_protocol_version(&mut self, ver: u16) {
+        if ver != 0 && self.method.fixed {
+            return;
+        }
         self.versions.max = match ver {
             0 => None,
             _ => Some(ProtocolVersion::from(ver)),
@@ -1309,6 +1337,16 @@ impl Ssl {
         }
     }
 
+    /// The application made a client with a method for servers, or the other way around.
+    fn method_lacks_role(&self) -> bool {
+        let method = self.ctx.get().method;
+        match self.mode {
+            ConnMode::Server => method.server_versions.is_empty(),
+            ConnMode::Client => method.client_versions.is_empty(),
+            ConnMode::Unknown => false,
+        }
+    }
+
     /// The version rustls will choose for the client hello we have.
     fn server_version(&self) -> ProtocolVersion {
         let ours = self
@@ -1514,6 +1552,9 @@ impl Ssl {
     }
 
     fn set_min_protocol_version(&mut self, ver: u16) {
+        if ver != 0 && self.ctx.get().method.fixed {
+            return;
+        }
         self.versions.min = match ver {
             0 => None,
             _ => Some(ProtocolVersion::from(ver)),
@@ -1529,6 +1570,9 @@ impl Ssl {
     }
 
     fn set_max_protocol_version(&mut self, ver: u16) {
+        if ver != 0 && self.ctx.get().method.fixed {
+            return;
+        }
         self.versions.max = match ver {
             0 => None,
             _ => Some(ProtocolVersion::from(ver)),
