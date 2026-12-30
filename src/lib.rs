@@ -1626,8 +1626,9 @@ impl Ssl {
         let (config, server_name, schemes) = client_session::client_config(self)?;
         let params = self.quic.as_mut().map(quic::Quic::send_params);
         let transport = client_session::offering(schemes, || match params {
-            None => ClientConnection::new(config, server_name)
-                .map(|conn| Connection::from(conn).into()),
+            None => {
+                ClientConnection::new(config, server_name).map(|conn| Connection::from(conn).into())
+            }
             Some(params) => rustls::quic::ClientConnection::new(
                 config,
                 rustls::quic::Version::V1,
