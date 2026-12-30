@@ -27,5 +27,13 @@
   `SSL_KEY_UPDATE_NOT_REQUESTED`, and `key_update_answer_pending`, which says whether a `KeyUpdate` that answers the peer
   is still to be written. `refresh_traffic_keys` does what it did.
 
+- `src/psk.rs` (new), `src/lib.rs`, `src/common_state.rs`, `src/tls13/key_schedule.rs`, `src/client/{builder,client_conn,hs,tls13}.rs`,
+  `src/server/{builder,server_conn,hs,tls13}.rs`: external pre-shared keys for TLS 1.3, as in RFC 8446 section 4.2.11, with
+  `psk_dhe_ke` only and no early data. `ClientConfig::external_psk` and `ServerConfig::external_psk` are `None` by default,
+  so nothing changes unless they are set. The identity is offered as it is, and the binder key has the label "ext binder".
+  A server without a certificate can authenticate with a PSK: the certificate resolver is asked first, and its `None` is an
+  error only when no PSK is chosen. `CommonState::external_psk_used` says whether a PSK authenticated the handshake.
+  A client with ECH refuses an external PSK, which has no key schedule with ECH.
+
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.

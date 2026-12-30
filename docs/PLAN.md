@@ -78,7 +78,7 @@ where security bugs appear. The counts are packages that call the functions, in 
 | 1 | Key logging | 33 | 35 | 2 | rustls's `KeyLog` |
 | 1 | Export of keying material | 23 | 31 | 2 | rustls's exporter |
 | 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`. Works in nginx, curl and libngtcp2, not yet in HAProxy |
-| 3 | External pre-shared keys | 27 | 21 | 3 | A patched rustls, until it has them |
+| 3 | External pre-shared keys, TLS 1.3 | 27 | 21 | 3 | A patched rustls, see [vendor/README.md](../vendor/README.md). TLS 1.2 PSK suites are not done |
 | 4 | DTLS 1.2 and 1.3 | 21 | 23 | 5 | [dimpl](https://github.com/algesten/dimpl) |
 | - | OpenSSL's own QUIC connections | 2 | 1 | Not planned | `quinn-proto` could do it |
 | - | SRP | 6 | 2 | Not planned | |
@@ -87,9 +87,13 @@ where security bugs appear. The counts are packages that call the functions, in 
   `KeyLog`. For the callbacks that look at the client hello, rustls's `Acceptor` reads it from TLS records that we make
   up. HAProxy as a server fails: it sets its transport parameters after the `ServerHello`, when rustls has already
   written the `EncryptedExtensions` that contain them.
-- **Pre-shared keys.** rustls has an open request (rustls/rustls#174) and an open pull request for TLS 1.3
-  (rustls/rustls#3490). Carrying a patch means updating it with every rustls release. TLS 1.2 is separate work. Before
-  starting, look again at what rustls has merged.
+- **Pre-shared keys.** External PSKs for TLS 1.3 (RFC 8446 section 4.2.11, `psk_dhe_ke`, no early data) are in
+  `vendor/rustls` and used by `SSL_set_psk_*_callback`, `SSL_set_psk_use_session_callback`,
+  `SSL_set_psk_find_session_callback`, `SSL_SESSION_set1_master_key` and their `SSL_CTX_` versions. rustls has an open
+  request (rustls/rustls#174) and an open pull request (rustls/rustls#3490). Carrying the patch means updating it with
+  every rustls release. TLS 1.2 PSK suites are separate work, and rustls has none. A connection that ends up with TLS 1.2
+  does not use a PSK and needs a certificate, also on a server that has a PSK callback. Before starting on TLS 1.2, look
+  again at what rustls has merged.
 - **DTLS.** dimpl is made for WebRTC: no RSA certificates, no session resumption, and it leaves certificate checks to us.
   RSA at least has to be added, upstream if they want it.
 - **OpenSSL's own QUIC connections** need about 40 functions for hardly any programs.
@@ -131,7 +135,7 @@ last version with 0.23. The aim is to receive at least as fast as OpenSSL.
 These fail cleanly instead of working, until [filled in](#filling-the-gaps-in-rustls):
 
 - TLS 1.0 and 1.1, CBC and static-RSA cipher suites, renegotiation, custom extensions (refused by design)
-- DTLS, SRP, external pre-shared keys, post-handshake client authentication, early data (0-RTT)
+- DTLS, SRP, pre-shared keys in TLS 1.2 (and 0-RTT with them), post-handshake client authentication, early data (0-RTT)
 - Server-side Encrypted Client Hello (on the rustls roadmap)
 - OpenSSL's own QUIC connection API
 
@@ -142,8 +146,14 @@ Smaller differences in sessions:
 - A client's session works only inside the process that made it, because rustls 0.23 cannot serialise it.
   `i2d_SSL_SESSION` writes a name for a copy kept in memory, which `d2i_SSL_SESSION` accepts in the same process until
   the session expires, or until 20480 later ones were encoded. `PEM_write_bio_SSL_SESSION` writes the same name.
-- `SSL_SESSION_get_master_key` and `SSL_SESSION_print` know the master key only for a server's TLS 1.2 session. For
-  others the length is 0, and the printed key is empty.
+- `SSL_SESSION_get_master_key` and `SSL_SESSION_print` know the master key only for a server's TLS 1.2 session and for
+  a session that the application gave one with `SSL_SESSION_set1_master_key`. For others the length is 0, and the printed
+  key is empty.
+- With an external PSK, `SSL_get_session` returns the session of the handshake, not the session that held the key, as
+  OpenSSL does. `SSL_get_psk_identity` and `SSL_get_psk_identity_hint` return NULL, which is what OpenSSL returns for
+  TLS 1.3. A ticket offered with a PSK is not counted as used.
+- A client does not offer an external PSK whose hash fits none of its cipher suites. OpenSSL offers it, but no server
+  can choose it. A session without a master key is refused as an external PSK, where OpenSSL uses the empty key.
 - A server's encoded session has our own format, not OpenSSL's.
 - A client offers a session only for the host names, address, email and host flags that its certificate was checked
   for. A ticket that arrives after `SSL_set_session` still belongs to the connection that received it.

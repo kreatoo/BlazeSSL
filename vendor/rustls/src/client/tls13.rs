@@ -1,3 +1,4 @@
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -36,8 +37,9 @@ use crate::msgs::handshake::{
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist::{self, Retrieved};
+use crate::psk::{ExternalPsk, PskAborted};
 use crate::sign::{CertifiedKey, Signer};
-use crate::suites::PartiallyExtractedSecrets;
+use crate::suites::{PartiallyExtractedSecrets, SupportedCipherSuite};
 use crate::sync::Arc;
 use crate::tls13::key_schedule::{
     KeyScheduleEarly, KeyScheduleHandshake, KeySchedulePreHandshake, KeyScheduleResumption,
@@ -77,6 +79,7 @@ pub(super) fn handle_server_hello(
     our_key_shares: Option<KeyShares>,
     server_hello_msg: &Message<'_>,
     ech_state: Option<EchState>,
+    external_psk: Option<OfferedExternalPsk>,
     input: ClientHelloInput,
 ) -> hs::NextStateOrError<'static> {
     validate_server_hello(cx.common, server_hello)?;
@@ -118,8 +121,30 @@ pub(super) fn handle_server_hello(
     };
     cx.common.kx_state = KxState::Start(group);
 
-    let key_schedule_pre_handshake = match (server_hello.preshared_key, early_data_key_schedule) {
-        (Some(selected_psk), Some(early_key_schedule)) => {
+    let mut external_psk_chosen = false;
+    let key_schedule_pre_handshake = match (
+        server_hello.preshared_key,
+        early_data_key_schedule,
+        external_psk,
+    ) {
+        (Some(selected_psk), _, Some(offered)) if selected_psk == offered.index => {
+            // The binder was made with the hash function of the PSK, so the suite must have it.
+            if offered.psk.hash() != suite.common.hash_provider.algorithm() {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::SelectedInvalidPsk,
+                ));
+            }
+
+            debug!("Authenticating with external PSK");
+            // Any early data was sent under the resumption PSK, which is not used.
+            cx.data.early_data.rejected();
+            cx.common.early_traffic = false;
+            resuming_session.take();
+            external_psk_chosen = true;
+            KeySchedulePreHandshake::from(KeyScheduleEarly::new(suite, offered.psk.secret()))
+        }
+        (Some(selected_psk), Some(early_key_schedule), _) => {
             match &resuming_session {
                 Some(resuming) => {
                     let Some(resuming_suite) = suite.can_resume_from(resuming.suite()) else {
@@ -159,6 +184,12 @@ pub(super) fn handle_server_hello(
                 }
             }
             KeySchedulePreHandshake::from(early_key_schedule)
+        }
+        (Some(_), None, Some(_)) => {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                PeerMisbehaved::SelectedUnofferedPsk,
+            ));
         }
         _ => {
             debug!("Not resuming");
@@ -244,6 +275,7 @@ pub(super) fn handle_server_hello(
         key_schedule,
         kx_group: their_key_share.group,
         hello,
+        external_psk: external_psk_chosen,
     }))
 }
 
@@ -435,8 +467,8 @@ pub(super) fn fill_in_psk_binder(
             // the caller of this function must have set up the desired identity, and a
             // matching (dummy) binder; or else the binder we compute here will be incorrect.
             // See `prepare_resumption()`.
-            debug_assert_eq!(identities.len(), 1);
-            debug_assert_eq!(binders.len(), 1);
+            // The ticket, if any, is the first identity: see `prepare_resumption()`.
+            debug_assert_eq!(identities.len(), binders.len());
             debug_assert_eq!(binders[0].as_ref().len(), real_binder.as_ref().len());
             binders[0] = PresharedKeyBinder::from(real_binder.as_ref().to_vec());
         }
@@ -481,6 +513,112 @@ pub(super) fn prepare_resumption(
         PresharedKeyIdentity::new(resuming_session.ticket().to_vec(), obfuscated_ticket_age);
     let psk_offer = PresharedKeyOffer::new(psk_identity, binder);
     exts.preshared_key_offer = Some(psk_offer);
+}
+
+/// An external PSK offered in a `ClientHello`.
+pub(super) struct OfferedExternalPsk {
+    psk: ExternalPsk,
+    /// Its position among the identities of the `pre_shared_key` extension.
+    index: u16,
+    /// The cipher suite whose key schedule derives the binder: it has the hash of `psk`.
+    binder_suite: &'static Tls13CipherSuite,
+}
+
+/// Offers the external PSK of `config`, if any, after the resumption PSK in `exts`.
+///
+/// `suite` is `Some` when retrying after a HelloRetryRequest, which selected it: then the PSK
+/// must have the hash function of that suite.
+pub(super) fn prepare_external_psk(
+    config: &ClientConfig,
+    suite: Option<SupportedCipherSuite>,
+    cx: &mut ClientContext<'_>,
+    exts: &mut ClientExtensions<'_>,
+) -> Result<Option<OfferedExternalPsk>, Error> {
+    let Some(offerer) = &config.external_psk else {
+        return Ok(None);
+    };
+
+    let hash = match suite {
+        Some(suite) => match suite.tls13() {
+            Some(suite) => Some(suite.common.hash_provider.algorithm()),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+
+    let psk = match offerer.offer(hash) {
+        Ok(Some(psk)) => psk,
+        Ok(None) => return Ok(None),
+        Err(PskAborted) => {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("external PSK callback failed".to_owned()),
+            ));
+        }
+    };
+
+    let binder_suite = config
+        .crypto_provider()
+        .cipher_suites
+        .iter()
+        .find_map(|cs| {
+            cs.tls13()
+                .filter(|suite| suite.common.hash_provider.algorithm() == psk.hash())
+        });
+    let hash_fits = hash.is_none_or(|hash| hash == psk.hash());
+    let identity_fits = (1..=usize::from(u16::MAX)).contains(&psk.identity().len());
+    if binder_suite.is_none() && hash.is_none() {
+        // The server could not choose it with any suite that we offer.
+        return Ok(None);
+    }
+    let Some(binder_suite) = binder_suite.filter(|_| hash_fits && identity_fits) else {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::InternalError,
+            Error::General("external PSK cannot be offered".to_owned()),
+        ));
+    };
+
+    // "For identities established externally, an obfuscated_ticket_age of 0 SHOULD be used"
+    // <https://www.rfc-editor.org/info/rfc9846#section-4.2.11>
+    let identity = PresharedKeyIdentity::new(psk.identity().to_vec(), 0);
+    let binder = vec![0u8; binder_suite.common.hash_provider.output_len()];
+    let offer = exts
+        .preshared_key_offer
+        .get_or_insert_with(|| PresharedKeyOffer {
+            identities: Vec::new(),
+            binders: Vec::new(),
+        });
+    offer.identities.push(identity);
+    offer.binders.push(PresharedKeyBinder::from(binder));
+    let index = (offer.identities.len() - 1) as u16;
+
+    Ok(Some(OfferedExternalPsk {
+        psk,
+        index,
+        binder_suite,
+    }))
+}
+
+/// Fills in the binder of `external`, which depends on the message it is in, as
+/// `fill_in_psk_binder()` does for a resumption PSK.
+pub(super) fn fill_in_external_psk_binder(
+    external: &OfferedExternalPsk,
+    transcript: &HandshakeHashBuffer,
+    hmp: &mut HandshakeMessagePayload<'_>,
+) {
+    let suite = external.binder_suite;
+    let binder_plaintext = hmp.encoding_for_binder_signing();
+    let handshake_hash = transcript.hash_given(suite.common.hash_provider, &binder_plaintext);
+    let key_schedule = KeyScheduleEarly::new(suite, external.psk.secret());
+    let binder = key_schedule.external_psk_binder_key_and_sign_verify_data(&handshake_hash);
+
+    if let HandshakePayload::ClientHello(ch) = &mut hmp.0 {
+        if let Some(PresharedKeyOffer { binders, .. }) = &mut ch.preshared_key_offer {
+            if let Some(slot) = binders.get_mut(usize::from(external.index)) {
+                *slot = PresharedKeyBinder::from(binder.as_ref().to_vec());
+            }
+        }
+    }
 }
 
 pub(super) fn derive_early_traffic_secret(
@@ -556,6 +694,8 @@ struct ExpectEncryptedExtensions {
     key_schedule: KeyScheduleHandshake,
     kx_group: NamedGroup,
     hello: ClientHelloDetails,
+    /// Whether an external PSK was chosen, so there are no certificates.
+    external_psk: bool,
 }
 
 impl State<ClientConnectionData> for ExpectEncryptedExtensions {
@@ -657,6 +797,30 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
 
                 // We *don't* reverify the certificate chain here: resumption is a
                 // continuation of the previous session in terms of security policy.
+                let cert_verified = verify::ServerCertVerified::assertion();
+                let sig_verified = verify::HandshakeSignatureValid::assertion();
+                Ok(Box::new(ExpectFinished {
+                    config: self.config,
+                    server_name: self.server_name,
+                    randoms: self.randoms,
+                    suite: self.suite,
+                    transcript: self.transcript,
+                    key_schedule: self.key_schedule,
+                    kx_group: self.kx_group,
+                    client_auth: None,
+                    cert_verified,
+                    sig_verified,
+                    ech_retry_configs,
+                }))
+            }
+            None if self.external_psk => {
+                if exts.early_data_ack.is_some() {
+                    return Err(PeerMisbehaved::EarlyDataExtensionWithoutResumption.into());
+                }
+
+                cx.common.handshake_kind = Some(HandshakeKind::Resumed);
+                cx.common.external_psk_used = true;
+                // The PSK authenticates the server, so there is no certificate to verify.
                 let cert_verified = verify::ServerCertVerified::assertion();
                 let sig_verified = verify::HandshakeSignatureValid::assertion();
                 Ok(Box::new(ExpectFinished {

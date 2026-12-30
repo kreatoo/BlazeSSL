@@ -28,6 +28,7 @@ use crate::msgs::base::Payload;
 use crate::msgs::handshake::{ClientHelloPayload, ProtocolName, ServerExtensionsInput};
 use crate::msgs::message::Message;
 use crate::suites::ExtractedSecrets;
+use crate::psk::FindsExternalPsk;
 use crate::sync::Arc;
 #[cfg(feature = "std")]
 use crate::time_provider::DefaultTimeProvider;
@@ -324,6 +325,10 @@ pub struct ServerConfig {
     /// The block size that TLS 1.3 handshake and alert records are padded to, as for
     /// `block_padding`. Zero, the default, adds no padding.
     pub handshake_padding: usize,
+
+    /// The external PSKs to accept in TLS1.3 handshakes, which the client may offer instead of
+    /// certificates. See [`crate::psk`]. The default is `None`, which accepts none.
+    pub external_psk: Option<Arc<dyn FindsExternalPsk>>,
 
     /// How to store client sessions.
     ///

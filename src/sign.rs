@@ -364,6 +364,14 @@ impl CertifiedKeySet {
         )))
     }
 
+    /// Whether any certificate is set. OpenSSL prefers SHA-256 suites for an old-style PSK callback
+    /// only when none is.
+    pub fn has_certificate(&self) -> bool {
+        self.by_algorithm
+            .values()
+            .any(|item| item.constructed.is_some())
+    }
+
     pub fn server_resolver_with(
         &self,
         extra_chain: &[CertificateDer<'static>],

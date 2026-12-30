@@ -1766,6 +1766,7 @@ mod handshake_values;
 mod info;
 mod names;
 mod padding;
+mod psk;
 mod session_text;
 mod sessions;
 mod sigalgs;
@@ -1773,6 +1774,7 @@ mod small;
 mod ssl_bio;
 
 pub use export::*;
+pub use psk::*;
 pub use sessions::*;
 
 // things we support and should be able to implement to

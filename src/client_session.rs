@@ -484,6 +484,8 @@ pub(crate) fn client_config(
     if let Some(log) = ssl.key_log() {
         config.key_log = log;
     }
+    // Made before the connection, from the callbacks, see `Ssl::prepare_client_psk`.
+    config.external_psk = ssl.psk_offer.take();
 
     let names = expected_names(
         ssl,
@@ -650,7 +652,11 @@ impl Ssl {
                 Side::Client {
                     tls12,
                     tickets,
-                    offered: client.offered.clone(),
+                    // A ticket that was offered with an external PSK was not used.
+                    offered: match conn.external_psk_used() {
+                        true => None,
+                        false => client.offered.clone(),
+                    },
                     names,
                 }
             }
@@ -778,6 +784,9 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         SessionStats::count(&stats.connect_good);
         if news.resumed {
             SessionStats::count(&stats.hits);
+        }
+        // With an external PSK, there is no session that was offered.
+        if news.resumed && offered.is_some() {
             if let Some(offered) = &offered {
                 set_own(offered);
             }

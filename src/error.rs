@@ -25,6 +25,8 @@ pub const NO_SUITABLE_KEY_SHARE: c_int = 101;
 pub const INCONSISTENT_EXTMS: c_int = 104;
 pub const BAD_KEY_SHARE: c_int = 108;
 pub const BAD_EXTENSION: c_int = 110;
+pub const DATA_LENGTH_TOO_LONG: c_int = 146;
+pub const BAD_PSK: c_int = 219;
 pub const MISSING_SIGALGS_EXTENSION: c_int = 112;
 pub const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
 pub const TOO_MANY_KEY_UPDATES: c_int = 132;
@@ -244,6 +246,8 @@ impl Error {
     pub fn from_rustls(err: rustls::Error) -> Self {
         match err {
             rustls::Error::AlertReceived(alert) => Self::from_alert(alert),
+            // A callback refused, and put its own error on the queue already.
+            rustls::Error::General(ref text) if text == crate::psk::REFUSED => Self::queued(),
             _ => Self {
                 lib: Lib::Ssl,
                 reason: Reason::Ssl(reason_for(&err)),

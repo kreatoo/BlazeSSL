@@ -1,3 +1,4 @@
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -98,6 +99,7 @@ mod client_hello {
             client_hello: &Message<'_>,
             psk: &[u8],
             binder: &[u8],
+            external: bool,
         ) -> bool {
             let binder_plaintext = match &client_hello.payload {
                 MessagePayload::Handshake { parsed, encoded } => &encoded.bytes()[..encoded
@@ -112,8 +114,10 @@ mod client_hello {
                 .hash_given(binder_plaintext);
 
             let key_schedule = KeyScheduleEarly::new(suite, psk);
-            let real_binder =
-                key_schedule.resumption_psk_binder_key_and_sign_verify_data(&handshake_hash);
+            let real_binder = match external {
+                true => key_schedule.external_psk_binder_key_and_sign_verify_data(&handshake_hash),
+                false => key_schedule.resumption_psk_binder_key_and_sign_verify_data(&handshake_hash),
+            };
 
             ConstantTimeEq::ct_eq(real_binder.as_ref(), binder).into()
         }
@@ -138,7 +142,7 @@ mod client_hello {
         pub(in crate::server) fn handle_client_hello(
             mut self,
             cx: &mut ServerContext<'_>,
-            server_key: ActiveCertifiedKey<'_>,
+            server_key: Option<ActiveCertifiedKey<'_>>,
             chm: &Message<'_>,
             client_hello: &ClientHelloPayload,
             selected_kxg: &'static dyn SupportedKxGroup,
@@ -257,6 +261,7 @@ mod client_hello {
 
             let mut chosen_psk_index = None;
             let mut resumedata = None;
+            let mut external_psk = None;
 
             if let Some(psk_offer) = &client_hello.preshared_key_offer {
                 // "A client MUST provide a "psk_key_exchange_modes" extension if it
@@ -289,7 +294,45 @@ mod client_hello {
 
                 let now = self.config.current_time()?;
 
+                let psk_dhe = client_hello
+                    .preshared_key_modes
+                    .as_ref()
+                    .is_some_and(|modes| modes.psk_dhe);
+                let finder = self.config.external_psk.clone();
+
                 for (i, psk_id) in psk_offer.identities.iter().enumerate() {
+                    // An external PSK is looked for before the identity is tried as a ticket, and
+                    // only with psk_dhe_ke. A PSK with the wrong hash function is not used.
+                    if let (true, Some(finder)) = (psk_dhe, &finder) {
+                        let found = finder.find(&psk_id.identity.0).map_err(|_| {
+                            cx.common.send_fatal_alert(
+                                AlertDescription::InternalError,
+                                Error::General("external PSK callback failed".to_owned()),
+                            )
+                        })?;
+
+                        if let Some(psk) = found.filter(|psk| {
+                            psk.hash() == self.suite.common.hash_provider.algorithm()
+                        }) {
+                            if !self.check_binder(
+                                self.suite,
+                                chm,
+                                psk.secret(),
+                                psk_offer.binders[i].as_ref(),
+                                true,
+                            ) {
+                                return Err(cx.common.send_fatal_alert(
+                                    AlertDescription::DecryptError,
+                                    PeerMisbehaved::IncorrectBinder,
+                                ));
+                            }
+
+                            chosen_psk_index = Some(i);
+                            external_psk = Some(psk);
+                            break;
+                        }
+                    }
+
                     let maybe_resume_data = self
                         .attempt_tls13_ticket_decryption(&psk_id.identity.0)
                         .map(|resumedata| {
@@ -308,6 +351,7 @@ mod client_hello {
                         chm,
                         &resume.master_secret.0,
                         psk_offer.binders[i].as_ref(),
+                        false,
                     ) {
                         return Err(cx.common.send_fatal_alert(
                             AlertDescription::DecryptError,
@@ -331,6 +375,7 @@ mod client_hello {
                 self.send_tickets = 0;
                 chosen_psk_index = None;
                 resumedata = None;
+                external_psk = None;
             } else {
                 // RFC 9149: if the client sent a ticket_request extension and the
                 // server has configured a max, honor the client's request.
@@ -357,7 +402,14 @@ mod client_hello {
                     .clone_from(&resume.client_cert_chain);
             }
 
-            let full_handshake = resumedata.is_none();
+            // Only a full handshake, with neither a ticket nor an external PSK, needs a certificate.
+            let full_handshake = resumedata.is_none() && external_psk.is_none();
+            if full_handshake && server_key.is_none() {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::AccessDenied,
+                    Error::General("no server certificate chain resolved".to_owned()),
+                ));
+            }
             self.transcript.add_message(chm);
             let key_schedule = emit_server_hello(
                 &mut self.transcript,
@@ -369,7 +421,8 @@ mod client_hello {
                 chosen_psk_index,
                 resumedata
                     .as_ref()
-                    .map(|x| &x.master_secret.0[..]),
+                    .map(|x| &x.master_secret.0[..])
+                    .or(external_psk.as_ref().map(|psk| psk.secret())),
                 &self.config,
             )?;
             if !self.previous_hello.is_some() {
@@ -384,7 +437,9 @@ mod client_hello {
                 cx.common.handshake_kind = Some(HandshakeKind::Resumed);
             }
 
-            let mut ocsp_response = server_key.get_ocsp();
+            cx.common.external_psk_used = external_psk.is_some();
+
+            let mut ocsp_response = server_key.as_ref().and_then(|key| key.get_ocsp());
             let mut flight = HandshakeFlightTls13::new(&mut self.transcript);
             let doing_early_data = emit_encrypted_extensions(
                 &mut flight,
@@ -399,6 +454,12 @@ mod client_hello {
             )?;
 
             let doing_client_auth = if full_handshake {
+                let Some(server_key) = server_key.as_ref() else {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::AccessDenied,
+                        Error::General("no server certificate chain resolved".to_owned()),
+                    ));
+                };
                 let client_auth = emit_certificate_req_tls13(&mut flight, &self.config)?;
 
                 if let Some(compressor) = cert_compressor {

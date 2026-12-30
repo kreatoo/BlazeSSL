@@ -184,10 +184,10 @@
 | `SSL_CTX_set_num_tickets`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_options`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_CTX_set_post_handshake_auth`  | :white_check_mark: |  |  | :exclamation: [^stub] |
-| `SSL_CTX_set_psk_client_callback` [^psk] |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_set_psk_find_session_callback`  |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_set_psk_server_callback` [^psk] |  |  |  | :exclamation: [^stub] |
-| `SSL_CTX_set_psk_use_session_callback`  |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_set_psk_client_callback` [^psk] |  |  |  | :white_check_mark: |
+| `SSL_CTX_set_psk_find_session_callback`  |  |  |  | :white_check_mark: |
+| `SSL_CTX_set_psk_server_callback` [^psk] |  |  |  | :white_check_mark: |
+| `SSL_CTX_set_psk_use_session_callback`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_purpose`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_quiet_shutdown`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_set_record_padding_callback`  |  |  |  | :exclamation: [^stub] |
@@ -227,7 +227,7 @@
 | `SSL_CTX_use_certificate_ASN1`  |  |  |  | :white_check_mark: |
 | `SSL_CTX_use_certificate_chain_file`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_CTX_use_certificate_file`  | :white_check_mark: |  |  | :white_check_mark: |
-| `SSL_CTX_use_psk_identity_hint` [^psk] |  |  |  | :exclamation: [^stub] |
+| `SSL_CTX_use_psk_identity_hint` [^psk] |  |  |  | :white_check_mark: |
 | `SSL_CTX_use_serverinfo`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_use_serverinfo_ex`  |  |  |  | :exclamation: [^stub] |
 | `SSL_CTX_use_serverinfo_file`  |  |  |  | :exclamation: [^stub] |
@@ -262,7 +262,7 @@
 | `SSL_SESSION_set1_hostname`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_set1_id`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_SESSION_set1_id_context`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_SESSION_set1_master_key`  |  |  |  | :exclamation: [^stub] |
+| `SSL_SESSION_set1_master_key`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_set1_ticket_appdata`  |  |  |  | :exclamation: [^stub] |
 | `SSL_SESSION_set_cipher`  |  |  |  | :white_check_mark: |
 | `SSL_SESSION_set_ex_data`  |  |  |  | :white_check_mark: |
@@ -392,8 +392,8 @@
 | `SSL_get_peer_signature_type_nid`  | :white_check_mark: |  |  | :white_check_mark: |
 | `SSL_get_pending_cipher`  |  |  |  | :white_check_mark: |
 | `SSL_get_privatekey`  | :white_check_mark: |  | :white_check_mark: | :white_check_mark: |
-| `SSL_get_psk_identity` [^psk] |  |  |  | :exclamation: [^stub] |
-| `SSL_get_psk_identity_hint` [^psk] |  |  |  | :exclamation: [^stub] |
+| `SSL_get_psk_identity` [^psk] |  |  |  | :white_check_mark: |
+| `SSL_get_psk_identity_hint` [^psk] |  |  |  | :white_check_mark: |
 | `SSL_get_quiet_shutdown`  |  |  |  | :white_check_mark: |
 | `SSL_get_rbio`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_read_ahead`  |  |  |  | :white_check_mark: |
@@ -524,10 +524,10 @@
 | `SSL_set_num_tickets`  |  |  |  | :white_check_mark: |
 | `SSL_set_options`  |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_set_post_handshake_auth`  |  |  |  | :exclamation: [^stub] |
-| `SSL_set_psk_client_callback` [^psk] |  |  |  | :exclamation: [^stub] |
-| `SSL_set_psk_find_session_callback`  |  |  |  | :exclamation: [^stub] |
-| `SSL_set_psk_server_callback` [^psk] |  |  |  | :exclamation: [^stub] |
-| `SSL_set_psk_use_session_callback`  |  |  |  | :exclamation: [^stub] |
+| `SSL_set_psk_client_callback` [^psk] |  |  |  | :white_check_mark: |
+| `SSL_set_psk_find_session_callback`  |  |  |  | :white_check_mark: |
+| `SSL_set_psk_server_callback` [^psk] |  |  |  | :white_check_mark: |
+| `SSL_set_psk_use_session_callback`  |  |  |  | :white_check_mark: |
 | `SSL_set_purpose`  |  |  |  | :white_check_mark: |
 | `SSL_set_quic_tls_cbs`  |  |  |  | :white_check_mark: |
 | `SSL_set_quic_tls_early_data_enabled`  |  |  |  | :white_check_mark: |
@@ -580,7 +580,7 @@
 | `SSL_use_certificate_ASN1`  |  |  |  | :white_check_mark: |
 | `SSL_use_certificate_chain_file`  |  |  |  | :white_check_mark: |
 | `SSL_use_certificate_file`  |  |  |  | :white_check_mark: |
-| `SSL_use_psk_identity_hint` [^psk] |  |  |  | :exclamation: [^stub] |
+| `SSL_use_psk_identity_hint` [^psk] |  |  |  | :white_check_mark: |
 | `SSL_verify_client_post_handshake`  |  |  |  | :exclamation: [^stub] |
 | `SSL_version`  |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_waiting_for_async`  |  |  | :white_check_mark: | :exclamation: [^stub] |

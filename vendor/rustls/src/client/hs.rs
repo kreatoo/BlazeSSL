@@ -59,6 +59,7 @@ struct ExpectServerHello {
     key_shares: Option<tls13::KeyShares>,
     suite: Option<SupportedCipherSuite>,
     ech_state: Option<EchState>,
+    external_psk: Option<tls13::OfferedExternalPsk>,
 }
 
 struct ExpectServerHelloOrHelloRetryRequest {
@@ -195,6 +196,11 @@ fn emit_client_hello_for_retry(
     mut ech_state: Option<EchState>,
 ) -> NextStateOrError<'static> {
     let config = &input.config;
+    if ech_state.is_some() && config.external_psk.is_some() {
+        return Err(Error::General(
+            "external PSKs cannot be offered with ECH".to_owned(),
+        ));
+    }
     // Defense in depth: the ECH state should be None if ECH is disabled based on config
     // builder semantics.
     let forbids_tls12 = cx.common.is_quic() || ech_state.is_some();
@@ -347,6 +353,11 @@ fn emit_client_hello_for_retry(
     // Do we have a SessionID or ticket cached for this host?
     let tls13_session = prepare_resumption(&input.resuming, &mut exts, suite, cx, config);
 
+    let external_psk = match supported_versions.tls13 {
+        true => tls13::prepare_external_psk(config, suite, cx, &mut exts)?,
+        false => None,
+    };
+
     // Extensions MAY be randomized
     // but they also need to keep the same order as the previous ClientHello
     exts.order_seed = input.hello.extension_order_seed;
@@ -440,6 +451,10 @@ fn emit_client_hello_for_retry(
         _ => None,
     };
 
+    if let Some(external) = &external_psk {
+        tls13::fill_in_external_psk_binder(external, &transcript_buffer, &mut chp);
+    }
+
     let ch = Message {
         version: match retryreq {
             // <https://datatracker.ietf.org/doc/html/rfc8446#section-5.1>:
@@ -504,6 +519,7 @@ fn emit_client_hello_for_retry(
         key_shares,
         suite,
         ech_state,
+        external_psk,
     };
 
     Ok(if supported_versions.tls13 && retryreq.is_none() {
@@ -815,6 +831,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
                 self.key_shares,
                 &m,
                 self.ech_state,
+                self.external_psk,
                 self.input,
             ),
             #[cfg(feature = "tls12")]

@@ -114,7 +114,7 @@ mod tests {
     fn a_setting_on_the_context_stops_later_connections() {
         let ctx = _SSL_CTX_new(_TLS_method());
         let before = _SSL_new(ctx);
-        _SSL_CTX_set_psk_server_callback(ctx.cast(), callback());
+        _SSL_CTX_set_security_callback(ctx.cast(), callback());
         let after = _SSL_new(ctx);
         assert!(!refuses(before));
         assert!(refuses(after));
@@ -127,9 +127,9 @@ mod tests {
     fn removing_the_setting_allows_connections_again() {
         let ctx = _SSL_CTX_new(_TLS_method());
         let ssl = _SSL_new(ctx);
-        _SSL_set_psk_client_callback(ssl.cast(), callback());
+        _SSL_set_security_callback(ssl.cast(), callback());
         assert!(refuses(ssl));
-        _SSL_set_psk_client_callback(ssl.cast(), ptr::null_mut());
+        _SSL_set_security_callback(ssl.cast(), ptr::null_mut());
         assert!(!refuses(ssl));
         _SSL_free(ssl);
         _SSL_CTX_free(ctx);
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn settings_on_a_null_object_are_ignored() {
-        _SSL_CTX_set_psk_server_callback(ptr::null_mut(), callback());
-        _SSL_set_psk_client_callback(ptr::null_mut(), callback());
+        _SSL_CTX_set_security_callback(ptr::null_mut(), callback());
+        _SSL_set_security_callback(ptr::null_mut(), callback());
     }
 }

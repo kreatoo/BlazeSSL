@@ -1067,6 +1067,23 @@ impl NotThreadSafe<Ssl> {
         }
     }
 
+    /// Ask the client's PSK callbacks for the first ClientHello, before the connection is made. Only
+    /// a client that offers TLS 1.3 asks them, as in OpenSSL.
+    fn prepare_client_psk(&self) -> Result<(), Stop> {
+        let (callbacks, pointer, offers_tls13) = {
+            let ssl = self.get();
+            (ssl.psk_client, ssl.pointer, crate::psk::offers_tls13(&ssl))
+        };
+        // One from a handshake that did not start is out of date.
+        self.get_mut().psk_offer = None;
+        if !callbacks.is_set() || !offers_tls13 {
+            return Ok(());
+        }
+        let offer = crate::psk::first_offer(pointer, callbacks).map_err(Stop::broken)?;
+        self.get_mut().psk_offer = Some(offer);
+        Ok(())
+    }
+
     /// Run the handshake to its end, if it is not there yet.
     fn finish_handshake(&self) -> Result<(), Stop> {
         if self.get().status.failed {
@@ -1081,6 +1098,15 @@ impl NotThreadSafe<Ssl> {
 
         // OpenSSL does this too, so that `SSL_get_error` finds only new errors.
         unsafe { ERR_clear_error() };
+
+        // The client's callbacks may use the connection, so they run before it is borrowed.
+        let client_start = {
+            let ssl = self.get();
+            matches!(ssl.conn, ConnState::Nothing) && !ssl.is_server()
+        };
+        if client_start {
+            self.prepare_client_psk()?;
+        }
 
         {
             let mut ssl = self.get_mut();

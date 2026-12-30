@@ -111,6 +111,7 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
             max_fragment_size: None,
             block_padding: 0,
             handshake_padding: 0,
+            external_psk: None,
             #[cfg(feature = "std")]
             session_storage: handy::ServerSessionMemoryCache::new(256),
             #[cfg(not(feature = "std"))]

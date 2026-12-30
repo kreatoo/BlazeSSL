@@ -160,6 +160,12 @@ fn padding() {
 
 #[test]
 #[ignore]
+fn psk() {
+    compare("psk");
+}
+
+#[test]
+#[ignore]
 fn sigalgs() {
     compare("sigalgs");
 }

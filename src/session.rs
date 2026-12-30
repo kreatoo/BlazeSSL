@@ -90,6 +90,9 @@ pub struct SessionExtra {
     /// Whether a client's TLS 1.2 session used the extended master secret. A server's is in its
     /// encoding, where `extended_master_secret` reads it.
     pub extended_ms: bool,
+    /// From `SSL_SESSION_set1_master_key`. It is what `master_key` returns, and the secret when the
+    /// session is used as an external PSK.
+    pub application_master_key: Option<Vec<u8>>,
 }
 
 impl Default for SessionExtra {
@@ -113,6 +116,7 @@ impl Default for SessionExtra {
             is_client: false,
             token: None,
             extended_ms: false,
+            application_master_key: None,
         }
     }
 }
@@ -132,12 +136,27 @@ impl SslSession {
     /// The TLS 1.2 master secret, which OpenSSL calls the master key. Only a server's session has
     /// it: rustls keeps a client's secret where nothing can read it.
     pub(crate) fn master_key(&self) -> Option<Vec<u8>> {
+        if let Some(key) = &self.extra.application_master_key {
+            return Some(key.clone());
+        }
         if self.extra.is_client {
             return None;
         }
         let parsed = ServerValue::parse(&self.value);
         let is_tls12 = c_int::from(parsed.version) == TLS1_2;
         (is_tls12 && !parsed.master_secret.is_empty()).then(|| parsed.master_secret.to_vec())
+    }
+
+    /// The master key and the hash of the cipher, which is what the session is as an external PSK.
+    /// OpenSSL takes both from the session. Without a key there is nothing, because anyone could
+    /// use an empty one. OpenSSL allows that.
+    pub(crate) fn psk_parts(&self) -> Option<(Vec<u8>, rustls::crypto::hash::HashAlgorithm)> {
+        let cipher = unsafe { self.extra.cipher.as_ref() }?;
+        let hash = crate::psk::hash_of(cipher)?;
+        // Only one that was set, and not the secret of a TLS 1.2 session.
+        let key = self.extra.application_master_key.clone();
+        let key = key.filter(|key| !key.is_empty())?;
+        Some((key, hash))
     }
 
     pub(crate) fn extended_master_secret(&self) -> bool {
@@ -179,6 +198,7 @@ impl SslSession {
             is_client: extra.is_client,
             token: None,
             extended_ms: extra.extended_ms,
+            application_master_key: extra.application_master_key.clone(),
         };
         copy
     }
@@ -364,6 +384,9 @@ pub(crate) fn wipe(secret: &mut [u8]) {
 impl Drop for SslSession {
     fn drop(&mut self) {
         wipe(&mut self.value);
+        if let Some(key) = self.extra.application_master_key.as_mut() {
+            wipe(key);
+        }
     }
 }
 

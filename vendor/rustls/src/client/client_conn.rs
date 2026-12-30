@@ -22,6 +22,7 @@ use crate::msgs::enums::NamedGroup;
 use crate::msgs::handshake::ClientExtensionsInput;
 use crate::msgs::persist;
 use crate::suites::{ExtractedSecrets, SupportedCipherSuite};
+use crate::psk::OffersExternalPsk;
 use crate::sync::Arc;
 #[cfg(feature = "std")]
 use crate::time_provider::DefaultTimeProvider;
@@ -220,6 +221,10 @@ pub struct ClientConfig {
     /// The block size that TLS 1.3 handshake and alert records are padded to, as for
     /// `block_padding`. Zero, the default, adds no padding.
     pub handshake_padding: usize,
+
+    /// The external PSK to offer in TLS1.3 handshakes, which the server may select instead of
+    /// certificates. See [`crate::psk`]. The default is `None`, which offers none.
+    pub external_psk: Option<Arc<dyn OffersExternalPsk>>,
 
     /// How to decide what client auth certificate/keys to use.
     pub client_auth_cert_resolver: Arc<dyn ResolvesClientCert>,

@@ -59,16 +59,8 @@ SSL_write_ex2 0 out=5p  # outputs only: callers may read them after a failure
 # Security settings that must not be ignored
 SSL_CTX_set_allow_early_data_cb 0 refuse=ctx  # returns void, so failure cannot be reported; decides whether replayable data is accepted
 SSL_CTX_set_not_resumable_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; forbids resuming some sessions
-SSL_CTX_set_psk_client_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
-SSL_CTX_set_psk_find_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
-SSL_CTX_set_psk_server_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
-SSL_CTX_set_psk_use_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; authenticates the peer by shared key
 SSL_CTX_set_record_padding_callback 0 refuse=ctx  # returns void, so failure cannot be reported; hides message lengths
 SSL_CTX_set_security_callback 0 refuse=ctx  # returns void, so failure cannot be reported; adds the application's own security policy
 SSL_set_allow_early_data_cb 0 refuse=ssl  # returns void, so failure cannot be reported; decides whether replayable data is accepted
 SSL_set_not_resumable_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; forbids resuming some sessions
-SSL_set_psk_client_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
-SSL_set_psk_find_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
-SSL_set_psk_server_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
-SSL_set_psk_use_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; authenticates the peer by shared key
 SSL_set_security_callback 0 refuse=ssl  # returns void, so failure cannot be reported; adds the application's own security policy

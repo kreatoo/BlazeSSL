@@ -49,6 +49,7 @@ mod key_log;
 #[allow(non_camel_case_types, dead_code)]
 mod miri;
 mod not_thread_safe;
+mod psk;
 mod quic;
 mod session;
 mod sign;
@@ -661,6 +662,11 @@ pub struct SslContext {
     servername_callback: callbacks::ServerNameCallbackConfig,
     info_callback: callbacks::InfoCallbackConfig,
     client_hello_callback: callbacks::ClientHelloCallbackConfig,
+    /// From `SSL_CTX_set_psk_client_callback` and its relatives. Copied into each `SSL`.
+    psk_client: psk::ClientCallbacks,
+    psk_server: psk::ServerCallbacks,
+    /// From `SSL_CTX_use_psk_identity_hint`. Copied into each `SSL`.
+    psk_hint: Option<CString>,
     auth_keys: sign::CertifiedKeySet,
     groups: Vec<&'static dyn SupportedKxGroup>,
     group_tuples: Vec<usize>,
@@ -725,6 +731,9 @@ impl SslContext {
             servername_callback: callbacks::ServerNameCallbackConfig::default(),
             info_callback: callbacks::InfoCallbackConfig::default(),
             client_hello_callback: callbacks::ClientHelloCallbackConfig::default(),
+            psk_client: psk::ClientCallbacks::default(),
+            psk_server: psk::ServerCallbacks::default(),
+            psk_hint: None,
             auth_keys: sign::CertifiedKeySet::default(),
             groups: parsed_groups.groups,
             group_tuples: parsed_groups.tuples,
@@ -1171,6 +1180,14 @@ struct Ssl {
     info_callback: callbacks::InfoCallbackConfig,
     servername_callback: callbacks::ServerNameCallbackConfig,
     client_hello_callback: callbacks::ClientHelloCallbackConfig,
+    psk_client: psk::ClientCallbacks,
+    psk_server: psk::ServerCallbacks,
+    /// Kept as `SSL_use_psk_identity_hint` sets it. Only a TLS 1.2 PSK would send it, and that is
+    /// not implemented, so nothing reads it.
+    #[allow(dead_code)]
+    psk_hint: Option<CString>,
+    /// The offer that the next client connection makes, see `prepare_client_psk`.
+    psk_offer: Option<Arc<dyn rustls::psk::OffersExternalPsk>>,
     sni_server_name: Option<ServerName<'static>>,
     server_name: Option<CString>,
     bio: Option<bio::Bio>,
@@ -1279,6 +1296,10 @@ impl Ssl {
             info_callback: callbacks::InfoCallbackConfig::default(),
             servername_callback: inner.servername_callback.clone(),
             client_hello_callback: inner.client_hello_callback.clone(),
+            psk_client: inner.psk_client,
+            psk_server: inner.psk_server,
+            psk_hint: inner.psk_hint.clone(),
+            psk_offer: None,
             sni_server_name: None,
             server_name: None,
             bio: None,
@@ -1918,6 +1939,8 @@ impl Ssl {
         config.send_tls13_tickets = self.num_tickets;
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
         config.session_storage = cache.clone();
+        // Without a certificate, a PSK is the only way to authenticate. See `psk::ServerCallbacks`.
+        config.external_psk = self.psk_server.finder(!self.auth_keys.has_certificate());
         if let Some(log) = self.key_log() {
             config.key_log = log;
         }

@@ -446,19 +446,28 @@ impl ExpectClientHello {
                 .cert_resolver
                 .resolve(client_hello);
 
-            certkey.ok_or_else(|| {
-                cx.common.send_fatal_alert(
-                    AlertDescription::AccessDenied,
-                    Error::General("no server certificate chain resolved".to_owned()),
-                )
-            })?
+            // Without a certificate, a TLS1.3 handshake can still use an external PSK, which is
+            // only known once the cipher suite is chosen: `CompleteClientHelloHandling` decides.
+            certkey
         };
-        let certkey = ActiveCertifiedKey::from_certified_key(&certkey);
+        if certkey.is_none()
+            && (self.config.external_psk.is_none() || version != ProtocolVersion::TLSv1_3)
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::AccessDenied,
+                Error::General("no server certificate chain resolved".to_owned()),
+            ));
+        }
+        let certkey = certkey
+            .as_deref()
+            .map(ActiveCertifiedKey::from_certified_key);
 
         let (suite, skxg) = self
             .choose_suite_and_kx_group(
                 version,
-                certkey.get_key().algorithm(),
+                certkey
+                    .as_ref()
+                    .map_or(SignatureAlgorithm::Anonymous, |key| key.get_key().algorithm()),
                 cx.common.protocol,
                 client_hello
                     .named_groups
@@ -528,25 +537,33 @@ impl ExpectClientHello {
             }
             .handle_client_hello(cx, certkey, m, client_hello, skxg, sig_schemes),
             #[cfg(feature = "tls12")]
-            SupportedCipherSuite::Tls12(suite) => tls12::CompleteClientHelloHandling {
-                config: self.config,
-                transcript,
-                session_id: self.session_id,
-                suite,
-                using_ems: self.using_ems,
-                randoms,
-                send_ticket: self.send_tickets > 0,
-                extra_exts: self.extra_exts,
+            SupportedCipherSuite::Tls12(suite) => {
+                let certkey = certkey.ok_or_else(|| {
+                    cx.common.send_fatal_alert(
+                        AlertDescription::AccessDenied,
+                        Error::General("no server certificate chain resolved".to_owned()),
+                    )
+                })?;
+                tls12::CompleteClientHelloHandling {
+                    config: self.config,
+                    transcript,
+                    session_id: self.session_id,
+                    suite,
+                    using_ems: self.using_ems,
+                    randoms,
+                    send_ticket: self.send_tickets > 0,
+                    extra_exts: self.extra_exts,
+                }
+                .handle_client_hello(
+                    cx,
+                    certkey,
+                    m,
+                    client_hello,
+                    skxg,
+                    sig_schemes,
+                    tls13_enabled,
+                )
             }
-            .handle_client_hello(
-                cx,
-                certkey,
-                m,
-                client_hello,
-                skxg,
-                sig_schemes,
-                tls13_enabled,
-            ),
         }
     }
 
@@ -609,7 +626,7 @@ impl ExpectClientHello {
             return Err(PeerIncompatible::NoKxGroupsInCommon);
         }
 
-        let mut suitable_suites_iter = self
+        let suitable_suites_iter = self
             .config
             .provider
             .cipher_suites
@@ -632,18 +649,39 @@ impl ExpectClientHello {
         // proposes FFDHE4096 and we only support FFDHE2048), so we ignore that requirement here,
         // and continue to send HandshakeFailure.
 
-        let suite = if self.config.ignore_client_order {
-            suitable_suites_iter.find(|suite| client_suites.contains(&suite.suite()))
+        // As OpenSSL does for a server with a PSK callback, prefer a SHA-256 suite among the
+        // TLS1.3 ones, since an external PSK is most likely to have that hash function.
+        let prefer_sha256 = selected_version == ProtocolVersion::TLSv1_3
+            && self
+                .config
+                .external_psk
+                .as_ref()
+                .is_some_and(|psk| psk.prefers_sha256());
+        let candidates = if self.config.ignore_client_order {
+            suitable_suites_iter
+                .filter(|suite| client_suites.contains(&suite.suite()))
+                .collect::<Vec<_>>()
         } else {
             let suitable_suites = suitable_suites_iter.collect::<Vec<_>>();
             client_suites
                 .iter()
-                .find_map(|client_suite| {
+                .filter_map(|client_suite| {
                     suitable_suites
                         .iter()
                         .find(|x| *client_suite == x.suite())
+                        .copied()
                 })
-                .copied()
+                .collect::<Vec<_>>()
+        };
+        let suite = match prefer_sha256 {
+            true => candidates
+                .iter()
+                .find(|suite| {
+                    suite.hash_provider().algorithm() == crate::crypto::hash::HashAlgorithm::SHA256
+                })
+                .or(candidates.first())
+                .copied(),
+            false => candidates.first().copied(),
         }
         .ok_or(PeerIncompatible::NoCipherSuitesInCommon)?;
 

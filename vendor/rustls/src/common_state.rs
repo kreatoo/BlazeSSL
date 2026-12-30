@@ -31,6 +31,7 @@ use crate::{quic, record_layer};
 pub struct CommonState {
     pub(crate) negotiated_version: Option<ProtocolVersion>,
     pub(crate) handshake_kind: Option<HandshakeKind>,
+    pub(crate) external_psk_used: bool,
     pub(crate) side: Side,
     pub(crate) record_layer: record_layer::RecordLayer,
     pub(crate) suite: Option<SupportedCipherSuite>,
@@ -75,6 +76,7 @@ impl CommonState {
         Self {
             negotiated_version: None,
             handshake_kind: None,
+            external_psk_used: false,
             side,
             record_layer: record_layer::RecordLayer::new(),
             suite: None,
@@ -213,6 +215,13 @@ impl CommonState {
     /// handshake occurred.
     pub fn handshake_kind(&self) -> Option<HandshakeKind> {
         self.handshake_kind
+    }
+
+    /// Whether an external PSK authenticated the handshake, instead of certificates.
+    ///
+    /// Such a handshake has no peer certificates.
+    pub fn external_psk_used(&self) -> bool {
+        self.external_psk_used
     }
 
     pub(crate) fn is_tls13(&self) -> bool {
