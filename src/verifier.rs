@@ -362,7 +362,8 @@ impl Verifier {
             return self.check_rsa_pss_pss(input.message, dss);
         }
         // `verify_tls13_signature` accepts a raw SPKI, so webpki need not parse the cert.
-        let signer = SignerPublicKey::RawPublicKey(&self.state.peer_key.lock().unwrap());
+        let key = self.state.peer_key.lock().unwrap();
+        let signer = SignerPublicKey::RawPublicKey(&key);
         let raw = SignatureVerificationInput::new(input.message, &signer, dss);
         verify_tls13_signature(&raw, &self.provider.signature_verification_algorithms)
     }

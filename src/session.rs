@@ -905,6 +905,7 @@ MC4CAQAwBQYDK2VwBCIEIDPmptgmWllakt4+VRnmRnTYWiDKOGa+KEgtBSSN3I7M\n\
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls AWS-LC
     fn parses_a_server_value_rustls_made() {
         let (cert, key) = cert_and_key();
         let server_values = Arc::new(Mutex::new(Vec::new()));
@@ -938,6 +939,7 @@ MC4CAQAwBQYDK2VwBCIEIDPmptgmWllakt4+VRnmRnTYWiDKOGa+KEgtBSSN3I7M\n\
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // calls AWS-LC
     fn parses_client_values_rustls_made() {
         for tls13 in [false, true] {
             let (cert, key) = cert_and_key();
