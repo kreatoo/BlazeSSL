@@ -46,16 +46,22 @@ impl ExData {
         !self.owner.is_null()
     }
 
-    /// Free the data in place, so that the free callbacks can still read it.
+    /// Free `data`, which belongs to the `SSL_SESSION` that `owner` points to.
     ///
     /// # Safety
-    /// `this` must point to a value that nothing else uses at the same time.
-    pub(crate) unsafe fn release(this: *mut Self) {
-        let (ty, owner) = ((*this).ty, (*this).owner);
-        if !owner.is_null() {
-            CRYPTO_free_ex_data(ty, owner, ptr::addr_of_mut!((*this).ex_data));
-            (*this).owner = ptr::null_mut();
-        }
+    /// Nothing may use or free `data` after this.
+    pub(crate) unsafe fn free_session_data(owner: *mut c_void, data: RawExData) {
+        let mut data = CRYPTO_EX_DATA {
+            ctx: data.ctx,
+            sk: data.sk,
+        };
+        CRYPTO_free_ex_data(CRYPTO_EX_INDEX_SSL_SESSION, owner, &mut data);
+    }
+
+    /// Have no data, without freeing what there was.
+    pub(crate) fn forget(&mut self) {
+        self.ex_data = CRYPTO_EX_DATA::default();
+        self.owner = ptr::null_mut();
     }
 
     /// The value itself, to copy from while the object that holds it is not locked.

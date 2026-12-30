@@ -49,7 +49,7 @@ unsafe impl<T> Sync for NotThreadSafe<T> {}
 pub struct Shared<T> {
     lock: RwLock<T>,
     /// Called just before the value is dropped.
-    on_drop: Option<fn(&Self)>,
+    on_drop: Option<fn(&mut T)>,
 }
 
 impl<T> Shared<T> {
@@ -60,7 +60,7 @@ impl<T> Shared<T> {
         }
     }
 
-    pub(crate) fn with_last(value: T, on_drop: fn(&Self)) -> Self {
+    pub(crate) fn with_last(value: T, on_drop: fn(&mut T)) -> Self {
         let mut shared = Self::new(value);
         shared.on_drop = Some(on_drop);
         shared
@@ -79,7 +79,7 @@ impl<T> Shared<T> {
 impl<T> Drop for Shared<T> {
     fn drop(&mut self) {
         if let Some(on_drop) = self.on_drop {
-            on_drop(self);
+            on_drop(self.lock.get_mut().unwrap_or_else(|err| err.into_inner()));
         }
     }
 }

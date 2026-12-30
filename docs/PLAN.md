@@ -52,7 +52,8 @@ Phase 1:
 - [x] The `SSL_ctrl` commands that programs use
 - [x] Protocol versions switched off through `SSL_set_options`
 - [x] Client sessions: `SSL_get1_session` and `SSL_set_session`
-- [ ] First benchmark, and the choice of crypto library
+- [x] First benchmark, see [BENCHMARKS.md](BENCHMARKS.md)
+- [ ] The choice of crypto library
 
 ## Design rules
 

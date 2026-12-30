@@ -114,4 +114,7 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
       - run: rustup override set "nightly-$(curl -s https://rust-lang.github.io/rustup-components-history/x86_64-unknown-linux-gnu/miri)"
       - run: rustup component add miri
+      # Sessions expire, so their tests read the clock, which Miri hides unless told not to.
       - run: cargo miri test
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation

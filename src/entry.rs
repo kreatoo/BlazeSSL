@@ -25,7 +25,7 @@ use crate::error::{ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
 use crate::evp_pkey::EvpPkey;
 use crate::ex_data::ExData;
 use crate::ffi::{
-    clone_arc, cstr_from_ptr, donated_arc, free_arc, free_box, string_from_cstring, to_arc_mut_ptr,
+    clone_arc, cstr_from_ptr, donated_arc, free_box, string_from_cstring, to_arc_mut_ptr,
     to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice, try_output,
     try_ref_from_ptr, try_slice, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
 };

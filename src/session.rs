@@ -344,18 +344,40 @@ impl Drop for SslSession {
 
 /// A new `SSL_SESSION`. All are made with this.
 pub(crate) fn shared(session: SslSession) -> Arc<Shared<SslSession>> {
-    Arc::new(Shared::with_last(session, free_application_data))
+    Arc::new(Shared::with_last(session, free_moved))
+}
+
+/// `SSL_SESSION_free`.
+pub(crate) fn release(session: Arc<Shared<SslSession>>) {
+    // If this is the only reference, no other thread can make another one.
+    if Arc::strong_count(&session) == 1 {
+        free_application_data(&session);
+    }
 }
 
 /// Let the application free its data while the session can still be used: its callback may call
 /// `SSL_SESSION` functions, which take and release references.
-fn free_application_data(session: &Shared<SslSession>) {
-    // This is the data of an `Arc` whose count has reached zero, which would be reached again.
-    // The count does not matter once the data is being dropped.
-    unsafe { Arc::increment_strong_count(ptr::from_ref(session)) };
-    let ex_data = ptr::from_mut(&mut session.get_mut().extra.ex_data);
-    // SAFETY: nothing else has this session, and the lock is not held while the callback runs.
-    unsafe { ExData::release(ex_data) };
+fn free_application_data(session: &Arc<Shared<SslSession>>) {
+    // The callbacks can still read the data, so it stays where it is until they are done.
+    let data = session.get().extra.ex_data.raw();
+    let initialised = session.get().extra.ex_data.is_initialised();
+    if initialised {
+        // SAFETY: the session keeps its data until `forget`, which does not free it again.
+        unsafe { ExData::free_session_data(Arc::as_ptr(session) as *mut c_void, data) };
+        session.get_mut().extra.ex_data.forget();
+    }
+}
+
+/// The same, when the last reference was released in some other way.
+///
+/// The memory of the session is going away, and references to it cannot be taken again. So the
+/// callbacks get the session at a new address.
+fn free_moved(session: &mut SslSession) {
+    if !session.extra.ex_data.is_initialised() {
+        return;
+    }
+    let moved = std::mem::replace(session, SslSession::empty(Vec::new(), 0));
+    free_application_data(&Arc::new(Shared::new(moved)));
 }
 
 /// The start of the encoding of a client's session.

@@ -67,7 +67,7 @@ pub extern "C" fn CRYPTO_new_ex_data(
 }
 
 #[no_mangle]
-pub extern "C" fn CRYPTO_free_ex_data(ty: c_int, owner: *mut c_void, ed: *mut [*mut c_void; 2]) {
+pub extern "C" fn CRYPTO_free_ex_data(_ty: c_int, owner: *mut c_void, ed: *mut [*mut c_void; 2]) {
     let marker: [*mut c_void; 2] = unsafe { ptr::read(ed) };
     assert!(marker[0] == owner);
     assert!(marker[1] == owner);
@@ -85,6 +85,19 @@ pub extern "C" fn OPENSSL_sk_push(st: *mut OPENSSL_STACK, data: *const c_void) -
     let stack = unsafe { &mut *st };
     stack.0.push(data);
     stack.0.len() as c_int
+}
+
+/// For empty stacks only, as Miri cannot call what frees the elements.
+#[no_mangle]
+pub extern "C" fn OPENSSL_sk_pop_free(
+    ptr: *mut OPENSSL_STACK,
+    _free: Option<unsafe extern "C" fn(*mut c_void)>,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    let stack = unsafe { Box::from_raw(ptr) };
+    assert!(stack.0.is_empty());
 }
 
 #[no_mangle]

@@ -1,0 +1,43 @@
+# Benchmarks
+
+## First round, December 2026
+
+`openssl-bench` runs as one compiled program, with OpenSSL's libssl and then with ours. Release builds, commit
+`4a8fcf4`, in a virtual machine on a Xeon E-2246G (AES-NI and AVX2, no AVX-512), on one core. Medians of five
+rounds, which mostly differ by less than 5%. Client and server run in one process and pass data through memory, so
+system calls and the network are not measured.
+
+Relative speed, ours to OpenSSL. More than 1 means that ours is faster.
+
+| | OpenSSL 3.5 | OpenSSL 4.0 |
+|---|---:|---:|
+| Send, TLS 1.3 AES-128-GCM | 1.06 | 1.04 |
+| Send, TLS 1.3 AES-256-GCM | 1.04 | 1.04 |
+| Send, TLS 1.3 ChaCha20 | 1.04 | 1.03 |
+| Send, 1 KiB at a time | 1.00 | 0.96 |
+| Receive, TLS 1.3 AES-128-GCM | 0.73 | 0.77 |
+| Receive, TLS 1.3 AES-256-GCM | 0.78 | 0.77 |
+| Receive, TLS 1.3 ChaCha20 | 0.88 | 0.87 |
+| Receive, 1 KiB at a time | 0.68 | 0.64 |
+| Full handshake, TLS 1.3, RSA, server | 1.18 | 1.16 |
+| Full handshake, TLS 1.3, RSA, client | 1.06 | 1.05 |
+| Full handshake, TLS 1.3, ECDSA, server | 1.52 | 1.47 |
+| Full handshake, TLS 1.3, ECDSA, client | 1.00 | 1.00 |
+| Full handshake, TLS 1.2, RSA, server | 1.10 | 1.08 |
+| Full handshake, TLS 1.2, RSA, client | 1.07 | 1.05 |
+| Resumed with a ticket, TLS 1.3, server | 1.51 | 1.42 |
+| Resumed with a ticket, TLS 1.3, client | 1.86 | 1.75 |
+| Resumed with a ticket, TLS 1.2, server | 1.24 | 1.09 |
+| Resumed with a ticket, TLS 1.2, client | 0.53 | 0.46 |
+
+Peak memory of a process with 1000 connections is 57 MB with ours and 90 MB with OpenSSL.
+
+For resumption with TLS 1.3 the program was changed to use a new ticket each time, with both libraries.
+
+What a profile shows about the two slow cases:
+
+- **Receiving.** Encryption takes the same share of the time as when sending, so it is not the cause. rustls reads at
+  most 4 KiB at a time and grows its buffer for each record, and it copies the data once more than OpenSSL. With
+  sockets, this also means more system calls.
+- **Resuming with TLS 1.2 as a client.** We read the ticket out of rustls's debugging output, because it has no other
+  way to get it, and that takes a third of the time.

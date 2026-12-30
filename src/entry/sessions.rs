@@ -638,6 +638,8 @@ entry! {
 
 entry! {
     pub fn _SSL_SESSION_free(sess: *mut SSL_SESSION) {
-        free_arc(sess);
+        if let Some(sess) = donated_arc(sess) {
+            session::release(sess);
+        }
     }
 }

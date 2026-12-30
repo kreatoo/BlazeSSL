@@ -90,10 +90,9 @@ pub struct TicketKeyState {
 impl TicketKeyState {
     pub fn new() -> Self {
         let mut keys = [0u8; TICKET_KEYS_LEN];
-        #[cfg(not(miri))]
-        let keys_usable = unsafe { RAND_bytes(keys.as_mut_ptr(), keys.len() as c_int) } == 1;
-        #[cfg(miri)]
-        let keys_usable = false;
+        // Miri cannot call libcrypto
+        let keys_usable =
+            !cfg!(miri) && unsafe { RAND_bytes(keys.as_mut_ptr(), keys.len() as c_int) } == 1;
         Self {
             keys,
             keys_usable,
