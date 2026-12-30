@@ -248,6 +248,11 @@ impl Bio {
         self.record_limit.header_used == 0 && self.record_limit.body_remaining == 0
     }
 
+    /// Whether there is more to read of a record, and its header is one that TLS allows.
+    pub fn inside_good_record(&self) -> bool {
+        self.record_limit.inside_good_record()
+    }
+
     /// Make the `BIO` for reading look as if it had nothing more, so that the application waits.
     pub fn pretend_read_blocked(&mut self) {
         const BIO_RETRY_FLAGS: c_int = 0x0f;
@@ -340,6 +345,15 @@ impl RecordLimit {
             0 => Self::HEADER_LEN - self.header_used,
             body => body,
         }
+    }
+
+    fn inside_good_record(&self) -> bool {
+        const MAX_BODY: usize = 16384 + 2048;
+        if self.header_used > 0 {
+            return true;
+        }
+        let [typ, major, ..] = self.header;
+        (1..=MAX_BODY).contains(&self.body_remaining) && matches!(typ, 20..=23) && major == 3
     }
 
     /// Account for `data`, which was just read from the transport.
@@ -632,6 +646,28 @@ mod tests {
         // header first, then the body: two reads, and never more.
         assert_eq!(drive(&mut limit, &record(64), usize::MAX), 2);
         assert_eq!(limit.allowance(), RecordLimit::HEADER_LEN);
+    }
+
+    #[test]
+    fn waits_for_the_rest_of_good_records_only() {
+        let after = |data: &[u8]| {
+            let mut limit = RecordLimit::default();
+            limit.update(data);
+            limit.inside_good_record()
+        };
+        assert!(after(b"\x17\x03"));
+        assert!(after(b"\x17\x03\x03\x48\x00"));
+        // too long, empty, and two that are not TLS
+        assert!(!after(b"\x17\x03\x03\x48\x01"));
+        assert!(!after(b"\x17\x03\x03\x00\x00"));
+        assert!(!after(b"\x18\x03\x03\x00\x01"));
+        assert!(!after(b"\x17\x02\x03\x00\x01"));
+
+        let mut limit = RecordLimit::default();
+        limit.update(&record(64)[..5]);
+        assert!(limit.inside_good_record());
+        limit.update(&record(64)[5..]);
+        assert!(!limit.inside_good_record());
     }
 
     #[test]

@@ -66,6 +66,31 @@ calls per record too, which this does not measure.
 What is left when receiving is mostly copying: rustls decrypts in its own buffer, moves the data to another one, and
 copies it to the application from there. Its unbuffered API could avoid that.
 
+## Where the time goes when receiving
+
+One `SSL_read` of a whole record, TLS 1.3, OpenSSL 3.5, medians of five rounds, on the same machine. This is a smaller
+program than `openssl-bench`, which measures nothing but the reads.
+
+| | OpenSSL | Ours before | Ours after |
+|---|---:|---:|---:|
+| AES-128-GCM, 16 KiB | 3246 ns | 3869 ns | 3597 ns |
+| AES-128-GCM, 1 KiB | 578 ns | 872 ns | 645 ns |
+| AES-128-GCM, 100 bytes | 401 ns | 682 ns | 461 ns |
+| AES-256-GCM, 16 KiB | 4108 ns | 4724 ns | 4437 ns |
+| AES-256-GCM, 1 KiB | 622 ns | 914 ns | 695 ns |
+| AES-256-GCM, 100 bytes | 412 ns | 695 ns | 466 ns |
+
+What changed:
+
+- After each call we looked for new session tickets, and copied the host names even if there were none.
+- Each record was processed three times: after its header, after its body, and to see whether there is data.
+- The rustls connection was moved out of the `SSL` and back by value, now by pointer.
+- Release builds use link-time optimization.
+
+rustls on its own needs about 530 ns for 1 KiB with AES-256 when it is given a header and then a body, as we do. With large
+records it is about 10% slower than OpenSSL by itself, because it copies the data once more. Its unbuffered API does
+not, and is as fast as OpenSSL there.
+
 ## Engines
 
 The same machine and program, OpenSSL 3.5, with our library built once for each engine. TLS 1.3 with AES-256-GCM,

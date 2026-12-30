@@ -22,10 +22,23 @@ use crate::error::{self, Error};
 use crate::session::wipe;
 
 /// A rustls connection, over TLS records or for QUIC.
-#[allow(clippy::large_enum_variant)]
+///
+/// It is taken out of the `SSL` and put back by every call, so it must be small.
 pub enum Transport {
-    Tls(Connection),
-    Quic(quic::Connection),
+    Tls(Box<Connection>),
+    Quic(Box<quic::Connection>),
+}
+
+impl From<Connection> for Transport {
+    fn from(conn: Connection) -> Self {
+        Self::Tls(Box::new(conn))
+    }
+}
+
+impl From<quic::Connection> for Transport {
+    fn from(conn: quic::Connection) -> Self {
+        Self::Quic(Box::new(conn))
+    }
 }
 
 impl Deref for Transport {

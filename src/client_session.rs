@@ -29,6 +29,7 @@ use core::cell::RefCell;
 use core::ffi::{c_char, c_int, c_long, c_uint};
 use core::ptr;
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use openssl_sys::{OPENSSL_free, X509_VERIFY_PARAM};
@@ -101,6 +102,8 @@ struct ClientState {
 struct Received {
     tls12: Mutex<Option<Tls12ClientSessionValue>>,
     tls13: Mutex<Vec<Tls13ClientSessionValue>>,
+    /// There is something in one of these. Looked at after every read, unlike the others.
+    news: AtomicBool,
     /// The names the certificate was checked for, which may have changed since the `ClientHello`.
     verified: Mutex<Option<Names>>,
 }
@@ -130,6 +133,7 @@ impl ClientSessionStore for Store {
 
     fn set_tls12_session(&self, _: ServerName<'static>, value: Tls12ClientSessionValue) {
         *lock(&self.received.tls12) = Some(value);
+        self.received.news.store(true, Ordering::Release);
     }
 
     fn tls12_session(&self, _: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
@@ -148,6 +152,7 @@ impl ClientSessionStore for Store {
 
     fn insert_tls13_ticket(&self, _: ServerName<'static>, value: Tls13ClientSessionValue) {
         lock(&self.received.tls13).push(value);
+        self.received.news.store(true, Ordering::Release);
     }
 
     fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
@@ -529,8 +534,20 @@ impl Ssl {
             ConnState::Server(conn, cache) => (conn, Some(cache)),
             _ => return None,
         };
+        let handshaking = conn.is_handshaking();
+        let completed = !handshaking && !self.session_state.completed;
+        if !completed {
+            // This is so after nearly every read and write.
+            let news = match &self.session_state.client {
+                Some(client) if handshaking => client.received.news.load(Ordering::Acquire),
+                Some(client) => client.received.news.swap(false, Ordering::AcqRel),
+                None => false,
+            };
+            if !news {
+                return None;
+            }
+        }
         let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
-        let completed = !conn.is_handshaking() && !self.session_state.completed;
 
         let side = match (&self.session_state.client, self.is_server()) {
             (_, true) if completed => Side::Server {
@@ -540,7 +557,7 @@ impl Ssl {
             },
             (Some(client), false) => {
                 // A TLS 1.2 value arrives just before the handshake finishes.
-                let tls12 = match conn.is_handshaking() {
+                let tls12 = match handshaking {
                     true => None,
                     false => lock(&client.received.tls12).take(),
                 };

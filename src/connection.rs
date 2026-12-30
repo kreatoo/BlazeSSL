@@ -21,7 +21,7 @@ use openssl_sys::{
     SSL_MODE_ENABLE_PARTIAL_WRITE,
 };
 use rustls::quic::Space;
-use rustls::server::{AcceptedAlert, Acceptor};
+use rustls::server::AcceptedAlert;
 use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion, ServerConfig};
 
 use crate::bio::{self, Bio, Retry, BIO};
@@ -243,6 +243,11 @@ impl<'a> Io<'a> {
             });
         }
 
+        // rustls cannot do anything with a part of a record, except to refuse a bad header.
+        if bio.inside_good_record() {
+            return Ok(());
+        }
+
         let processed = conn.process_new_packets();
         let kind = conn.handshake_kind();
         if let ConnState::Server(_, cache) = &self.conn {
@@ -310,9 +315,10 @@ impl<'a> Io<'a> {
 
     /// Whether there is application data that was received but not read.
     fn has_plaintext(&mut self) -> bool {
-        self.established()
-            .and_then(|conn| conn.process_new_packets().ok())
-            .is_some_and(|state| state.plaintext_bytes_to_read() > 0)
+        self.established().is_some_and(|conn| {
+            let mut reader = conn.reader();
+            matches!(reader.fill_buf(), Ok([_, ..]))
+        })
     }
 
     /// Send the alert for a handshake that failed before there was a rustls connection.
@@ -860,7 +866,7 @@ impl NotThreadSafe<Ssl> {
             let mut ssl = self.get_mut();
             if matches!(ssl.conn, ConnState::Nothing) {
                 match ssl.mode {
-                    ConnMode::Server => ssl.conn = ConnState::Accepting(Acceptor::default()),
+                    ConnMode::Server => ssl.conn = ConnState::Accepting(Box::default()),
                     _ => {
                         if let Err(error) = ssl.init_client_conn() {
                             if let Some(quic) = &mut ssl.quic {
@@ -908,7 +914,7 @@ impl NotThreadSafe<Ssl> {
                     // A client may close right after its last message, without waiting for the
                     // session tickets. It may have sent data before that.
                     Err(Stop::Transport(_))
-                        if matches!(conn, Connection::Server(_)) && bio.peer_is_gone() =>
+                        if matches!(*conn, Connection::Server(_)) && bio.peer_is_gone() =>
                     {
                         self.finished()
                     }
@@ -990,7 +996,7 @@ impl NotThreadSafe<Ssl> {
         };
 
         // The callbacks may look at the client hello, so put it back first.
-        io.conn = ConnState::Accepted(accepted);
+        io.conn = ConnState::Accepted(Box::new(accepted));
         Ok(())
     }
 
@@ -1074,7 +1080,7 @@ impl NotThreadSafe<Ssl> {
             match hello {
                 None => accepted
                     .into_connection(config)
-                    .map(|conn| Transport::Tls(conn.into()))
+                    .map(|conn| Connection::from(conn).into())
                     .map_err(|(error, alert)| (error, alert_record(alert))),
                 Some((hello, params)) => accept_quic(config, &hello, params),
             }
@@ -1259,7 +1265,7 @@ impl NotThreadSafe<Ssl> {
                 accepted = acceptor.accept();
             }
             match accepted {
-                Ok(Some(accepted)) => io.conn = ConnState::Accepted(accepted),
+                Ok(Some(accepted)) => io.conn = ConnState::Accepted(Box::new(accepted)),
                 Ok(None) => {}
                 Err((error, alert)) => {
                     io.send_early_alert(&alert_record(alert));
@@ -1374,7 +1380,7 @@ fn accept_quic(
     let mut conn = rustls::quic::ServerConnection::new(config, version, params)
         .map_err(|error| (error, plain_alert(internal).to_vec()))?;
     match conn.read_hs_in_space(hello, Space::Initial) {
-        Ok(()) => Ok(Transport::Quic(conn.into())),
+        Ok(()) => Ok(rustls::quic::Connection::from(conn).into()),
         Err(error) => {
             let alert = conn.alert().unwrap_or(internal);
             Err((error, plain_alert(alert).to_vec()))

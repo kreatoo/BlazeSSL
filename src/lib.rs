@@ -1131,14 +1131,14 @@ struct Ssl {
     quic: Option<quic::Quic>,
 }
 
-#[allow(clippy::large_enum_variant)]
+/// Small, because every call takes it out of the `SSL` and puts it back.
 enum ConnState {
     Nothing,
     /// The connection is taken out by `connection::Io`, and application code may be running.
     Busy,
     Client(quic::Transport),
-    Accepting(Acceptor),
-    Accepted(Accepted),
+    Accepting(Box<Acceptor>),
+    Accepted(Box<Accepted>),
     Server(quic::Transport, Arc<cache::SingleServerCache>),
 }
 
@@ -1422,7 +1422,7 @@ impl Ssl {
         else {
             return EarlyDataStatus::NotSent;
         };
-        match conn {
+        match &mut **conn {
             Connection::Server(server) => match server.early_data() {
                 Some(_) => EarlyDataStatus::Accepted,
                 None => EarlyDataStatus::NotSent,
@@ -1627,14 +1627,14 @@ impl Ssl {
         let params = self.quic.as_mut().map(quic::Quic::send_params);
         let transport = client_session::offering(schemes, || match params {
             None => ClientConnection::new(config, server_name)
-                .map(|conn| quic::Transport::Tls(conn.into())),
+                .map(|conn| Connection::from(conn).into()),
             Some(params) => rustls::quic::ClientConnection::new(
                 config,
                 rustls::quic::Version::V1,
                 server_name,
                 params,
             )
-            .map(|conn| quic::Transport::Quic(conn.into())),
+            .map(|conn| rustls::quic::Connection::from(conn).into()),
         })
         .map_err(error::Error::from_rustls)?;
 
@@ -1645,7 +1645,7 @@ impl Ssl {
     /// Take out the accepted client hello, with what is needed to answer it.
     fn prepare_server_conn(
         &mut self,
-    ) -> Result<(Accepted, ServerConfig, Arc<cache::SingleServerCache>), error::Error> {
+    ) -> Result<(Box<Accepted>, ServerConfig, Arc<cache::SingleServerCache>), error::Error> {
         self.refused_settings.check()?;
 
         let provider = self.server_crypto_provider();
