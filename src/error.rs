@@ -5,7 +5,9 @@ use std::ffi::{CStr, CString};
 #[cfg(not(miri))]
 use openssl_sys::OpenSSL_version_num;
 use openssl_sys::{ERR_new, ERR_set_error, ERR_RFLAGS_OFFSET, ERR_RFLAG_FATAL};
-use rustls::error::{AlertDescription, ApiMisuse, InvalidMessage, PeerIncompatible, PeerMisbehaved};
+use rustls::error::{
+    AlertDescription, ApiMisuse, InvalidMessage, PeerIncompatible, PeerMisbehaved,
+};
 use rustls::pki_types::pem;
 
 // See openssl/err.h for the source of these magic numbers.
