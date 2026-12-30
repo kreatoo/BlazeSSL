@@ -306,7 +306,7 @@
 | `SSL_client_hello_get1_extensions_present`  |  |  |  | :white_check_mark: |
 | `SSL_client_hello_get_extension_order`  |  |  |  | :white_check_mark: |
 | `SSL_client_hello_isv2`  |  |  |  | :white_check_mark: |
-| `SSL_client_version`  |  |  |  | :exclamation: [^stub] |
+| `SSL_client_version`  |  |  |  | :white_check_mark: |
 | `SSL_compress_certs`  |  |  |  | :exclamation: [^stub] |
 | `SSL_config`  |  |  |  | :exclamation: [^stub] |
 | `SSL_connect`  | :white_check_mark: |  |  | :white_check_mark: |
@@ -346,7 +346,7 @@
 | `SSL_get0_security_ex_data`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_server_cert_type`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get0_verified_chain`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
-| `SSL_get1_builtin_sigalgs`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get1_builtin_sigalgs`  |  |  |  | :white_check_mark: |
 | `SSL_get1_compressed_cert`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get1_peer_certificate`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get1_session`  |  | :white_check_mark: |  | :white_check_mark: |
@@ -363,7 +363,7 @@
 | `SSL_get_ciphers`  |  |  |  | :white_check_mark: |
 | `SSL_get_client_CA_list`  |  |  |  | :white_check_mark: |
 | `SSL_get_client_ciphers`  |  |  |  | :white_check_mark: |
-| `SSL_get_client_random`  |  |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_get_client_random`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_get_conn_close_info`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_current_cipher`  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_current_compression`  |  |  |  | :white_check_mark: |
@@ -404,15 +404,15 @@
 | `SSL_get_security_callback`  |  |  |  | :exclamation: [^stub] |
 | `SSL_get_security_level`  |  |  |  | :white_check_mark: |
 | `SSL_get_selected_srtp_profile` [^srtp] |  |  |  | :exclamation: [^stub] |
-| `SSL_get_server_random`  |  |  | :white_check_mark: | :exclamation: [^stub] |
+| `SSL_get_server_random`  |  |  | :white_check_mark: | :white_check_mark: |
 | `SSL_get_servername`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_servername_type`  |  |  |  | :white_check_mark: |
 | `SSL_get_session`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_get_shared_ciphers`  |  |  |  | :white_check_mark: |
-| `SSL_get_shared_sigalgs`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_shared_sigalgs`  |  |  |  | :white_check_mark: |
 | `SSL_get_shutdown`  | :white_check_mark: | :white_check_mark: |  | :white_check_mark: |
-| `SSL_get_sigalgs`  |  |  |  | :exclamation: [^stub] |
-| `SSL_get_signature_type_nid`  |  |  |  | :exclamation: [^stub] |
+| `SSL_get_sigalgs`  |  |  |  | :white_check_mark: |
+| `SSL_get_signature_type_nid`  |  |  |  | :white_check_mark: |
 | `SSL_get_srp_N` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
 | `SSL_get_srp_g` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
 | `SSL_get_srp_userinfo` [^deprecatedin_3_0] [^srp] |  |  |  | :exclamation: [^stub] |
@@ -451,7 +451,7 @@
 | `SSL_is_server`  |  |  |  | :white_check_mark: |
 | `SSL_is_stream_local`  |  |  |  | :exclamation: [^stub] |
 | `SSL_is_tls`  |  |  |  | :white_check_mark: |
-| `SSL_key_update`  |  |  |  | :exclamation: [^stub] |
+| `SSL_key_update`  |  |  |  | :white_check_mark: |
 | `SSL_listen`  |  |  |  | :exclamation: [^stub] |
 | `SSL_load_client_CA_file`  |  | :white_check_mark: |  | :white_check_mark: |
 | `SSL_load_client_CA_file_ex`  |  |  |  | :white_check_mark: |

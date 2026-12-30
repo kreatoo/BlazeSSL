@@ -39,6 +39,35 @@ use crate::{
 
 const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
 
+/// The values of `SSL_get_key_update_type`, from `ssl.h`.
+pub const SSL_KEY_UPDATE_NONE: c_int = -1;
+pub const SSL_KEY_UPDATE_NOT_REQUESTED: c_int = 0;
+pub const SSL_KEY_UPDATE_REQUESTED: c_int = 1;
+
+/// The randoms of a connection, as `SSL_get_client_random` and `SSL_get_server_random` give them.
+///
+/// These are a copy of what rustls has, taken whenever the connection is put back into the `SSL`
+/// and before the application's callbacks, because rustls does not let us read them during one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Randoms {
+    pub client: [u8; 32],
+    pub server: [u8; 32],
+}
+
+/// What rustls has for a connection, if it has one: its randoms, and whether it has a `KeyUpdate`
+/// that answers the peer and is not written yet.
+fn snapshot_of(conn: &ConnState) -> Option<(Randoms, bool)> {
+    let (ConnState::Client(Transport::Tls(tls)) | ConnState::Server(Transport::Tls(tls), _)) = conn
+    else {
+        return None;
+    };
+    let randoms = Randoms {
+        client: tls.client_random(),
+        server: tls.server_random(),
+    };
+    Some((randoms, tls.key_update_answer_pending()))
+}
+
 /// The most application data that fits in a record.
 const MAX_FRAGMENT: usize = 16384;
 
@@ -183,6 +212,25 @@ impl<'a> Io<'a> {
         })
     }
 
+    /// Queue the `KeyUpdate` that `SSL_key_update` asked for, and return whether there was one.
+    ///
+    /// rustls keeps the message until `send` takes it, so a `BIO` that blocks neither loses it nor
+    /// sends it twice.
+    fn queue_key_update(&mut self) -> Result<bool, Stop> {
+        let update_type = self.ssl.get().key_update;
+        if update_type == SSL_KEY_UPDATE_NONE {
+            return Ok(false);
+        }
+        let (conn, _) = self.both()?;
+        let queued = match update_type {
+            SSL_KEY_UPDATE_REQUESTED => conn.refresh_traffic_keys(),
+            _ => conn.refresh_traffic_keys_not_requested(),
+        };
+        queued.map_err(Stop::from_rustls)?;
+        self.ssl.get_mut().key_update = SSL_KEY_UPDATE_NONE;
+        Ok(true)
+    }
+
     fn established(&mut self) -> Option<&mut Connection> {
         match &mut self.conn {
             ConnState::Client(Transport::Tls(conn))
@@ -206,6 +254,12 @@ impl<'a> Io<'a> {
     }
 
     fn tell_application(&self, info: Info) {
+        // The application may ask for these in its callback.
+        if let Some((randoms, answer)) = snapshot_of(&self.conn) {
+            let mut ssl = self.ssl.get_mut();
+            ssl.randoms = randoms;
+            ssl.peer_key_update = answer;
+        }
         let callback = {
             let ssl = self.ssl.get();
             let own = ssl.info_callback.clone();
@@ -388,6 +442,11 @@ impl Drop for Io<'_> {
     fn drop(&mut self) {
         let mut inner = self.ssl.get_mut();
         inner.conn = mem::replace(&mut self.conn, ConnState::Nothing);
+        let snapshot = snapshot_of(&inner.conn);
+        if let Some((randoms, answer)) = snapshot {
+            inner.randoms = randoms;
+            inner.peer_key_update = answer;
+        }
         // keep a `BIO` that a callback has set in the meantime
         match (&mut inner.bio, &mut self.bio) {
             (Some(new), Some(old)) => new.continue_from(old),
@@ -441,8 +500,77 @@ impl NotThreadSafe<Ssl> {
                 self.get_mut().status.failure = Failure::Ssl;
                 return Err(Stop::Reported(0));
             }
-            self.finish_handshake()
+            self.finish_handshake()?;
+            self.send_key_update()
         })
+    }
+
+    /// `SSL_in_init`. OpenSSL is in its handshake from `SSL_key_update` until the update is sent.
+    pub fn in_init(&self) -> bool {
+        self.handshake_state().in_init() || self.get().key_update != SSL_KEY_UPDATE_NONE
+    }
+
+    /// `SSL_get_key_update_type`. A `KeyUpdate` that the application asked for is reported until it
+    /// is sent. One that answers the peer is reported as `SSL_KEY_UPDATE_NOT_REQUESTED`, as in
+    /// OpenSSL, until the next write sends it.
+    pub fn key_update_type(&self) -> c_int {
+        let ssl = self.get();
+        if ssl.key_update != SSL_KEY_UPDATE_NONE {
+            ssl.key_update
+        } else if ssl.peer_key_update {
+            SSL_KEY_UPDATE_NOT_REQUESTED
+        } else {
+            SSL_KEY_UPDATE_NONE
+        }
+    }
+
+    /// `SSL_key_update`. The message is sent by the next `SSL_do_handshake`, `SSL_read` or
+    /// `SSL_write`, as in OpenSSL.
+    pub fn request_key_update(&self, update_type: c_int) -> c_int {
+        if self.get().quic.is_some() {
+            Error::not_supported("SSL_key_update").raise();
+            return 0;
+        }
+        match self.check_key_update(update_type) {
+            Ok(()) => {
+                self.get_mut().key_update = update_type;
+                1
+            }
+            Err(err) => {
+                err.raise();
+                0
+            }
+        }
+    }
+
+    /// The checks of `SSL_key_update`, in the order that OpenSSL makes them.
+    fn check_key_update(&self, update_type: c_int) -> Result<(), Error> {
+        let version = self.get().conn().and_then(|conn| conn.protocol_version());
+        if version != Some(ProtocolVersion::TLSv1_3) {
+            return Err(Error::ssl(error::WRONG_SSL_VERSION));
+        }
+        if update_type != SSL_KEY_UPDATE_NOT_REQUESTED && update_type != SSL_KEY_UPDATE_REQUESTED {
+            return Err(Error::ssl(error::INVALID_KEY_UPDATE_TYPE));
+        }
+        if self.in_init() {
+            return Err(Error::ssl(error::STILL_IN_INIT));
+        }
+        if self.get().conn().is_some_and(|conn| conn.wants_write()) {
+            return Err(Error::ssl(error::BAD_WRITE_RETRY));
+        }
+        Ok(())
+    }
+
+    /// What `SSL_do_handshake` does with a `KeyUpdate` that `SSL_key_update` asked for.
+    fn send_key_update(&self) -> Result<(), Stop> {
+        if self.get().key_update == SSL_KEY_UPDATE_NONE {
+            return Ok(());
+        }
+        let mut io = Io::begin(self)?;
+        if io.queue_key_update()? {
+            io.send_and_flush()?;
+        }
+        Ok(())
     }
 
     pub fn connect(&self) -> Result<(), c_int> {
@@ -502,6 +630,9 @@ impl NotThreadSafe<Ssl> {
         }
 
         let mut io = Io::begin(self)?;
+        if io.queue_key_update()? {
+            io.send()?;
+        }
         loop {
             if io.has_plaintext() {
                 if nothing_asked {
@@ -559,6 +690,7 @@ impl NotThreadSafe<Ssl> {
             };
 
             let mut io = Io::begin(self)?;
+            io.queue_key_update()?;
             io.send()?;
             written += unsent;
 
@@ -599,7 +731,7 @@ impl NotThreadSafe<Ssl> {
     pub fn try_shutdown(&self) -> Result<bool, c_int> {
         let result = self.operation(|| {
             self.check_role()?;
-            if self.handshake_state().in_init() {
+            if self.in_init() {
                 if ABI_4 && self.get().status.failed {
                     return Err(Stop::Return(-1));
                 }
@@ -796,6 +928,9 @@ impl NotThreadSafe<Ssl> {
                 ..Status::default()
             };
             ssl.shutdown_flags.set(0);
+            ssl.key_update = SSL_KEY_UPDATE_NONE;
+            ssl.randoms = Randoms::default();
+            ssl.peer_key_update = false;
             ssl.forget_peer();
             ssl.session_state.reset(unclosed.is_some());
             mem::replace(&mut ssl.conn, ConnState::Nothing)

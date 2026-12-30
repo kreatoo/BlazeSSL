@@ -508,10 +508,14 @@ impl ExpectClientHello {
         };
 
         // Save their Random.
+        cx.common.client_random = client_hello.random.0;
         let randoms = ConnectionRandoms::new(
             client_hello.random,
             Random::new(self.config.provider.secure_random)?,
         );
+        // As in OpenSSL, the server's random exists from the ClientHello on. A HelloRetryRequest
+        // does not carry it, but the random is made before the request is decided.
+        cx.common.server_random = randoms.server;
         match suite {
             SupportedCipherSuite::Tls13(suite) => tls13::CompleteClientHelloHandling {
                 config: self.config,

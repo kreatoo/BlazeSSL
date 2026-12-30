@@ -465,6 +465,7 @@ fn emit_client_hello_for_retry(
     trace!("Sending ClientHello {ch:#?}");
 
     transcript_buffer.add_message(&ch);
+    cx.common.client_random = input.random.0;
     cx.common.send_msg(ch, false);
 
     // Calculate the hash of ClientHello and use it to derive EarlyTrafficSecret
@@ -799,6 +800,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
             .start_hash(suite.hash_provider());
         transcript.add_message(&m);
 
+        cx.common.server_random = server_hello.random.0;
         let randoms = ConnectionRandoms::new(self.input.random, server_hello.random);
         // For TLS1.3, start message encryption using
         // handshake_traffic_secret.

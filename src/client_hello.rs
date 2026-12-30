@@ -138,6 +138,8 @@ const KNOWN: &[u16] = &[
 pub struct HelloInfo {
     pub ciphers: Vec<u16>,
     pub signature_algorithms: Vec<u16>,
+    /// The legacy_version field, which OpenSSL keeps as the client version.
+    pub legacy_version: u16,
     /// `supported_versions` lists TLS1.3.
     pub offers_tls13: bool,
     /// The groups the client sent a key share for.
@@ -157,6 +159,7 @@ impl HelloInfo {
     fn read(hello: &ClientHello) -> Option<Self> {
         let mut out = Self {
             ciphers: Reader(hello.ciphers()).all_u16(),
+            legacy_version: hello.legacy_version(),
             ..Self::default()
         };
         for (typ, data) in hello.extensions() {
@@ -257,6 +260,7 @@ mod tests {
             quic_params: Some(vec![4, 1, 7]),
             ciphers: vec![0x1301],
             signature_algorithms: vec![],
+            legacy_version: 0x0303,
         };
         assert_eq!(HelloInfo::new(&hello), expected);
         assert_eq!(hello.legacy_version(), 0x0303);

@@ -14,6 +14,7 @@ use crate::log::trace;
 use crate::msgs::deframer::DeframerIter;
 use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
 use crate::msgs::deframer::handshake::HandshakeDeframer;
+use crate::msgs::enums::KeyUpdateRequest;
 use crate::msgs::handshake::Random;
 use crate::msgs::message::{InboundPlainMessage, Message, MessagePayload};
 use crate::record_layer::Decrypted;
@@ -146,6 +147,14 @@ mod connection {
             match self {
                 Self::Client(client) => client.refresh_traffic_keys(),
                 Self::Server(server) => server.refresh_traffic_keys(),
+            }
+        }
+
+        /// Like `refresh_traffic_keys`, but does not ask the peer to update its keys too.
+        pub fn refresh_traffic_keys_not_requested(&mut self) -> Result<(), Error> {
+            match self {
+                Self::Client(client) => client.refresh_traffic_keys_not_requested(),
+                Self::Server(server) => server.refresh_traffic_keys_not_requested(),
             }
         }
     }
@@ -581,6 +590,13 @@ impl<Data> ConnectionCommon<Data> {
     /// a connection will be idle for a long period.
     pub fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
         self.core.refresh_traffic_keys()
+    }
+
+    /// Like [`ConnectionCommon::refresh_traffic_keys()`], but the `key_update` message does not ask
+    /// the peer to update its keys too (`update_not_requested`).
+    pub fn refresh_traffic_keys_not_requested(&mut self) -> Result<(), Error> {
+        self.core
+            .refresh_traffic_keys_with(KeyUpdateRequest::UpdateNotRequested)
     }
 }
 
@@ -1302,8 +1318,12 @@ impl<Data> ConnectionCore<Data> {
     }
 
     fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
+        self.refresh_traffic_keys_with(KeyUpdateRequest::UpdateRequested)
+    }
+
+    fn refresh_traffic_keys_with(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
         match &mut self.state {
-            Ok(st) => st.send_key_update_request(&mut self.common_state),
+            Ok(st) => st.send_key_update_request(&mut self.common_state, request),
             Err(e) => Err(e.clone()),
         }
     }

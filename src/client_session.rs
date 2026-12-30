@@ -271,6 +271,9 @@ impl ResolvesClientCert for CurrentResolver {
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let ssl = working_ssl().ok()?;
+        // OpenSSL has the server's list once the CertificateRequest is read, before any callback.
+        ssl.get_mut().certreq_sigalgs =
+            sigschemes.iter().map(|scheme| u16::from(*scheme)).collect();
         crate::entry::ca_lists::remember_peer_ca_names(ssl.as_ref(), root_hint_subjects);
 
         // The application may set a certificate now, or only want to know that it was asked for.

@@ -345,6 +345,7 @@ mod client_hello {
             extensions: ep.extensions,
         }));
         trace!("sending server hello {sh:?}");
+        cx.common.server_random = randoms.server;
         flight.add(sh);
 
         Ok(ep.send_ticket)

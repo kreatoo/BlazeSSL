@@ -162,7 +162,11 @@ Smaller differences in other functions:
 
 - `SSL_state_string` knows only the first state of a handshake, its end, and errors.
 - Parameters for finite-field Diffie-Hellman are accepted without effect, because there are no such cipher suites.
-- `SSL_get_client_random` and `SSL_get_server_random` are refused.
+- `SSL_get_client_random` and `SSL_get_server_random` may give zeros during a verify callback that runs while the
+  ServerHello is being read, and in a server's callbacks before the connection exists. OpenSSL may give the random there.
+  With QUIC they return 0, and `SSL_key_update` is refused.
+- A `KeyUpdate` that answers the peer and one that the application asks for are two messages when both are sent in one
+  write. OpenSSL sends one.
 - A client's callback for its certificate cannot ask to be called again later. That fails the handshake.
 - `SSL_CTX_new_ex` refuses a property query, because providers do not supply our algorithms.
 - `SSL_rstate_string` always says "read header", and `SSL_set_read_ahead` only stores its value.
@@ -192,6 +196,10 @@ Smaller differences in settings:
 - Our client always asks for a stapled OCSP response. On a server, the callback for it also runs when a session is
   resumed.
 - Suite B mode, building chains with `SSL_CTX_build_cert_chain`, and exporting the peer's temporary key are refused.
+- The shared signature algorithms come from the table that we sign with, so SHA-224, SHA-1, DSA and Ed448 never appear
+  in them, even where OpenSSL's default list has them. The shared list follows the configuration and the version at the
+  time of the call, not those at the ClientHello. A client's peer list is the CertificateRequest list that rustls passes
+  to its certificate resolver, so schemes that rustls drops for the version are missing. `SSL_check_chain` is refused.
 - Message and debug callbacks, read-ahead, split fragments and pipelines are accepted without effect.
 - The groups offered by default are those of OpenSSL 3.5 and later, also in the library for older 3.x releases.
 

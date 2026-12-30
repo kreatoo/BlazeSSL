@@ -972,14 +972,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_get_key_update_type(_ssl: *const SSL) -> c_int {
-        // rustls sends key updates at once, so none is ever waiting.
-        const SSL_KEY_UPDATE_NONE: c_int = -1;
-        SSL_KEY_UPDATE_NONE
-    }
-}
-
-entry! {
     pub fn _SSL_set_fd(ssl: *mut SSL, fd: c_int) -> c_int {
         let bio = Bio::new_fd_no_close(fd);
         try_clone_arc!(ssl).set_bio(bio);
@@ -1365,7 +1357,7 @@ entry! {
 
 entry! {
     pub fn _SSL_in_init(ssl: *const SSL) -> c_int {
-        try_clone_arc!(ssl).handshake_state().in_init() as c_int
+        try_clone_arc!(ssl).in_init() as c_int
     }
 }
 
@@ -1389,7 +1381,8 @@ entry! {
 
 entry! {
     pub fn _SSL_is_init_finished(ssl: *const SSL) -> c_int {
-        (try_clone_arc!(ssl).handshake_state() == HandshakeState::Finished) as c_int
+        let ssl = try_clone_arc!(ssl);
+        (ssl.handshake_state() == HandshakeState::Finished && !ssl.in_init()) as c_int
     }
 }
 
@@ -1767,10 +1760,12 @@ mod client_hello;
 mod ctrl;
 mod export;
 mod files;
+mod handshake_values;
 mod info;
 mod names;
 mod session_text;
 mod sessions;
+mod sigalgs;
 mod small;
 mod ssl_bio;
 
@@ -2048,16 +2043,6 @@ entry_stub! {
 
 entry_stub! {
     pub fn _SSL_waiting_for_async(_ssl: *mut SSL) -> c_int;
-}
-
-// Unsafe low-level accessors.  OpenSSL docs say "you probably shouldn't use these functions."
-
-entry_stub! {
-    pub fn _SSL_get_client_random(_ssl: *const SSL, _out: *mut c_uchar, _outlen: usize) -> usize;
-}
-
-entry_stub! {
-    pub fn _SSL_get_server_random(_ssl: *const SSL, _out: *mut c_uchar, _outlen: usize) -> usize;
 }
 
 // This can be filled in when client SSL_SESSIONs are supported, via

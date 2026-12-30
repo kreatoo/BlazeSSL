@@ -146,6 +146,18 @@ fn info() {
     compare("info");
 }
 
+#[test]
+#[ignore]
+fn sigalgs() {
+    compare("sigalgs");
+}
+
+#[test]
+#[ignore]
+fn handshake_values() {
+    compare("handshake_values");
+}
+
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
 /// made for, and a late ticket stays with the connection that received it.
 #[test]

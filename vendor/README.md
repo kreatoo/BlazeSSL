@@ -13,6 +13,12 @@
 - `src/client`: add `ResolvesClientCert::has_failed`, for when the application's callback for a certificate fails.
 - `src/common_state.rs`: add `send_application_alert`, for when a callback fails after the handshake. Allow a fatal alert
   after a `close_notify`, which stopped debug builds.
+- `src/common_state.rs`, `src/conn.rs`, `src/tls13/key_schedule.rs`, `src/client/hs.rs`, `src/client/tls13.rs`,
+  `src/server/hs.rs`, `src/server/tls12.rs`, `src/server/tls13.rs`: keep the client and server randoms in `CommonState`,
+  and read them with `client_random()` and `server_random()`, for `SSL_get_client_random` and `SSL_get_server_random`.
+  Add `refresh_traffic_keys_not_requested`, which sends a `KeyUpdate` that does not ask the peer to update, for
+  `SSL_KEY_UPDATE_NOT_REQUESTED`, and `key_update_answer_pending`, which says whether a `KeyUpdate` that answers the peer
+  is still to be written. `refresh_traffic_keys` does what it did.
 
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.

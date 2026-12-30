@@ -1186,6 +1186,8 @@ struct Ssl {
     /// The bytes of a client hello, until it is complete.
     hello_bytes: Vec<u8>,
     hello: client_hello::HelloInfo,
+    /// The signature algorithms in the CertificateRequest of a client, as rustls gives them.
+    certreq_sigalgs: Vec<u16>,
     /// Only there until the client hello callback is done.
     raw_hello: Option<client_hello::ClientHello>,
     /// The server's OCSP callback asked to abort the handshake.
@@ -1202,6 +1204,11 @@ struct Ssl {
     quic: Option<quic::Quic>,
     password: files::Password,
     quiet_shutdown: c_int,
+    /// The `KeyUpdate` that `SSL_key_update` asked for, which is sent by the next operation.
+    key_update: c_int,
+    /// Whether rustls has a `KeyUpdate` that answers the peer, and has not written it.
+    peer_key_update: bool,
+    randoms: connection::Randoms,
 }
 
 /// Small, because every call takes it out of the `SSL` and puts it back.
@@ -1282,6 +1289,7 @@ impl Ssl {
             peer_groups: Vec::new(),
             hello_bytes: Vec::new(),
             hello: client_hello::HelloInfo::default(),
+            certreq_sigalgs: Vec::new(),
             raw_hello: None,
             status_failed: false,
             peer_group_ids: Vec::new(),
@@ -1295,6 +1303,9 @@ impl Ssl {
             quic: None,
             password: inner.password,
             quiet_shutdown: inner.quiet_shutdown,
+            key_update: connection::SSL_KEY_UPDATE_NONE,
+            peer_key_update: false,
+            randoms: connection::Randoms::default(),
         }
     }
 
@@ -1916,6 +1927,7 @@ impl Ssl {
         self.peer_ciphers = None;
         self.raw_client_ciphers.clear();
         self.hello_bytes.clear();
+        self.certreq_sigalgs.clear();
         self.hello = client_hello::HelloInfo::default();
         self.raw_hello = None;
         self.status_failed = false;

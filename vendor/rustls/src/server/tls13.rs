@@ -554,6 +554,7 @@ mod client_hello {
 
         trace!("sending server hello {sh:?}");
         transcript.add_message(&sh);
+        cx.common.server_random = randoms.server;
         cx.common.send_msg(sh, false);
 
         // Start key schedule
@@ -1503,9 +1504,13 @@ impl State<ServerConnectionData> for ExpectTraffic {
             .extract_secrets(Side::Server)
     }
 
-    fn send_key_update_request(&mut self, common: &mut CommonState) -> Result<(), Error> {
+    fn send_key_update_request(
+        &mut self,
+        common: &mut CommonState,
+        request: KeyUpdateRequest,
+    ) -> Result<(), Error> {
         self.key_schedule
-            .request_key_update_and_update_encrypter(common)
+            .request_key_update_and_update_encrypter(common, request)
     }
 
     fn into_external_state(self: Box<Self>) -> Result<Box<dyn KernelState + 'static>, Error> {

@@ -55,6 +55,10 @@ pub struct CommonState {
     pub(crate) received_plaintext: ChunkVecBuffer,
     pub(crate) sendable_tls: ChunkVecBuffer,
     queued_key_update_message: Option<Vec<u8>>,
+    /// The randoms of the handshake. They are zero until they are made or received, as in OpenSSL,
+    /// and they stay after rustls drops its own copies at the end of the handshake.
+    pub(crate) client_random: [u8; 32],
+    pub(crate) server_random: [u8; 32],
 
     /// Protocol whose key schedule should be used. Unused for TLS < 1.3.
     pub(crate) protocol: Protocol,
@@ -91,6 +95,8 @@ impl CommonState {
             received_plaintext: ChunkVecBuffer::new(Some(DEFAULT_RECEIVED_PLAINTEXT_LIMIT)),
             sendable_tls: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
             queued_key_update_message: None,
+            client_random: [0; 32],
+            server_random: [0; 32],
             protocol: Protocol::Tcp,
             quic: quic::Quic::default(),
             enable_secret_extraction: false,
@@ -99,6 +105,22 @@ impl CommonState {
             fips: false,
             tls13_tickets_received: 0,
         }
+    }
+
+    /// The client's random in this connection, which is zero until the ClientHello is made.
+    pub fn client_random(&self) -> [u8; 32] {
+        self.client_random
+    }
+
+    /// The server's random in this connection, which is zero until its ServerHello is made.
+    pub fn server_random(&self) -> [u8; 32] {
+        self.server_random
+    }
+
+    /// Whether a `KeyUpdate` that answers the peer's request is waiting to be written. The next
+    /// application data or `KeyUpdate` that we send writes it.
+    pub fn key_update_answer_pending(&self) -> bool {
+        self.queued_key_update_message.is_some()
     }
 
     /// Returns true if the caller should call [`Connection::write_tls`] as soon as possible.
@@ -962,7 +984,11 @@ pub(crate) trait State<Data>: Send + Sync {
         Err(Error::HandshakeNotComplete)
     }
 
-    fn send_key_update_request(&mut self, _common: &mut CommonState) -> Result<(), Error> {
+    fn send_key_update_request(
+        &mut self,
+        _common: &mut CommonState,
+        _request: KeyUpdateRequest,
+    ) -> Result<(), Error> {
         Err(Error::HandshakeNotComplete)
     }
 
