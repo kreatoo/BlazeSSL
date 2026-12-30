@@ -115,11 +115,15 @@ pub fn alert_level_to_long_string(value: u8) -> &'static CStr {
 pub fn sig_scheme_to_type_nid(scheme: SignatureScheme) -> Option<c_int> {
     match scheme {
         _ if is_rsa_pss_pss(scheme) => Some(NID_rsassaPss),
-        SignatureScheme::RSA_PKCS1_SHA256 | SignatureScheme::RSA_PKCS1_SHA384 | SignatureScheme::RSA_PKCS1_SHA512 => Some(NID_rsaEncryption),
-        SignatureScheme::RSA_PSS_SHA256 | SignatureScheme::RSA_PSS_SHA384 | SignatureScheme::RSA_PSS_SHA512 => Some(NID_rsassaPss),
-        SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384 | SignatureScheme::ECDSA_NISTP521_SHA512 => {
-            Some(NID_X9_62_id_ecPublicKey)
-        }
+        SignatureScheme::RSA_PKCS1_SHA256
+        | SignatureScheme::RSA_PKCS1_SHA384
+        | SignatureScheme::RSA_PKCS1_SHA512 => Some(NID_rsaEncryption),
+        SignatureScheme::RSA_PSS_SHA256
+        | SignatureScheme::RSA_PSS_SHA384
+        | SignatureScheme::RSA_PSS_SHA512 => Some(NID_rsassaPss),
+        SignatureScheme::ECDSA_NISTP256_SHA256
+        | SignatureScheme::ECDSA_NISTP384_SHA384
+        | SignatureScheme::ECDSA_NISTP521_SHA512 => Some(NID_X9_62_id_ecPublicKey),
         SignatureScheme::ED25519 => Some(NID_ED25519),
         SignatureScheme::ED448 => Some(NID_ED448),
         // Omitted: SHA1 legacy schemes.

@@ -91,6 +91,28 @@ rustls on its own needs about 530 ns for 1 KiB with AES-256 when it is given a h
 records it is about 10% slower than OpenSSL by itself, because it copies the data once more. Its unbuffered API does
 not, and is as fast as OpenSSL there.
 
+## With rustls 0.24
+
+A trial with the pre-release 0.24.0-dev.4, on the same machine with OpenSSL 3.5 = 1. 0.24 decrypts a record where it lies, and
+we leave the data there until the application reads it, so it is copied once, as in OpenSSL. Medians of five to seven rounds.
+
+| | 0.23 | 0.24 |
+|---|---:|---:|
+| One `SSL_read` of 16 KiB, AES-256-GCM | 0.93 | 1.01 |
+| One `SSL_read` of 1 KiB, AES-256-GCM | 0.89 | 1.03 |
+| One `SSL_read` of 100 bytes, AES-256-GCM | 0.88 | 1.05 |
+| Receive, TLS 1.3 AES-256-GCM | 0.94 | 0.99 |
+| Receive, TLS 1.3 AES-128-GCM | 0.91 | 0.99 |
+| Receive, TLS 1.3 ChaCha20 | 0.98 | 1.02 |
+| Receive, TLS 1.2 AES-256-GCM | 0.91 | 0.99 |
+| Send, TLS 1.3 AES-256-GCM | 1.04 | 1.14 |
+| Send, TLS 1.3 AES-128-GCM | 1.05 | 1.19 |
+| Send, 1 KiB at a time | 1.15 | 1.41 |
+| Full handshake, TLS 1.3, ECDSA, server | 1.87 | 1.95 |
+| Full handshake, TLS 1.3, ECDSA, client | 1.12 | 1.10 |
+| Resumed with a ticket, TLS 1.2, client (three rounds) | 1.42 | 1.78 |
+| Memory with 1000 connections (lower is better) | 0.63 | 0.57 |
+
 ## New processes
 
 A program that makes one short connection, such as `curl` or `psql`, also pays for what a process does once. This is the

@@ -319,9 +319,9 @@ impl Connection<Quic> {
     pub fn read_hs(&mut self, mut data: &[u8], space: Space) -> Result<(), Error> {
         while !data.is_empty() {
             let len = data.len().min(Input::SMALL);
-            self.input
-                .fill(&mut data, len)
-                .map_err(|_| Error::from(rustls::error::InvalidMessage::HandshakePayloadTooLarge))?;
+            self.input.fill(&mut data, len).map_err(|_| {
+                Error::from(rustls::error::InvalidMessage::HandshakePayloadTooLarge)
+            })?;
             match &mut self.side {
                 Side::Client(conn) => conn.read_hs(&mut self.input, space)?,
                 Side::Server(conn) => conn.read_hs(&mut self.input, space)?,
@@ -452,7 +452,10 @@ mod tests {
         let mut input = Input::default();
         input.fill(&mut Peer(b"headrbody!"), 10).unwrap();
         let (payload, len) = payload_at(&input, 5..9);
-        assert!(!input.set_unread(payload, len), "rustls is not done with it");
+        assert!(
+            !input.set_unread(payload, len),
+            "rustls is not done with it"
+        );
         input.discard(10);
         assert!(input.set_unread(payload, len));
         assert!(input.slice_mut().is_empty());

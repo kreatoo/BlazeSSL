@@ -7,8 +7,8 @@ use openssl_sys::{ERR_clear_error, EVP_PKEY, X509};
 use rustls::client::{ClientCredentialResolver, CredentialRequest};
 use rustls::crypto::kx::NamedGroup;
 use rustls::crypto::{
-    Credentials, Identity, SelectedCredential, Signer, SigningKey, SignatureAlgorithm,
-    SignatureScheme,
+    Credentials, Identity, SelectedCredential, SignatureAlgorithm, SignatureScheme, Signer,
+    SigningKey,
 };
 use rustls::enums::ProtocolVersion;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
@@ -792,7 +792,6 @@ impl SigningKey for OpenSslKey {
             self.key.subject_public_key_info(),
         ))
     }
-
 }
 
 #[derive(Debug)]

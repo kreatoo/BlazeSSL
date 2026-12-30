@@ -108,6 +108,9 @@ change for us, because most types and functions that we use have changed. What i
 After the move, run every benchmark in [BENCHMARKS.md](BENCHMARKS.md) again on the same machine, against OpenSSL and the
 last version with 0.23. The aim is to receive at least as fast as OpenSSL.
 
+The branch `rustls-0.24` has a trial port to 0.24.0-dev.4, which passes all tests. All driving of rustls connections is in
+`src/tls.rs`. It is merged when 0.24 is released.
+
 ## Before the first release
 
 - Look at the crypto engine again.

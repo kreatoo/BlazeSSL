@@ -19,8 +19,8 @@ use rustls::client::danger::{
     HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
 };
 use rustls::crypto::{
-    verify_tls12_signature_with_raw_key, verify_tls13_signature,
-    CryptoProvider, Identity, SignatureScheme, VerifiedIdentity,
+    verify_tls12_signature_with_raw_key, verify_tls13_signature, CryptoProvider, Identity,
+    SignatureScheme, VerifiedIdentity,
 };
 use rustls::error::CertificateError;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
@@ -428,7 +428,9 @@ impl Verifier {
     }
 }
 
-fn x509_parts<'a, 'b>(identity: &'b Identity<'a>) -> Result<(&'b CertificateDer<'a>, &'b [CertificateDer<'a>]), Error> {
+fn x509_parts<'a, 'b>(
+    identity: &'b Identity<'a>,
+) -> Result<(&'b CertificateDer<'a>, &'b [CertificateDer<'a>]), Error> {
     match identity {
         Identity::X509(cert) => Ok((&cert.end_entity, &cert.intermediates)),
         // `Identity` is non-exhaustive; 0.24 has only X509 and RawPublicKey.

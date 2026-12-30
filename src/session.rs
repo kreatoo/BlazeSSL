@@ -541,18 +541,18 @@ mod tests {
     #[test]
     fn reads_a_server_value() {
         let value = [
-            &[3, 3][..],                // TLS 1.2
-            &[0, 0, 0, 0, 0, 0, 0, 1],  // creation_time_sec
-            &[0, 0, 0, 0, 0, 0, 0, 2],  // expiry_sec
-            &[1, 1, b'a'],              // sni
-            &[0xc0, 0x2f],              // cipher
-            &[1, 0, 0, 0, 2, 7, 8],     // peer_identity: present, X509, end_entity [7, 8]
-            &[0, 0, 0],                 // no intermediates
-            &[0],                       // identity expiry: None
-            &[1, 2, b'h', b'2'],        // alpn
-            &[0, 0],                    // application_data
-            &[9; 48],                   // master_secret
-            &[1],                       // extended_ms
+            &[3, 3][..],               // TLS 1.2
+            &[0, 0, 0, 0, 0, 0, 0, 1], // creation_time_sec
+            &[0, 0, 0, 0, 0, 0, 0, 2], // expiry_sec
+            &[1, 1, b'a'],             // sni
+            &[0xc0, 0x2f],             // cipher
+            &[1, 0, 0, 0, 2, 7, 8],    // peer_identity: present, X509, end_entity [7, 8]
+            &[0, 0, 0],                // no intermediates
+            &[0],                      // identity expiry: None
+            &[1, 2, b'h', b'2'],       // alpn
+            &[0, 0],                   // application_data
+            &[9; 48],                  // master_secret
+            &[1],                      // extended_ms
         ]
         .concat();
         assert_eq!(
@@ -605,10 +605,7 @@ mod tests {
     }
 
     /// A real handshake, for values that rustls itself made.
-    fn handshake(
-        server: Arc<rustls::ServerConfig>,
-        client: Arc<rustls::ClientConfig>,
-    ) {
+    fn handshake(server: Arc<rustls::ServerConfig>, client: Arc<rustls::ClientConfig>) {
         use rustls::pki_types::ServerName;
         use rustls::{Connection, ServerSide, Tcp, VecInput};
 
@@ -670,7 +667,10 @@ tJrqhyMyhPMm377yDao+LjVNpmYDxggoQQsVWnq7SgU=\n\
 MC4CAQAwBQYDK2VwBCIEIDPmptgmWllakt4+VRnmRnTYWiDKOGa+KEgtBSSN3I7M\n\
 -----END PRIVATE KEY-----\n";
 
-    fn cert_and_key() -> (Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>) {
+    fn cert_and_key() -> (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
         use rustls::pki_types::pem::PemObject;
         (
             vec![rustls::pki_types::CertificateDer::from_pem_slice(CERT).unwrap()],

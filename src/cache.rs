@@ -735,9 +735,11 @@ impl StoresServerSessions for SingleServerCache {
             return false;
         }
 
-        let sess = self
-            .parent
-            .build_new_session(id.as_ref().to_vec(), value, self.settings.context.clone());
+        let sess = self.parent.build_new_session(
+            id.as_ref().to_vec(),
+            value,
+            self.settings.context.clone(),
+        );
         let is_tls12 = {
             let mut inner = sess.get_mut();
             inner.extra.verify_result = self.settings.verify_state.result();

@@ -675,7 +675,8 @@ impl Ssl {
                 .and_then(|suite| SslCipher::find_by_id(suite.suite()))
                 .map(|cipher| cipher as *const SslCipher)
                 .unwrap_or_else(ptr::null),
-            alpn: conn.alpn_protocol()
+            alpn: conn
+                .alpn_protocol()
                 .map(|name| name.as_ref().to_vec())
                 .unwrap_or_default(),
             certificates: tls::peer_certificates(conn)

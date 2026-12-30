@@ -270,7 +270,8 @@ impl<'a> Io<'a> {
         match processed {
             Ok(closed) => {
                 if closed {
-                    let is_tls13 = conn.state().protocol_version() == Some(ProtocolVersion::TLSv1_3);
+                    let is_tls13 =
+                        conn.state().protocol_version() == Some(ProtocolVersion::TLSv1_3);
                     let mut ssl = self.ssl.get_mut();
                     ssl.shutdown_flags.set_received();
                     ssl.status.close_record_kept = is_tls13;

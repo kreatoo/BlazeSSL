@@ -978,7 +978,9 @@ fn groups_for_client(
         .iter()
         .copied()
         .zip(tuples.iter().copied())
-        .filter(|(group, _)| theirs.contains(&group.name()) && group.name().usable_for_version(version))
+        .filter(|(group, _)| {
+            theirs.contains(&group.name()) && group.name().usable_for_version(version)
+        })
         .collect();
     if !prefer_ours {
         shared.sort_by_key(|(group, _)| theirs.iter().position(|name| *name == group.name()));
@@ -1384,12 +1386,9 @@ impl Ssl {
         let provider = config.provider();
         let tls12 = provider.tls12_cipher_suites.iter().map(|s| s.common.suite);
         let tls13 = provider.tls13_cipher_suites.iter().map(|s| s.common.suite);
-        let rsa_suites = tls12
-            .chain(tls13)
-            .map(u16::from)
-            .any(|suite| {
-                sign::signed_by_rsa(suite) == Some(true) && self.hello.ciphers.contains(&suite)
-            });
+        let rsa_suites = tls12.chain(tls13).map(u16::from).any(|suite| {
+            sign::signed_by_rsa(suite) == Some(true) && self.hello.ciphers.contains(&suite)
+        });
         let offered: Vec<SignatureScheme> = self
             .hello
             .signature_algorithms
@@ -1878,11 +1877,11 @@ impl Ssl {
             max: self.num_tickets,
         };
         // `groups_for_client` has chosen the group already
-        config.cipher_suite_selector =
-            match self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0 {
-                true => &PreferServerOrder,
-                false => &PreferClientOrder,
-            };
+        config.cipher_suite_selector = match self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0
+        {
+            true => &PreferServerOrder,
+            false => &PreferClientOrder,
+        };
         config.session_storage = cache.clone();
         if let Some(log) = self.key_log() {
             config.key_log = log;
