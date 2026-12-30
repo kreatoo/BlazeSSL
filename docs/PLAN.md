@@ -57,10 +57,10 @@ Phase 1:
 
 Phase 2:
 
-- [ ] Password callbacks, and certificates and keys from files
+- [x] Password callbacks, and certificates and keys from files
 - [ ] Client CA lists
-- [ ] Key logging and export of keying material
-- [ ] `SSL_clear`, `SSL_get_fd` and other small functions
+- [x] Key logging and export of keying material
+- [x] `SSL_clear`, `SSL_get_fd` and other small functions
 - [ ] TLS tests of PostgreSQL, Redis, Valkey, memcached and MariaDB
 
 ## Filling the gaps in rustls
@@ -151,6 +151,12 @@ Smaller differences in sessions:
 - The server's session cache holds as many sessions as its size says. OpenSSL holds one fewer.
 - There is no early data, no session callback for external pre-shared keys, and `SSL_CTX_sessions`,
   `SSL_SESSION_print` and ticket application data are refused.
+
+Smaller differences in other functions:
+
+- `SSL_state_string` knows only the first state of a handshake, its end, and errors.
+- Parameters for finite-field Diffie-Hellman are accepted without effect, because there are no such cipher suites.
+- `SSL_get_client_random` and `SSL_get_server_random` are refused.
 
 Smaller differences with `SSL_set_quic_tls_cbs`:
 

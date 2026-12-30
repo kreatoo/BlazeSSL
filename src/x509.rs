@@ -149,6 +149,7 @@ impl Drop for OwnedX509Stack {
 }
 
 /// Safe, owning wrapper around an OpenSSL X509 object.
+#[derive(Debug)]
 pub struct OwnedX509 {
     raw: *mut X509,
 }

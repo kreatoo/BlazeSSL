@@ -46,6 +46,12 @@ fn client_hello() {
 
 #[test]
 #[ignore]
+fn files() {
+    compare("files");
+}
+
+#[test]
+#[ignore]
 fn quic() {
     compare("quic");
 }

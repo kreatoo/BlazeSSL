@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use rustls::ProtocolVersion;
 
-use crate::entry::{ciphers, use_cert_chain_file, use_private_key_file, FILETYPE_PEM};
+use crate::entry::ciphers;
 use crate::error::{Error, BAD_VALUE, UNKNOWN_CMD_NAME};
+use crate::files::{self, FILETYPE_PEM};
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::{Ssl, SslContext, VerifyMode};
 
@@ -213,43 +214,45 @@ impl SslConfigCtx {
         let Some(path) = path else {
             return Ok(ActionResult::ValueRequired);
         };
-        let cert_chain = use_cert_chain_file(path)?;
+        let path = c_path(path)?;
 
-        Ok(match &self.state {
-            State::Validating => ActionResult::Applied,
+        // As `SSL_CTX_use_certificate_chain_file` and `SSL_use_certificate_chain_file`.
+        match &self.state {
+            State::Validating => {}
             State::ApplyingToCtx(ctx) => {
-                // the "Certificate" command after `SSL_CONF_CTX_set_ssl_ctx` is documented as using
-                // `SSL_CTX_use_certificate_chain_file`.
-                ctx.get_mut().stage_certificate_full_chain(cert_chain)?;
-                ActionResult::Applied
+                let password = ctx.get().password;
+                let chain = files::certificate_chain(&path, password)?;
+                ctx.get_mut().stage_certificate_full_chain(chain)?;
             }
-            State::ApplyingToSsl(_) => {
-                // the "Certificate" command after `SSL_CONF_CTX_set_ssl` is documented as using
-                // `SSL_use_certificate_file` - this is NYI for rustls-libssl.
-                return Err(Error::not_supported(
-                    "Certificate with SSL structure not supported",
-                ));
+            State::ApplyingToSsl(ssl) => {
+                let password = ssl.get().password;
+                let chain = files::certificate_chain(&path, password)?;
+                ssl.get_mut().stage_certificate_full_chain(chain)?;
             }
-        })
+        }
+        Ok(ActionResult::Applied)
     }
 
     fn private_key(&mut self, path: Option<&str>) -> Result<ActionResult, Error> {
         let Some(path) = path else {
             return Ok(ActionResult::ValueRequired);
         };
-        let key = use_private_key_file(path, FILETYPE_PEM)?;
+        let path = c_path(path)?;
 
         match &self.state {
-            State::Validating => Ok(ActionResult::Applied),
+            State::Validating => {}
             State::ApplyingToCtx(ctx) => {
+                let password = ctx.get().password;
+                let key = files::private_key(&path, FILETYPE_PEM, password)?;
                 ctx.get_mut().commit_private_key(key)?;
-                Ok(ActionResult::Applied)
             }
             State::ApplyingToSsl(ssl) => {
+                let password = ssl.get().password;
+                let key = files::private_key(&path, FILETYPE_PEM, password)?;
                 ssl.get_mut().commit_private_key(key)?;
-                Ok(ActionResult::Applied)
             }
         }
+        Ok(ActionResult::Applied)
     }
 
     fn verify_ca_path(&mut self, path: Option<&str>) -> Result<ActionResult, Error> {

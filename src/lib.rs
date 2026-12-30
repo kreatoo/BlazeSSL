@@ -43,6 +43,8 @@ mod ffi;
 mod conf;
 mod connection;
 mod ctrl_support;
+mod files;
+mod key_log;
 #[cfg(miri)]
 #[allow(non_camel_case_types, dead_code)]
 mod miri;
@@ -629,6 +631,9 @@ pub struct SslContext {
     max_early_data: u32,
     refused_settings: RefusedSettings,
     ciphers: cipher_list::CipherConfig,
+    password: files::Password,
+    keylog_callback: entry::SSL_CTX_keylog_cb_func,
+    quiet_shutdown: c_int,
 }
 
 impl SslContext {
@@ -683,6 +688,9 @@ impl SslContext {
             max_early_data: 0,
             refused_settings: RefusedSettings::default(),
             ciphers: cipher_list::CipherConfig::default_config(),
+            password: files::Password::default(),
+            keylog_callback: None,
+            quiet_shutdown: 0,
         }
     }
 
@@ -1129,6 +1137,8 @@ struct Ssl {
     session_state: client_session::SslSessionState,
     /// Set if the application does QUIC, and only needs us for the handshake.
     quic: Option<quic::Quic>,
+    password: files::Password,
+    quiet_shutdown: c_int,
 }
 
 /// Small, because every call takes it out of the `SSL` and puts it back.
@@ -1183,7 +1193,7 @@ impl Ssl {
             conn: ConnState::Nothing,
             peer_cert: None,
             peer_cert_chain: None,
-            shutdown_flags: ShutdownFlags::default(),
+            shutdown_flags: ShutdownFlags::new(inner.quiet_shutdown != 0),
             status: connection::Status::default(),
             auth_keys: inner.auth_keys.clone(),
             groups: inner.groups.clone(),
@@ -1213,6 +1223,8 @@ impl Ssl {
             peer_ciphers: None,
             session_state: client_session::SslSessionState::new(inner.caches.context()),
             quic: None,
+            password: inner.password,
+            quiet_shutdown: inner.quiet_shutdown,
         }
     }
 
@@ -1502,6 +1514,13 @@ impl Ssl {
         self.mode == ConnMode::Server
     }
 
+    fn stage_certificate_full_chain(
+        &mut self,
+        chain: Vec<CertificateDer<'static>>,
+    ) -> Result<(), error::Error> {
+        self.auth_keys.stage_certificate_full_chain(chain)
+    }
+
     fn stage_certificate_end_entity(
         &mut self,
         end: CertificateDer<'static>,
@@ -1729,8 +1748,8 @@ impl Ssl {
         config.send_tls13_tickets = self.num_tickets;
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
         config.session_storage = cache.clone();
-        if let Some(quic) = &self.quic {
-            config.key_log = quic.secrets.clone();
+        if let Some(log) = self.key_log() {
+            config.key_log = log;
         }
         cache::SessionStats::count(&self.session_ctx.get().caches.stats().accept);
 
@@ -1746,6 +1765,58 @@ impl Ssl {
         }
     }
 
+    /// Everything that is known only because of a connection.
+    fn forget_peer(&mut self) {
+        self.server_name = None;
+        self.peer_cert = None;
+        self.peer_cert_chain = None;
+        self.peer_groups.clear();
+        self.peer_group_ids.clear();
+        self.peer_ciphers = None;
+        self.raw_client_ciphers.clear();
+        self.hello_bytes.clear();
+        self.hello = client_hello::HelloInfo::default();
+        self.raw_hello = None;
+        self.status_failed = false;
+        if let Some(quic) = &mut self.quic {
+            quic.reset();
+        }
+    }
+
+    fn key_log(&self) -> Option<Arc<dyn rustls::KeyLog>> {
+        let quic = self.quic.as_ref().map(|quic| quic.secrets.clone());
+        key_log::Log::for_connection(self.ctx.get().keylog_callback, quic)
+    }
+
+    /// Returns nothing if there is no connection.
+    fn export_keying_material(
+        &self,
+        out: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Option<Result<(), error::Error>> {
+        let (ConnState::Client(conn) | ConnState::Server(conn, _)) = &self.conn else {
+            return None;
+        };
+        const RESERVED: [&[u8]; 5] = [
+            b"client finished",
+            b"server finished",
+            b"master secret",
+            b"extended master secret",
+            b"key expansion",
+        ];
+        if conn.protocol_version() == Some(ProtocolVersion::TLSv1_2)
+            && RESERVED.iter().any(|reserved| label.starts_with(reserved))
+        {
+            return Some(Err(error::Error::ssl(error::TLS_ILLEGAL_EXPORTER_LABEL)));
+        }
+        let result = match conn {
+            quic::Transport::Tls(conn) => conn.export_keying_material(out, label, context),
+            quic::Transport::Quic(conn) => conn.export_keying_material(out, label, context),
+        };
+        Some(result.map(drop).map_err(error::Error::from_rustls))
+    }
+
     fn conn(&self) -> Option<&CommonState> {
         match &self.conn {
             ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
@@ -1759,10 +1830,6 @@ impl Ssl {
 
     fn set_shutdown(&mut self, flags: i32) {
         self.shutdown_flags.set(flags);
-    }
-
-    fn set_quiet_shutdown(&mut self, enabled: bool) {
-        self.shutdown_flags.set_quiet(enabled);
     }
 
     fn get_agreed_alpn(&self) -> Option<&[u8]> {
@@ -1915,6 +1982,12 @@ enum ConnMode {
 struct ShutdownFlags(i32);
 
 impl ShutdownFlags {
+    fn new(quiet: bool) -> Self {
+        let mut flags = Self::default();
+        flags.set_quiet(quiet);
+        flags
+    }
+
     const SENT: i32 = 1;
     const RECEIVED: i32 = 2;
     const PUBLIC: i32 = Self::SENT | Self::RECEIVED;

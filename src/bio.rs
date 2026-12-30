@@ -531,6 +531,45 @@ pub type BIO = OpaqueBio;
 #[allow(clippy::upper_case_acronyms)]
 pub type BIO_METHOD = bio_method_st;
 
+/// `BIO_TYPE_SOCKET`
+const TYPE_SOCKET: c_int = 5 | 0x0400 | 0x0100;
+
+/// The file descriptor of a `BIO`, or of one that it filters, or else -1.
+pub fn descriptor(bio: *mut BIO) -> c_int {
+    const TYPE_DESCRIPTOR: c_int = 0x0100;
+    if bio.is_null() {
+        return -1;
+    }
+    match unsafe { BIO_find_type(bio, TYPE_DESCRIPTOR) } {
+        found if found.is_null() => -1,
+        found => get_fd(found),
+    }
+}
+
+fn get_fd(bio: *mut BIO) -> c_int {
+    const BIO_C_GET_FD: c_int = 105;
+    let mut fd: c_int = -1;
+    unsafe { BIO_ctrl(bio, BIO_C_GET_FD, 0, ptr::addr_of_mut!(fd).cast()) };
+    fd
+}
+
+/// A `BIO` for this file descriptor, which the caller owns. This is `other` if that has it already.
+pub fn for_descriptor(fd: c_int, other: *mut BIO) -> *mut BIO {
+    const BIO_C_SET_FD: c_int = 104;
+    unsafe {
+        if !other.is_null() && BIO_method_type(other) == TYPE_SOCKET && get_fd(other) == fd {
+            BIO_up_ref(other);
+            return other;
+        }
+        let bio = BIO_new(BIO_s_socket());
+        if !bio.is_null() {
+            let mut fd = fd;
+            BIO_ctrl(bio, BIO_C_SET_FD, 0, ptr::addr_of_mut!(fd).cast());
+        }
+        bio
+    }
+}
+
 /// What a `BIO` needs before it should be tried again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Retry {
@@ -624,6 +663,9 @@ extern "C" {
     fn BIO_clear_flags(b: *mut BIO, flags: c_int);
     fn __errno_location() -> *mut c_int;
     fn BIO_s_null() -> *const BIO_METHOD;
+    fn BIO_s_socket() -> *const BIO_METHOD;
+    fn BIO_find_type(b: *mut BIO, typ: c_int) -> *mut BIO;
+    fn BIO_method_type(b: *const BIO) -> c_int;
 }
 
 #[cfg(test)]

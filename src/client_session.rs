@@ -79,6 +79,19 @@ impl SslSessionState {
         }
     }
 
+    /// Forget the connection, but not the session, which the next one may offer.
+    pub fn reset(&mut self, forget_session: bool) {
+        self.completed = false;
+        if forget_session {
+            self.set_current(None);
+        }
+        if let Some(client) = self.client.take() {
+            // dropped later, as that may call the application
+            self.retired
+                .extend(client.offered.into_iter().chain(client.own));
+        }
+    }
+
     fn set_current(&mut self, session: Option<Session>) {
         if let Some(old) = std::mem::replace(&mut self.current, session) {
             self.retired.push(old);
@@ -403,8 +416,8 @@ pub(crate) fn client_config(
     config.kx_selector = ctrl_support::key_share_selector(&ssl.group_shares);
     config.max_fragment_size = ssl.record_size_limit();
     config.alpn_protocols.clone_from(&ssl.alpn);
-    if let Some(quic) = &ssl.quic {
-        config.key_log = quic.secrets.clone();
+    if let Some(log) = ssl.key_log() {
+        config.key_log = log;
     }
 
     let names = expected_names(

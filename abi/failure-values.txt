@@ -23,13 +23,10 @@ SSL_ech_get1_status -103 out=2p,3p  # include/openssl/ech.h: SSL_ECH_STATUS_NOT_
 SSL_get0_dane_authority -1 out=2p,3p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
 SSL_get0_dane_tlsa -1 out=5p,6p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
 SSL_get_blocking_mode -1  # doc/man3/SSL_set_blocking_mode.pod: returns -1 on unsupported SSL object; ssl/ssl_lib.c returns -1 for non-QUIC
-SSL_get_fd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
 SSL_get_handshake_rtt -1 out=2p  # doc/man3/SSL_get_handshake_rtt.pod: 0 means not available yet, -1 on error; ssl/ssl_lib.c returns -1, the honest failure
-SSL_get_rfd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
 SSL_get_stream_id -1  # doc/man3/SSL_get_stream_id.pod: UINT64_MAX (all bits set) for non-QUIC; valid stream IDs are below 2**62
 SSL_get_stream_read_error_code -1 out=2p  # doc/man3/SSL_get_stream_read_state.pod: -1 on error/non-QUIC; ssl/ssl_lib.c returns -1 for non-QUIC; 0 means normal termination
 SSL_get_stream_write_error_code -1 out=2p  # doc/man3/SSL_get_stream_read_state.pod: -1 on error/non-QUIC; ssl/ssl_lib.c returns -1 for non-QUIC; 0 means normal termination
-SSL_get_wfd -1  # doc/man3/SSL_get_fd.pod: returns -1 if the BIO is not file-descriptor based
 SSL_is_stream_local -1  # doc/man3/SSL_get_stream_id.pod and ssl/ssl_lib.c: returns -1 for non-QUIC; 0 means a peer-initiated stream
 SSL_listen_ex -1  # doc/man3/SSL_new_listener.pod: 0 means no connection available, -1 on error; ssl/ssl_lib.c returns -1 on error
 SSL_sendfile -1  # doc/man3/SSL_write.pod: SSL_sendfile returns >=0 on success, <0 on failure; ssl/ssl_lib.c returns -1 if uninitialized or kTLS unavailable

@@ -4,8 +4,6 @@
 //! the safe APIs implemented elsewhere.
 
 use core::{mem, ptr};
-use std::fs;
-use std::io::{self, Read};
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -16,8 +14,7 @@ use openssl_sys::{
     OPENSSL_malloc, TLSEXT_NAMETYPE_host_name, EVP_PKEY, OPENSSL_NPN_NEGOTIATED,
     OPENSSL_NPN_NO_OVERLAP, SSL_ERROR_SSL, X509, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM,
 };
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::CertificateDer;
 
 use crate::bio::{Bio, BIO, BIO_METHOD};
 use crate::constants::{named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid};
@@ -435,53 +432,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_CTX_use_certificate_chain_file(
-        ctx: *mut SSL_CTX,
-        file_name: *const c_char,
-    ) -> c_int {
-        let ctx = try_clone_arc!(ctx);
-        let chain = match use_cert_chain_file(try_str!(file_name)) {
-            Ok(chain) => chain,
-            Err(err) => return err.raise().into(),
-        };
-
-        let result = ctx.get_mut().stage_certificate_full_chain(chain);
-        match result {
-            Ok(()) => C_INT_SUCCESS,
-            Err(e) => e.raise().into(),
-        }
-    }
-}
-
-pub(crate) fn use_cert_chain_file(file_name: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
-    let mut file_reader = match fs::File::open(file_name) {
-        Ok(content) => io::BufReader::new(content),
-        Err(err) => return Err(Error::from_io(err)),
-    };
-
-    let mut chain = Vec::new();
-    for cert in CertificateDer::pem_reader_iter(&mut file_reader) {
-        let cert = match cert {
-            Ok(cert) => cert,
-            Err(err) => {
-                log::trace!("Failed to parse {file_name:?}: {err:?}");
-                return Err(Error::from_pem(err));
-            }
-        };
-
-        match OwnedX509::parse_der(cert.as_ref()) {
-            Some(_) => chain.push(cert),
-            None => {
-                log::trace!("Failed to parse DER certificate");
-                return Err(Error::bad_data("certificate"));
-            }
-        }
-    }
-
-    Ok(chain)
-}
-
-entry! {
     pub fn _SSL_CTX_use_certificate(ctx: *mut SSL_CTX, x: *mut X509) -> c_int {
         let ctx = try_clone_arc!(ctx);
 
@@ -496,67 +446,6 @@ entry! {
         match result {
             Ok(()) => C_INT_SUCCESS,
             Err(e) => e.raise().into(),
-        }
-    }
-}
-
-pub(crate) fn use_private_key_file(file_name: &str, file_type: c_int) -> Result<EvpPkey, Error> {
-    let der_data = match file_type {
-        FILETYPE_PEM => {
-            let mut file_reader = match fs::File::open(file_name) {
-                Ok(content) => io::BufReader::new(content),
-                Err(err) => return Err(Error::from_io(err)),
-            };
-
-            match PrivateKeyDer::from_pem_reader(&mut file_reader) {
-                Ok(key) => key,
-                Err(err) => {
-                    log::trace!("Failed to read {file_name:?}: {err:?}");
-                    return Err(Error::from_pem(err));
-                }
-            }
-        }
-        FILETYPE_DER => {
-            let mut data = vec![];
-            match fs::File::open(file_name).and_then(|mut f| f.read_to_end(&mut data)) {
-                Ok(_) => PrivatePkcs8KeyDer::from(data).into(),
-                Err(err) => {
-                    log::trace!("Failed to read {file_name:?}: {err:?}");
-                    return Err(Error::from_io(err));
-                }
-            }
-        }
-        _ => {
-            return Err(Error::not_supported("file_type not in (PEM, DER)"));
-        }
-    };
-
-    match EvpPkey::new_from_der_bytes(der_data) {
-        None => Err(Error::not_supported("invalid key format")),
-        Some(key) => Ok(key),
-    }
-}
-
-entry! {
-    pub fn _SSL_CTX_use_PrivateKey_file(
-        ctx: *mut SSL_CTX,
-        file_name: *const c_char,
-        file_type: c_int,
-    ) -> c_int {
-        let ctx = try_clone_arc!(ctx);
-        let file_name = try_str!(file_name);
-
-        let key = match use_private_key_file(file_name, file_type) {
-            Ok(key) => key,
-            Err(err) => {
-                return err.raise().into();
-            }
-        };
-
-        let result = ctx.get_mut().commit_private_key(key);
-        match result {
-            Err(e) => e.raise().into(),
-            Ok(()) => C_INT_SUCCESS,
         }
     }
 }
@@ -1220,12 +1109,6 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_set_quiet_shutdown(ssl: *mut SSL, mode: c_int) {
-        try_clone_arc!(ssl).get_mut().set_quiet_shutdown(mode != 0)
-    }
-}
-
-entry! {
     pub fn _SSL_pending(ssl: *const SSL) -> c_int {
         try_clone_arc!(ssl).pending_plaintext() as c_int
     }
@@ -1471,30 +1354,6 @@ entry! {
         let pkey = EvpPkey::new_incref(pkey);
 
         let result = ssl.get_mut().commit_private_key(pkey);
-        match result {
-            Err(e) => e.raise().into(),
-            Ok(()) => C_INT_SUCCESS,
-        }
-    }
-}
-
-entry! {
-    pub fn _SSL_use_PrivateKey_file(
-        ssl: *mut SSL,
-        file_name: *const c_char,
-        file_type: c_int,
-    ) -> c_int {
-        let ssl = try_clone_arc!(ssl);
-        let file_name = try_str!(file_name);
-
-        let key = match use_private_key_file(file_name, file_type) {
-            Ok(key) => key,
-            Err(err) => {
-                return err.raise().into();
-            }
-        };
-
-        let result = ssl.get_mut().commit_private_key(key);
         match result {
             Err(e) => e.raise().into(),
             Ok(()) => C_INT_SUCCESS,
@@ -1812,9 +1671,6 @@ entry! {
 /// Compare [`crate::ffi::MysteriouslyOppositeReturnValue`].
 const C_INT_SUCCESS: c_int = 1;
 
-pub(crate) const FILETYPE_PEM: c_int = 1;
-const FILETYPE_DER: c_int = 2;
-
 const SSL_MAX_SID_CTX_LENGTH: usize = 32;
 
 // --- unimplemented stubs below here ---
@@ -1850,38 +1706,19 @@ macro_rules! entry_stub {
 pub mod ciphers;
 mod client_hello;
 mod ctrl;
+mod export;
+mod files;
 mod sessions;
+mod small;
 
+pub use export::*;
 pub use sessions::*;
 
 // things we support and should be able to implement to
 // some extent:
 
 entry_stub! {
-    pub fn _SSL_CTX_set_keylog_callback(_ctx: *mut SSL_CTX, _cb: SSL_CTX_keylog_cb_func);
-}
-
-pub type SSL_CTX_keylog_cb_func =
-    Option<unsafe extern "C" fn(ssl: *const SSL, line: *const c_char)>;
-
-entry_stub! {
     pub fn _SSL_CTX_add_client_CA(_ctx: *mut SSL_CTX, _x: *mut X509) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_CTX_use_certificate_file(
-        _ctx: *mut SSL_CTX,
-        _file: *const c_char,
-        _type_: c_int,
-    ) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_state_string(_ssl: *const SSL) -> *const c_char;
-}
-
-entry_stub! {
-    pub fn _SSL_state_string_long(_ssl: *const SSL) -> *const c_char;
 }
 
 entry_stub! {
@@ -1962,12 +1799,6 @@ pub type SSL_CTX_npn_advertised_cb_func = Option<
     ) -> c_int,
 >;
 
-// no password-protected key loading
-
-entry_stub! {
-    pub fn _SSL_CTX_set_default_passwd_cb(_ctx: *mut SSL_CTX, _cb: pem_password_cb);
-}
-
 pub type pem_password_cb = Option<
     unsafe extern "C" fn(
         buf: *mut c_char,
@@ -1976,10 +1807,6 @@ pub type pem_password_cb = Option<
         userdata: *mut c_void,
     ) -> c_int,
 >;
-
-entry_stub! {
-    pub fn _SSL_CTX_set_default_passwd_cb_userdata(_ctx: *mut SSL_CTX, _u: *mut c_void);
-}
 
 // no SRP
 
@@ -2012,19 +1839,6 @@ entry_stub! {
 entry_stub! {
     pub fn _SSL_get_srp_userinfo(_ssl: *mut SSL) -> *mut c_char;
 }
-
-// no DH ciphersuites or DH KX reuse
-
-entry_stub! {
-    pub fn _SSL_CTX_set0_tmp_dh_pkey(_ctx: *mut SSL_CTX, _dhpkey: *mut EVP_PKEY) -> c_int;
-}
-
-entry_stub! {
-    pub fn _SSL_CTX_set_tmp_dh_callback(_ctx: *mut SSL_CTX, _dh: SSL_CTX_tmp_dh_callback);
-}
-
-type SSL_CTX_tmp_dh_callback =
-    Option<unsafe extern "C" fn(ssl: *mut SSL, is_export: c_int, keylength: c_int) -> *mut c_void>;
 
 // no post-handshake auth
 

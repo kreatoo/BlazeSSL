@@ -27,6 +27,7 @@ use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion, Serve
 use crate::bio::{self, Bio, Retry, BIO};
 use crate::cache::SingleServerCache;
 use crate::callbacks::{Info, Refusal, SslCallbackContext};
+use crate::client_session;
 use crate::ctrl_support;
 use crate::error::{self, Error};
 use crate::not_thread_safe::NotThreadSafe;
@@ -720,6 +721,44 @@ impl NotThreadSafe<Ssl> {
             ConnState::Busy | ConnState::Client(_) | ConnState::Server(..) => awaiting,
             _ => HandshakeState::Before,
         }
+    }
+
+    /// `SSL_clear`: get ready for another connection with the same settings.
+    pub fn clear(&self) -> Result<(), Error> {
+        if matches!(self.get().conn, ConnState::Busy) || self.in_quic_callback() {
+            return Err(Error::bad_data(SSL_IN_USE));
+        }
+
+        // `ssl_clear_bad_session`: a session is not resumed if its connection was not closed.
+        let unclosed = {
+            let ssl = self.get();
+            let established = ssl.status.handshake_done && !ssl.status.failed;
+            let sent = ssl.shutdown_flags.is_sent();
+            let session = ssl.session_state.current.clone();
+            session
+                .filter(|_| established && !sent)
+                .map(|session| (session, ssl.session_ctx.get().caches.server_storage()))
+        };
+        if let Some((session, storage)) = &unclosed {
+            storage.remove(session);
+        }
+
+        let old = {
+            let mut ssl = self.get_mut();
+            ssl.status = Status {
+                role_chosen: ssl.status.role_chosen,
+                ..Status::default()
+            };
+            ssl.shutdown_flags.set(0);
+            ssl.forget_peer();
+            ssl.session_state.reset(unclosed.is_some());
+            mem::replace(&mut ssl.conn, ConnState::Nothing)
+        };
+        drop(old);
+        // this may call the application
+        let pointer = self.get().pointer;
+        client_session::deliver(pointer);
+        Ok(())
     }
 
     /// Run something that the application follows with `SSL_get_error`.

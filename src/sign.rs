@@ -260,6 +260,10 @@ impl CertifiedKeySet {
         let tail = self.pending_cert_chain_tail.take();
         let item = self.item_mut(alg);
         item.adopt_chain_tail(tail);
+        item.without_key = match item.key {
+            Some(_) => None,
+            None => OwnedX509::parse_der(end.as_ref()).map(Arc::new),
+        };
         item.cert_end_entity = Some(end);
         item.promote()
     }
@@ -303,8 +307,11 @@ impl CertifiedKeySet {
     pub fn borrow_current_cert(&self) -> *mut X509 {
         self.last_algorithm
             .and_then(|alg| self.item(alg))
-            .and_then(|item| item.constructed.as_ref())
-            .map(|ck| ck.borrow_cert())
+            .map(|item| match (&item.constructed, &item.without_key) {
+                (_, Some(cert)) => cert.borrow_ref(),
+                (Some(ck), None) => ck.borrow_cert(),
+                (None, None) => ptr::null_mut(),
+            })
             .unwrap_or(ptr::null_mut())
     }
 
@@ -336,6 +343,9 @@ pub struct KeySetItem {
 
     /// Most recent end-entity certificate.
     cert_end_entity: Option<CertificateDer<'static>>,
+
+    /// The same, while there is no key for it.
+    without_key: Option<Arc<OwnedX509>>,
 
     /// Most recent value from `SSL_CTX_use_PrivateKey_file`
     key: Option<EvpPkey>,
@@ -380,6 +390,7 @@ impl KeySetItem {
         };
 
         self.constructed = Some(OpenSslCertifiedKey::new(chain, key.clone())?);
+        self.without_key = None;
         Ok(())
     }
 }

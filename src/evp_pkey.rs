@@ -1,15 +1,13 @@
-use core::ffi::{c_char, c_int, c_long, CStr};
+use core::ffi::{c_char, c_int, CStr};
 use core::{fmt, ptr};
 use std::slice;
 
 use openssl_sys::{
-    d2i_AutoPrivateKey, i2d_PUBKEY, EVP_DigestSign, EVP_DigestSignInit, EVP_MD_CTX_free,
-    EVP_MD_CTX_new, EVP_PKEY_CTX_set_rsa_padding, EVP_PKEY_CTX_set_rsa_pss_saltlen,
-    EVP_PKEY_CTX_set_signature_md, EVP_PKEY_free, EVP_PKEY_up_ref, EVP_sha256, EVP_sha384,
-    EVP_sha512, OPENSSL_free, EVP_MD, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, RSA_PKCS1_PADDING,
-    RSA_PKCS1_PSS_PADDING,
+    i2d_PUBKEY, EVP_DigestSign, EVP_DigestSignInit, EVP_MD_CTX_free, EVP_MD_CTX_new,
+    EVP_PKEY_CTX_set_rsa_padding, EVP_PKEY_CTX_set_rsa_pss_saltlen, EVP_PKEY_CTX_set_signature_md,
+    EVP_PKEY_free, EVP_PKEY_up_ref, EVP_sha256, EVP_sha384, EVP_sha512, OPENSSL_free, EVP_MD,
+    EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX, RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
 };
-use rustls::pki_types::PrivateKeyDer;
 
 /// Safe, owning wrapper around an OpenSSL EVP_PKEY.
 #[derive(Debug)]
@@ -27,18 +25,10 @@ impl EvpPkey {
         Self { pkey }
     }
 
-    /// Parse a key from DER bytes.
-    pub fn new_from_der_bytes(data: PrivateKeyDer<'static>) -> Option<Self> {
-        let mut old_ptr = ptr::null_mut();
-        let mut data_ptr = data.secret_der().as_ptr();
-        let data_len = data.secret_der().len();
-        let pkey = unsafe { d2i_AutoPrivateKey(&mut old_ptr, &mut data_ptr, data_len as c_long) };
-
-        if pkey.is_null() {
-            None
-        } else {
-            Some(Self { pkey })
-        }
+    /// Take over the caller's reference.
+    pub fn from_donated(pkey: *mut EVP_PKEY) -> Self {
+        debug_assert!(!pkey.is_null());
+        Self { pkey }
     }
 
     /// Sign a message, returning the signature.
@@ -357,15 +347,31 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    use openssl_sys::d2i_AutoPrivateKey;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    fn new_from_der_bytes(data: PrivateKeyDer<'static>) -> Option<EvpPkey> {
+        let mut old_ptr = ptr::null_mut();
+        let mut data_ptr = data.secret_der().as_ptr();
+        let data_len = data.secret_der().len();
+        let pkey = unsafe {
+            d2i_AutoPrivateKey(&mut old_ptr, &mut data_ptr, data_len as core::ffi::c_long)
+        };
+
+        if pkey.is_null() {
+            None
+        } else {
+            Some(EvpPkey { pkey })
+        }
+    }
 
     #[test]
     fn supports_rsaencryption_keys() {
         let der =
             PrivateKeyDer::from_pem_reader(&mut &include_bytes!("../test-ca/rsa/server.key")[..])
                 .unwrap();
-        let key = EvpPkey::new_from_der_bytes(der).unwrap();
+        let key = new_from_der_bytes(der).unwrap();
         println!("{key:?}");
         assert_eq!(key.algorithm(), rustls::SignatureAlgorithm::RSA);
         assert_eq!(
@@ -422,7 +428,7 @@ mod tests {
             let cert_der = std::fs::read(cert_path).unwrap();
 
             let key_der = PrivateKeyDer::from_pem_reader(&mut Cursor::new(&key_der)).unwrap();
-            let key = EvpPkey::new_from_der_bytes(key_der).unwrap();
+            let key = new_from_der_bytes(key_der).unwrap();
 
             let cert_der = CertificateDer::from_pem_reader(&mut Cursor::new(cert_der)).unwrap();
             let parsed_cert = rustls::server::ParsedCertificate::try_from(&cert_der).unwrap();

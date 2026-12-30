@@ -315,6 +315,15 @@ impl Quic {
         }
     }
 
+    /// Start again, with the same callbacks and parameters.
+    pub fn reset(&mut self) {
+        let params = core::mem::take(&mut self.params);
+        *self = Self {
+            params,
+            ..Self::new(self.callbacks)
+        };
+    }
+
     /// Set the transport parameters. It is too late for that when they were sent.
     pub fn set_params(&mut self, params: &[u8]) -> bool {
         if !self.params_sent {

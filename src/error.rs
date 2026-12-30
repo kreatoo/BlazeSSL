@@ -64,6 +64,25 @@ pub const TOO_MANY_WARN_ALERTS: c_int = 409;
 pub const MISSING_QUIC_TLS_FUNCTIONS: c_int = 423;
 /// `ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED`
 pub const SHOULD_NOT_HAVE_BEEN_CALLED: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 257;
+pub const BAD_SSL_FILETYPE: c_int = 124;
+pub const TLS_ILLEGAL_EXPORTER_LABEL: c_int = 367;
+
+/// `ERR_LIB_*`
+pub const LIB_SYS: c_int = 2;
+pub const LIB_BUF: c_int = 7;
+pub const LIB_PEM: c_int = 9;
+pub const LIB_ASN1: c_int = 13;
+
+/// The reason code `ERR_R_*_LIB`: something in this other library failed.
+pub const fn from_lib(lib: c_int) -> c_int {
+    lib | ERR_RFLAG_COMMON
+}
+
+/// The library and reason of an error on the queue.
+pub fn lib_and_reason(code: c_ulong) -> (c_int, c_int) {
+    ((code >> 23 & 0xff) as c_int, (code & 0x7f_ffff) as c_int)
+}
+
 /// This one is not specific to TLS, see `Reason`.
 pub const INTERNAL_ERROR: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 259;
 
@@ -77,6 +96,8 @@ enum Reason {
     Unsupported,
     /// One of the reason codes above.
     Ssl(c_int),
+    /// libcrypto has put an error on the queue, which says it all.
+    Queued,
     Alert(AlertDescription),
 }
 
@@ -90,6 +111,8 @@ impl From<Reason> for c_int {
             OperationFailed => (ERR_RFLAG_FATAL as Self) | ERR_RFLAG_COMMON | 263,
             Unsupported => ERR_RFLAG_COMMON | 268,
             Ssl(reason) => reason,
+            // never put on the queue
+            Queued => 0,
             Alert(alert) => 1000 + u8::from(alert) as Self,
         }
     }
@@ -132,6 +155,15 @@ impl Error {
             lib: Lib::Ssl,
             reason: Reason::OperationFailed,
             string: Some(hint.to_string()),
+        }
+    }
+
+    /// An error that is on the queue already.
+    pub fn queued() -> Self {
+        Self {
+            lib: Lib::Ssl,
+            reason: Reason::Queued,
+            string: None,
         }
     }
 
@@ -198,6 +230,9 @@ impl Error {
 
     /// Add this error to the openssl error stack.
     pub fn raise(self) -> Self {
+        if self.reason == Reason::Queued {
+            return self;
+        }
         log::error!("raising {self:?}");
         let text = match (&self.string, self.reason) {
             (Some(text), _) => Some(text.clone()),
