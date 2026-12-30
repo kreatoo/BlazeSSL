@@ -20,8 +20,9 @@ use openssl_sys::{
     SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN, SSL_MODE_AUTO_RETRY,
     SSL_MODE_ENABLE_PARTIAL_WRITE,
 };
+use rustls::quic::Space;
 use rustls::server::{AcceptedAlert, Acceptor};
-use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion};
+use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion, ServerConfig};
 
 use crate::bio::{self, Bio, Retry, BIO};
 use crate::cache::SingleServerCache;
@@ -29,7 +30,11 @@ use crate::callbacks::{Info, Refusal, SslCallbackContext};
 use crate::ctrl_support;
 use crate::error::{self, Error};
 use crate::not_thread_safe::NotThreadSafe;
-use crate::{encode_alpn, ConnMode, ConnState, HandshakeState, ShutdownFlags, Ssl, SSL_IN_USE};
+use crate::quic::{self, Event, Quic, Transport};
+use crate::{
+    encode_alpn, ConnMode, ConnState, HandshakeState, ShutdownFlags, Ssl, SSL_IN_USE,
+    SSL_OP_ENABLE_MIDDLEBOX_COMPAT,
+};
 
 const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
 
@@ -177,14 +182,19 @@ impl<'a> Io<'a> {
 
     fn established(&mut self) -> Option<&mut Connection> {
         match &mut self.conn {
-            ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
+            ConnState::Client(Transport::Tls(conn))
+            | ConnState::Server(Transport::Tls(conn), _) => Some(conn),
             _ => None,
         }
     }
 
     fn both(&mut self) -> Result<(&mut Connection, &mut Bio), Stop> {
         match (&mut self.conn, &mut self.bio) {
-            (ConnState::Client(conn) | ConnState::Server(conn, _), Some(bio)) => Ok((conn, bio)),
+            (
+                ConnState::Client(Transport::Tls(conn))
+                | ConnState::Server(Transport::Tls(conn), _),
+                Some(bio),
+            ) => Ok((conn, bio)),
             // OpenSSL has nothing to say about this
             (ConnState::Client(_), None) => Err(Stop::Transport(Want::Nothing)),
             (_, None) => Err(no_bio()),
@@ -314,21 +324,21 @@ impl<'a> Io<'a> {
             self.tell_application(Info::AlertSent(AlertDescription::from(record[6])));
         }
 
+        if let Some(quic) = &mut self.ssl.get_mut().quic {
+            if let [21, _, _, _, _, _, alert] = record {
+                let alert = AlertDescription::from(*alert);
+                quic.events.push_back(Event::Alert(alert));
+            }
+            return;
+        }
+
         if let Some(bio) = &mut self.bio {
             let _ = bio.write_all(record).and_then(|()| bio.flush_written());
         }
     }
 
-    fn send_accepted_alert(&mut self, mut alert: AcceptedAlert) {
-        let mut record = Vec::new();
-        if alert.write_all(&mut record).is_ok() {
-            self.send_early_alert(&record);
-        }
-    }
-
     fn refuse_client(&mut self, alert: AlertDescription) {
-        const FATAL: u8 = 2;
-        self.send_early_alert(&[0x15, 3, 3, 0, 2, FATAL, u8::from(alert)]);
+        self.send_early_alert(&plain_alert(alert));
     }
 }
 
@@ -440,6 +450,9 @@ impl NotThreadSafe<Ssl> {
             return Err(Stop::Return(0));
         }
         self.finish_handshake()?;
+        if self.get().quic.is_some() {
+            return Err(self.read_quic());
+        }
 
         let mut io = Io::begin(self)?;
         loop {
@@ -555,6 +568,10 @@ impl NotThreadSafe<Ssl> {
                 }
             }
 
+            if self.get().quic.is_some() {
+                return self.shutdown_quic();
+            }
+
             let mut io = Io::begin(self)?;
             let (sent, received) = {
                 let ssl = self.get();
@@ -653,6 +670,14 @@ impl NotThreadSafe<Ssl> {
             Failure::None => {}
             Failure::Ssl => return SSL_ERROR_SSL,
             Failure::Syscall => return SSL_ERROR_SYSCALL,
+        }
+
+        if ssl.quic.is_some() {
+            match ssl.status.want {
+                Want::Reading => return SSL_ERROR_WANT_READ,
+                Want::Writing => return SSL_ERROR_WANT_WRITE,
+                _ => {}
+            }
         }
 
         let retry = match (&ssl.bio, ssl.status.want) {
@@ -824,7 +849,7 @@ impl NotThreadSafe<Ssl> {
         if self.handshake_state() == HandshakeState::Finished {
             return Ok(());
         }
-        if self.get().status.in_hello_callbacks {
+        if self.get().status.in_hello_callbacks || self.in_quic_callback() {
             return Err(Stop::Refused(Error::bad_data(SSL_IN_USE)));
         }
 
@@ -836,11 +861,28 @@ impl NotThreadSafe<Ssl> {
             if matches!(ssl.conn, ConnState::Nothing) {
                 match ssl.mode {
                     ConnMode::Server => ssl.conn = ConnState::Accepting(Acceptor::default()),
-                    _ => ssl.init_client_conn().map_err(Stop::broken)?,
+                    _ => {
+                        if let Err(error) = ssl.init_client_conn() {
+                            if let Some(quic) = &mut ssl.quic {
+                                quic.events.push_back(Event::Alert(error.alert()));
+                            }
+                            drop(ssl);
+                            self.report_quic_failure();
+                            return Err(Stop::broken(error));
+                        }
+                    }
                 }
             }
         }
 
+        let result = self.run_handshake();
+        if matches!(result, Err(Stop::Broken { .. })) {
+            self.report_quic_failure();
+        }
+        result
+    }
+
+    fn run_handshake(&self) -> Result<(), Stop> {
         self.read_client_hello()?;
         let unanswered = matches!(self.get().conn, ConnState::Accepted(_));
         if unanswered {
@@ -849,6 +891,9 @@ impl NotThreadSafe<Ssl> {
             self.get_mut().status.in_hello_callbacks = false;
             answer?;
             self.answer_client_hello()?;
+        }
+        if self.get().quic.is_some() {
+            return self.exchange_quic_handshake();
         }
         self.exchange_handshake()
     }
@@ -891,7 +936,11 @@ impl NotThreadSafe<Ssl> {
     fn read_client_hello(&self) -> Result<(), Stop> {
         // Kept across calls, as the hello may arrive in pieces.
         let mut seen = mem::take(&mut self.get_mut().hello_bytes);
-        let result = self.read_until_client_hello(&mut seen);
+        let for_quic = self.get().quic.is_some();
+        let result = match for_quic {
+            true => self.read_quic_client_hello(&mut seen),
+            false => self.read_until_client_hello(&mut seen),
+        };
         let mut ssl = self.get_mut();
         ssl.hello_bytes = seen;
         if result.is_ok()
@@ -899,6 +948,10 @@ impl NotThreadSafe<Ssl> {
             && !ssl.hello_bytes.is_empty()
         {
             ssl.read_hello();
+            let ssl = &mut *ssl;
+            if let (Some(quic), Some(params)) = (&mut ssl.quic, &ssl.hello.quic_params) {
+                quic.tell_peer_params(params);
+            }
         }
         result
     }
@@ -917,7 +970,7 @@ impl NotThreadSafe<Ssl> {
                 Ok(Some(accepted)) => break accepted,
                 Ok(None) => {}
                 Err((error, alert)) => {
-                    io.send_accepted_alert(alert);
+                    io.send_early_alert(&alert_record(alert));
                     return Err(Stop::from_rustls(error));
                 }
             }
@@ -950,8 +1003,12 @@ impl NotThreadSafe<Ssl> {
         if self.get().status.callbacks_done < 1 {
             let client_hello = self.get().client_hello_callback.clone();
             self.check_answer(client_hello.invoke())?;
-            self.get_mut().status.callbacks_done = 1;
+            let mut ssl = self.get_mut();
+            ssl.status.callbacks_done = 1;
+            ssl.raw_hello = None;
         }
+        // the peer's transport parameters, which come before the server name in OpenSSL
+        self.tell_quic()?;
 
         if self.get().status.callbacks_done < 2 {
             {
@@ -1007,14 +1064,24 @@ impl NotThreadSafe<Ssl> {
         };
 
         // This looks up sessions, which can call the application. The connection is marked busy.
+        let hello = self.get_mut().quic.as_mut().map(|quic| {
+            let hello = mem::take(&mut quic.hello);
+            (hello, quic.send_params())
+        });
+        let config = Arc::new(config);
         let result = {
             let _callbacks = SslCallbackContext::new(self.get().pointer);
-            accepted.into_connection(Arc::new(config))
+            match hello {
+                None => accepted
+                    .into_connection(config)
+                    .map(|conn| Transport::Tls(conn.into()))
+                    .map_err(|(error, alert)| (error, alert_record(alert))),
+                Some((hello, params)) => accept_quic(config, &hello, params),
+            }
         };
 
         match result {
             Ok(conn) => {
-                let conn: Connection = conn.into();
                 let kind = conn.handshake_kind();
                 self.get_mut().conn = ConnState::Server(conn, cache.clone());
                 let failed = {
@@ -1023,7 +1090,10 @@ impl NotThreadSafe<Ssl> {
                 };
                 match failed {
                     Some(reason) => Err(Io::begin(self)?.abort_resumption(reason)),
-                    None => Ok(()),
+                    None => {
+                        self.collect_quic();
+                        Ok(())
+                    }
                 }
             }
             // This is what rustls says when it asked us for a certificate, and we had none to offer.
@@ -1037,12 +1107,292 @@ impl NotThreadSafe<Ssl> {
                 Io::begin(self)?.refuse_client(error.alert());
                 Err(Stop::broken(error))
             }
-            Err((error, alert)) => {
+            Err((error, record)) => {
                 self.get_mut().conn = ConnState::Nothing;
-                Io::begin(self)?.send_accepted_alert(alert);
+                Io::begin(self)?.send_early_alert(&record);
                 Err(Stop::from_rustls(error))
             }
         }
+    }
+}
+
+/// For an `SSL` whose application does QUIC. See `quic`.
+impl NotThreadSafe<Ssl> {
+    /// `SSL_set_quic_tls_cbs`
+    pub fn use_for_quic(&self, callbacks: quic::Callbacks) -> Result<(), Error> {
+        {
+            let mut ssl = self.get_mut();
+            // OpenSSL cannot do this twice either
+            if !matches!(ssl.conn, ConnState::Nothing) || ssl.quic.is_some() {
+                return Err(Error::ssl(error::SHOULD_NOT_HAVE_BEEN_CALLED));
+            }
+            ssl.quic = Some(Quic::new(callbacks));
+            ssl.set_min_protocol_version(u16::from(ProtocolVersion::TLSv1_3));
+            ssl.clear_options(SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
+        }
+        // nothing uses these, but applications look for them
+        self.set_bio(Bio::new_pair(None, None));
+        Ok(())
+    }
+
+    /// Run a callback of the application's QUIC implementation, while nothing is borrowed.
+    fn call_quic<T>(
+        &self,
+        run: impl FnOnce(quic::Callbacks, *mut Ssl) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let (callbacks, pointer) = {
+            let mut ssl = self.get_mut();
+            let pointer = ssl.pointer;
+            let quic = ssl
+                .quic
+                .as_mut()
+                .ok_or_else(|| Error::ssl(error::INTERNAL_ERROR))?;
+            quic.in_callback = true;
+            (quic.callbacks, pointer)
+        };
+        let result = run(callbacks, pointer);
+        if let Some(quic) = &mut self.get_mut().quic {
+            quic.in_callback = false;
+        }
+        result
+    }
+
+    fn in_quic_callback(&self) -> bool {
+        self.get()
+            .quic
+            .as_ref()
+            .is_some_and(|quic| quic.in_callback)
+    }
+
+    fn next_quic_event(&self) -> Option<Event> {
+        self.get_mut().quic.as_mut()?.events.pop_front()
+    }
+
+    /// Tell the application everything that has happened.
+    fn tell_quic(&self) -> Result<(), Stop> {
+        while let Some(event) = self.next_quic_event() {
+            let secret = match &event {
+                Event::Secret {
+                    level, direction, ..
+                } => Some((*level, *direction)),
+                _ => None,
+            };
+            let alert = event.alert_on_failure();
+            let rest = self
+                .call_quic(|callbacks, ssl| callbacks.deliver(ssl, event))
+                .map_err(|error| self.quic_callback_failed(error, alert))?;
+
+            if let Some(quic) = &mut self.get_mut().quic {
+                if let Some((level, direction)) = secret {
+                    quic.secret_told(level, direction);
+                }
+                if let Some(rest) = rest {
+                    quic.events.push_front(rest);
+                    return Err(Stop::Wait(Want::Writing));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Nothing more can be said after this, except for the alert.
+    fn quic_callback_failed(&self, error: Error, alert: Option<AlertDescription>) -> Stop {
+        if let Some(quic) = &mut self.get_mut().quic {
+            quic.events.clear();
+            quic.events.extend(alert.map(Event::Alert));
+        }
+        Stop::broken(error)
+    }
+
+    /// Tell the application of the alert that it should send, and what came before it.
+    ///
+    /// There is an error to report already, so another one is ignored.
+    fn report_quic_failure(&self) {
+        while let Some(event) = self.next_quic_event() {
+            let _ = self.call_quic(|callbacks, ssl| callbacks.deliver(ssl, event));
+        }
+    }
+
+    fn receive_quic(&self) -> Result<Vec<u8>, Stop> {
+        let data = self
+            .call_quic(|callbacks, ssl| callbacks.receive(ssl))
+            .map_err(|error| {
+                self.quic_callback_failed(error, Some(AlertDescription::InternalError))
+            })?;
+        match data.is_empty() {
+            true => Err(Stop::Wait(Want::Reading)),
+            false => Ok(data),
+        }
+    }
+
+    /// Keep what rustls has produced, to tell the application.
+    fn collect_quic(&self) {
+        let mut ssl = self.get_mut();
+        let ssl = &mut *ssl;
+        if let (
+            Some(quic),
+            ConnState::Client(Transport::Quic(conn)) | ConnState::Server(Transport::Quic(conn), _),
+        ) = (&mut ssl.quic, &mut ssl.conn)
+        {
+            quic.collect(conn);
+        }
+    }
+
+    fn read_quic_client_hello(&self, seen: &mut Vec<u8>) -> Result<(), Stop> {
+        while matches!(self.get().conn, ConnState::Accepting(_)) {
+            let data = self.receive_quic()?;
+            let mut records = Vec::new();
+            quic::into_records(&data, &mut records);
+            seen.extend_from_slice(&records);
+            if let Some(quic) = &mut self.get_mut().quic {
+                quic.hello.extend_from_slice(&data);
+            }
+
+            let mut io = Io::begin(self)?;
+            let ConnState::Accepting(acceptor) = &mut io.conn else {
+                break;
+            };
+            let mut rest = &records[..];
+            let mut accepted = Ok(None);
+            while !rest.is_empty() && matches!(accepted, Ok(None)) {
+                acceptor.read_tls(&mut rest).map_err(Stop::from_read)?;
+                accepted = acceptor.accept();
+            }
+            match accepted {
+                Ok(Some(accepted)) => io.conn = ConnState::Accepted(accepted),
+                Ok(None) => {}
+                Err((error, alert)) => {
+                    io.send_early_alert(&alert_record(alert));
+                    return Err(Stop::from_rustls(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exchange_quic_handshake(&self) -> Result<(), Stop> {
+        // the client hello of a new client
+        self.collect_quic();
+        loop {
+            self.tell_quic()?;
+            let done = self.get().conn().is_some_and(|conn| !conn.is_handshaking());
+            if done {
+                return self.finished();
+            }
+            let data = self.receive_quic()?;
+            self.process_quic(&data)?;
+        }
+    }
+
+    fn process_quic(&self, data: &[u8]) -> Result<(), Stop> {
+        let Some(space) = self.get().quic.as_ref().map(Quic::read_space) else {
+            return Err(Stop::broken(Error::ssl(error::INTERNAL_ERROR)));
+        };
+
+        let mut io = Io::begin(self)?;
+        let (processed, alert, kind) = match &mut io.conn {
+            ConnState::Client(Transport::Quic(conn))
+            | ConnState::Server(Transport::Quic(conn), _) => (
+                conn.read_hs_in_space(data, space),
+                conn.alert(),
+                conn.handshake_kind(),
+            ),
+            _ => return Err(Stop::Refused(Error::ssl(error::UNINITIALIZED))),
+        };
+        if let ConnState::Server(_, cache) = &io.conn {
+            let cache = cache.clone();
+            if let Some(reason) = settle_resumption(&cache, kind) {
+                return Err(io.abort_resumption(reason));
+            }
+        }
+        drop(io);
+
+        if let Some(quic) = &mut self.get_mut().quic {
+            quic.received(data);
+        }
+        self.collect_quic();
+        processed.map_err(|error| {
+            if let (Some(alert), Some(quic)) = (alert, &mut self.get_mut().quic) {
+                quic.events.push_back(Event::Alert(alert));
+            }
+            Stop::from_rustls(error)
+        })
+    }
+
+    /// Process messages after the handshake, such as session tickets. There is never application
+    /// data, so this always has a reason to stop.
+    fn read_quic(&self) -> Stop {
+        if self.in_quic_callback() {
+            return Stop::Refused(Error::bad_data(SSL_IN_USE));
+        }
+        let read = || -> Result<(), Stop> {
+            loop {
+                self.tell_quic()?;
+                let data = self.receive_quic()?;
+                self.process_quic(&data)?;
+            }
+        };
+        match read() {
+            Err(stop @ Stop::Broken { .. }) => {
+                self.report_quic_failure();
+                stop
+            }
+            Err(stop) => stop,
+            Ok(()) => Stop::Wait(Want::Reading),
+        }
+    }
+
+    fn shutdown_quic(&self) -> Result<bool, Stop> {
+        if self.in_quic_callback() {
+            return Err(Stop::Refused(Error::bad_data(SSL_IN_USE)));
+        }
+        if self.get().shutdown_flags.is_sent() {
+            return Err(self.read_quic());
+        }
+        {
+            let mut ssl = self.get_mut();
+            ssl.shutdown_flags.set_sent();
+            if let Some(quic) = &mut ssl.quic {
+                quic.events
+                    .push_back(Event::Alert(AlertDescription::CloseNotify));
+            }
+        }
+        self.tell_quic()?;
+        Ok(self.get().shutdown_flags.is_received())
+    }
+}
+
+/// Make a server's QUIC connection from a client hello that was looked at already. On failure,
+/// this also returns a record with the alert.
+fn accept_quic(
+    config: Arc<ServerConfig>,
+    hello: &[u8],
+    params: Vec<u8>,
+) -> Result<Transport, (rustls::Error, Vec<u8>)> {
+    let version = rustls::quic::Version::V1;
+    let internal = AlertDescription::InternalError;
+    let mut conn = rustls::quic::ServerConnection::new(config, version, params)
+        .map_err(|error| (error, plain_alert(internal).to_vec()))?;
+    match conn.read_hs_in_space(hello, Space::Initial) {
+        Ok(()) => Ok(Transport::Quic(conn.into())),
+        Err(error) => {
+            let alert = conn.alert().unwrap_or(internal);
+            Err((error, plain_alert(alert).to_vec()))
+        }
+    }
+}
+
+/// A record with a fatal alert, as it is before there are keys.
+fn plain_alert(alert: AlertDescription) -> [u8; 7] {
+    const FATAL: u8 = 2;
+    [21, 3, 3, 0, 2, FATAL, u8::from(alert)]
+}
+
+fn alert_record(mut alert: AcceptedAlert) -> Vec<u8> {
+    let mut record = Vec::new();
+    match alert.write_all(&mut record) {
+        Ok(()) => record,
+        Err(_) => Vec::new(),
     }
 }
 

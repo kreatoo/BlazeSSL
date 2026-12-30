@@ -21,7 +21,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::bio::{Bio, BIO, BIO_METHOD};
 use crate::constants::{named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid};
-use crate::error::{ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
+use crate::error::{self, ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
 use crate::evp_pkey::EvpPkey;
 use crate::ex_data::ExData;
 use crate::ffi::{
@@ -33,7 +33,7 @@ use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::sign::OpenSslCertifiedKey;
 use crate::verifier::{ssl_ex_data_index, ChainCallback};
 use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
-use crate::{conf, ContextRef, HandshakeState};
+use crate::{conf, quic, ContextRef, HandshakeState};
 
 /// Makes a entry function definition.
 ///
@@ -1848,6 +1848,7 @@ macro_rules! entry_stub {
 
 // These need the macros above.
 pub mod ciphers;
+mod client_hello;
 mod ctrl;
 mod sessions;
 
@@ -2047,9 +2048,6 @@ entry_stub! {
 
 // No kTLS/sendfile support
 
-// No access to individual clienthello extensions and no
-// SSL_CTX_set_client_hello_cb support
-
 // No custom extension support
 // (used by nginx to implement quic)
 
@@ -2119,25 +2117,64 @@ type SSL_custom_ext_free_cb_ex = Option<
     ),
 >;
 
-// No support for OpenSSL 3.5's API for third-party QUIC stacks
-// (used by haproxy to implement quic)
+// OpenSSL 3.5's API for third-party QUIC stacks (used by nginx, haproxy and ngtcp2)
 
-entry_stub! {
-    // nb. `qtdis` is `const OSSL_DISPATCH *`, which isn't defined in openssl-sys
-    pub fn _SSL_set_quic_tls_cbs(_ssl: *mut SSL, _qtdis: *const c_void, _arg: *mut c_void)
-        -> c_int;
+entry! {
+    pub fn _SSL_set_quic_tls_cbs(
+        ssl: *mut SSL,
+        qtdis: *const quic::Dispatch,
+        arg: *mut c_void,
+    ) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        if qtdis.is_null() {
+            return Error::null_pointer().raise().into();
+        }
+        // SAFETY: the application gives us a table as OpenSSL documents it.
+        match unsafe { quic::Callbacks::from_dispatch(qtdis, arg) } {
+            Some(callbacks) => match ssl.use_for_quic(callbacks) {
+                Ok(()) => C_INT_SUCCESS,
+                Err(err) => err.raise().into(),
+            },
+            None => Error::ssl(error::MISSING_QUIC_TLS_FUNCTIONS).raise().into(),
+        }
+    }
 }
 
-entry_stub! {
+entry! {
     pub fn _SSL_set_quic_tls_transport_params(
-        _ssl: *mut SSL,
-        _params: *const c_uchar,
-        _params_len: usize,
-    ) -> c_int;
+        ssl: *mut SSL,
+        params: *const c_uchar,
+        params_len: usize,
+    ) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        let params = match params_len {
+            0 => &[][..],
+            _ => try_slice!(params, params_len),
+        };
+        let mut ssl = ssl.get_mut();
+        match &mut ssl.quic {
+            Some(quic) => quic.set_params(params) as c_int,
+            None => Error::ssl(error::SHOULD_NOT_HAVE_BEEN_CALLED)
+                .raise()
+                .into(),
+        }
+    }
 }
 
-entry_stub! {
-    pub fn _SSL_set_quic_tls_early_data_enabled(_ssl: *mut SSL, _enabled: c_int) -> c_int;
+entry! {
+    pub fn _SSL_set_quic_tls_early_data_enabled(ssl: *mut SSL, enabled: c_int) -> c_int {
+        let ssl = try_clone_arc!(ssl);
+        let ssl = ssl.get();
+        if ssl.quic.is_none() {
+            return Error::ssl(error::SHOULD_NOT_HAVE_BEEN_CALLED)
+                .raise()
+                .into();
+        }
+        // A server may allow early data, but it never accepts any. For a client, this fails like
+        // in OpenSSL when the session does not allow it, which none of ours do.
+        (matches!(ssl.conn, crate::ConnState::Nothing) && (enabled == 0 || ssl.is_server()))
+            as c_int
+    }
 }
 
 // No low level protocol details.

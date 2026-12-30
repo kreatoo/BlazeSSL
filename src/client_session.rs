@@ -398,6 +398,9 @@ pub(crate) fn client_config(
     config.kx_selector = ctrl_support::key_share_selector(&ssl.group_shares);
     config.max_fragment_size = ssl.record_size_limit();
     config.alpn_protocols.clone_from(&ssl.alpn);
+    if let Some(quic) = &ssl.quic {
+        config.key_log = quic.secrets.clone();
+    }
 
     let names = expected_names(
         ssl.verify_param.pointer(),

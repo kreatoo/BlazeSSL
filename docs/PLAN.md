@@ -66,15 +66,16 @@ where security bugs appear. The counts are packages that call the functions, in 
 | 1 | Client CA lists | 106 | 57 | 2 | Nothing in rustls is known to be in the way |
 | 1 | Key logging | 33 | 35 | 2 | rustls's `KeyLog` |
 | 1 | Export of keying material | 23 | 31 | 2 | rustls's exporter |
-| 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`, for nginx, HAProxy, curl, libngtcp2 |
+| 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`. Works in nginx, curl and libngtcp2, not yet in HAProxy |
 | 3 | External pre-shared keys | 27 | 21 | 3 | A patched rustls, until it has them |
 | 4 | DTLS 1.2 and 1.3 | 21 | 23 | 5 | [dimpl](https://github.com/algesten/dimpl) |
 | - | OpenSSL's own QUIC connections | 2 | 1 | Not planned | `quinn-proto` could do it |
 | - | SRP | 6 | 2 | Not planned | |
 
-- **QUIC in other libraries.** They want the raw traffic secrets, which `rustls::quic` hides but passes to `KeyLog`. rustls's
-  `Acceptor` does not do QUIC, so the callbacks that look at the client hello need another way to run. To be tried
-  first, because the rest depends on it.
+- **QUIC in other libraries.** `src/quic.rs` does this. `rustls::quic` hides the raw traffic secrets but passes them to
+  `KeyLog`. For the callbacks that look at the client hello, rustls's `Acceptor` reads it from TLS records that we make
+  up. HAProxy as a server fails: it sets its transport parameters after the `ServerHello`, when rustls has already
+  written the `EncryptedExtensions` that contain them.
 - **Pre-shared keys.** rustls has an open request (rustls/rustls#174) and an open pull request for TLS 1.3
   (rustls/rustls#3490). Carrying a patch means updating it with every rustls release. TLS 1.2 is separate work. Before
   starting, look again at what rustls has merged.
@@ -126,6 +127,16 @@ Smaller differences in sessions:
 - The server's session cache holds as many sessions as its size says. OpenSSL holds one fewer.
 - There is no early data, no session callback for external pre-shared keys, and `SSL_CTX_sessions`,
   `SSL_SESSION_print` and ticket application data are refused.
+
+Smaller differences with `SSL_set_quic_tls_cbs`:
+
+- A server must set its transport parameters before it answers the client hello, for example in the callback that gives
+  it the client's. OpenSSL allows it until the `EncryptedExtensions`.
+- There is no early data. A server may enable it, but does not accept any.
+- The peer must send transport parameters, and if either side has ALPN they must agree on a protocol. OpenSSL leaves
+  both to the QUIC implementation.
+- `TLS_AES_128_GCM_SHA256` must be enabled, even if another suite is used.
+- After a retry for another key exchange group, callbacks for the client hello are not called again.
 
 Smaller differences in settings:
 

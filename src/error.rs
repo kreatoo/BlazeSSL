@@ -61,6 +61,9 @@ pub const BAD_VALUE: c_int = 384;
 pub const UNKNOWN_CMD_NAME: c_int = 386;
 pub const SHUTDOWN_WHILE_IN_INIT: c_int = 407;
 pub const TOO_MANY_WARN_ALERTS: c_int = 409;
+pub const MISSING_QUIC_TLS_FUNCTIONS: c_int = 423;
+/// `ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED`
+pub const SHOULD_NOT_HAVE_BEEN_CALLED: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 257;
 /// This one is not specific to TLS, see `Reason`.
 pub const INTERNAL_ERROR: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 259;
 

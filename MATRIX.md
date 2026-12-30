@@ -297,15 +297,15 @@
 | `SSL_check_private_key`  |  |  |  | :white_check_mark: |
 | `SSL_clear`  |  |  |  | :exclamation: [^stub] |
 | `SSL_clear_options`  |  | :white_check_mark: |  | :white_check_mark: |
-| `SSL_client_hello_get0_ciphers`  |  |  | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_client_hello_get0_compression_methods`  |  |  |  | :exclamation: [^stub] |
-| `SSL_client_hello_get0_ext`  |  |  | :white_check_mark: | :exclamation: [^stub] |
-| `SSL_client_hello_get0_legacy_version`  |  |  |  | :exclamation: [^stub] |
-| `SSL_client_hello_get0_random`  |  |  |  | :exclamation: [^stub] |
-| `SSL_client_hello_get0_session_id`  |  |  |  | :exclamation: [^stub] |
-| `SSL_client_hello_get1_extensions_present`  |  |  |  | :exclamation: [^stub] |
-| `SSL_client_hello_get_extension_order`  |  |  |  | :exclamation: [^stub] |
-| `SSL_client_hello_isv2`  |  |  |  | :exclamation: [^stub] |
+| `SSL_client_hello_get0_ciphers`  |  |  | :white_check_mark: | :white_check_mark: |
+| `SSL_client_hello_get0_compression_methods`  |  |  |  | :white_check_mark: |
+| `SSL_client_hello_get0_ext`  |  |  | :white_check_mark: | :white_check_mark: |
+| `SSL_client_hello_get0_legacy_version`  |  |  |  | :white_check_mark: |
+| `SSL_client_hello_get0_random`  |  |  |  | :white_check_mark: |
+| `SSL_client_hello_get0_session_id`  |  |  |  | :white_check_mark: |
+| `SSL_client_hello_get1_extensions_present`  |  |  |  | :white_check_mark: |
+| `SSL_client_hello_get_extension_order`  |  |  |  | :white_check_mark: |
+| `SSL_client_hello_isv2`  |  |  |  | :white_check_mark: |
 | `SSL_client_version`  |  |  |  | :exclamation: [^stub] |
 | `SSL_compress_certs`  |  |  |  | :exclamation: [^stub] |
 | `SSL_config`  |  |  |  | :exclamation: [^stub] |
@@ -529,9 +529,9 @@
 | `SSL_set_psk_server_callback` [^psk] |  |  |  | :exclamation: [^stub] |
 | `SSL_set_psk_use_session_callback`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_purpose`  |  |  |  | :white_check_mark: |
-| `SSL_set_quic_tls_cbs`  |  |  |  | :exclamation: [^stub] |
-| `SSL_set_quic_tls_early_data_enabled`  |  |  |  | :exclamation: [^stub] |
-| `SSL_set_quic_tls_transport_params`  |  |  |  | :exclamation: [^stub] |
+| `SSL_set_quic_tls_cbs`  |  |  |  | :white_check_mark: |
+| `SSL_set_quic_tls_early_data_enabled`  |  |  |  | :white_check_mark: |
+| `SSL_set_quic_tls_transport_params`  |  |  |  | :white_check_mark: |
 | `SSL_set_quiet_shutdown`  |  | :white_check_mark: | :white_check_mark: | :white_check_mark: |
 | `SSL_set_read_ahead`  |  |  |  | :exclamation: [^stub] |
 | `SSL_set_record_padding_callback`  |  |  |  | :exclamation: [^stub] |

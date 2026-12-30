@@ -3,7 +3,7 @@ use std::ops::{Add, Deref};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{atomic, OnceLock};
-use std::{fmt, fs, net, thread, time};
+use std::{env, fmt, fs, net, thread, time};
 
 use pretty_assertions::assert_eq;
 
@@ -813,6 +813,80 @@ fn nginx_1_24() {
     drop(nginx_server);
 }
 
+/// HTTP/3, where nginx and curl do QUIC and libssl only the handshake.
+#[test]
+#[ignore]
+fn nginx_http3() {
+    let supported = |program: &str, flag: &str, feature: &str| {
+        let output = Command::new(program).arg(flag).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        String::from_utf8_lossy(&text).contains(feature)
+    };
+    // Debian's nginx has the module, but is built for an OpenSSL without the functions for QUIC
+    if !supported("curl", "-V", "HTTP3")
+        || !supported("curl", "-V", "OpenSSL/4")
+        || !supported("nginx", "-V", "http_v3_module")
+    {
+        println!("skipping HTTP/3 tests, which need curl and nginx with HTTP/3 on OpenSSL 4");
+        return;
+    }
+
+    fs::create_dir_all("target/nginx-tmp/http3/html").unwrap();
+    fs::write(
+        "target/nginx-tmp/http3/server.conf",
+        include_str!("nginx_http3.conf"),
+    )
+    .unwrap();
+    let big_file: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i / 7) as u8).collect();
+    fs::write("target/nginx-tmp/http3/html/large.html", &big_file).unwrap();
+
+    // so that a failure to load ours is not taken for success
+    let ours = env::var("LD_LIBRARY_PATH").unwrap_or_default();
+
+    for server_library in ["", &ours] {
+        let nginx_server = KillOnDrop(Some(
+            Command::new("nginx")
+                .env("LD_LIBRARY_PATH", server_library)
+                .args([
+                    "-g",
+                    &format!("error_log stderr {NGINX_LOG_LEVEL};"),
+                    "-p",
+                    "./target/nginx-tmp/http3",
+                    "-c",
+                    "server.conf",
+                ])
+                .spawn()
+                .unwrap(),
+        ));
+        wait_for_port(8450);
+
+        for client_library in ["", &ours] {
+            let curl = |path: &str| {
+                Command::new("curl")
+                    .env("LD_LIBRARY_PATH", client_library)
+                    .args([
+                        "--http3-only",
+                        "--cacert",
+                        "test-ca/rsa/ca.cert",
+                        "--max-time",
+                        "30",
+                        &format!("https://localhost:8450{path}"),
+                    ])
+                    .output()
+                    .unwrap()
+            };
+            let small = print_output(curl("/"));
+            assert_eq!(
+                String::from_utf8_lossy(&small.stdout),
+                "HTTP/3.0 protocol:TLSv1.3,server-name:localhost\n"
+            );
+            assert!(curl("/large.html").stdout == big_file);
+            println!("PASS: server {server_library:?}, client {client_library:?}");
+        }
+        drop(nginx_server);
+    }
+}
+
 // Return the major and minor version components of the Nginx binary in `$PATH`.
 fn nginx_version() -> (u32, u32) {
     let nginx_version_output = Command::new("nginx").args(["-v"]).output().unwrap();
@@ -967,7 +1041,7 @@ fn openssl_abi() -> &'static str {
 /// The cargo profile directory, which has the library. Cargo versions differ in how far below it
 /// they put this program.
 fn target_profile_dir() -> PathBuf {
-    let program = fs::canonicalize(std::env::current_exe().expect("current_exe failed"))
+    let program = fs::canonicalize(env::current_exe().expect("current_exe failed"))
         .expect("failed to canonicalize current_exe");
     let name = format!("libssl.so.{}", openssl_abi());
     program

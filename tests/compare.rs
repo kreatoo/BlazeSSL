@@ -40,6 +40,18 @@ fn errors() {
 
 #[test]
 #[ignore]
+fn client_hello() {
+    compare("client_hello");
+}
+
+#[test]
+#[ignore]
+fn quic() {
+    compare("quic");
+}
+
+#[test]
+#[ignore]
 fn random() {
     compare("random");
 }

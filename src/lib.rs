@@ -9,8 +9,8 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor};
 use rustls::{
-    CipherSuite, ClientConnection, Connection, HandshakeKind, NamedGroup, ProtocolVersion,
-    ServerConfig, SupportedProtocolVersion,
+    CipherSuite, ClientConnection, CommonState, Connection, HandshakeKind, NamedGroup,
+    ProtocolVersion, ServerConfig, SupportedProtocolVersion,
 };
 
 use not_thread_safe::Shared;
@@ -20,6 +20,7 @@ mod bio;
 mod cache;
 mod callbacks;
 mod cipher_list;
+mod client_hello;
 mod client_session;
 #[macro_use]
 mod constants;
@@ -46,6 +47,7 @@ mod ctrl_support;
 #[allow(non_camel_case_types, dead_code)]
 mod miri;
 mod not_thread_safe;
+mod quic;
 mod session;
 mod sign;
 mod ticket;
@@ -1112,7 +1114,9 @@ struct Ssl {
     peer_groups: Vec<NamedGroup>,
     /// The bytes of a client hello, until it is complete.
     hello_bytes: Vec<u8>,
-    hello: ctrl_support::HelloInfo,
+    hello: client_hello::HelloInfo,
+    /// Only there until the client hello callback is done.
+    raw_hello: Option<client_hello::ClientHello>,
     /// The server's OCSP callback asked to abort the handshake.
     status_failed: bool,
     peer_group_ids: Vec<u16>,
@@ -1123,6 +1127,8 @@ struct Ssl {
     cipher_override: Option<cipher_list::CipherConfig>,
     peer_ciphers: Option<cipher_list::CipherStack>,
     session_state: client_session::SslSessionState,
+    /// Set if the application does QUIC, and only needs us for the handshake.
+    quic: Option<quic::Quic>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1130,10 +1136,10 @@ enum ConnState {
     Nothing,
     /// The connection is taken out by `connection::Io`, and application code may be running.
     Busy,
-    Client(Connection),
+    Client(quic::Transport),
     Accepting(Acceptor),
     Accepted(Accepted),
-    Server(Connection, Arc<cache::SingleServerCache>),
+    Server(quic::Transport, Arc<cache::SingleServerCache>),
 }
 
 const SSL_IN_USE: &str = "SSL is already in use, further up the call stack";
@@ -1195,7 +1201,8 @@ impl Ssl {
             ocsp_resp: ctrl_support::OwnedOsslBuf::default(),
             peer_groups: Vec::new(),
             hello_bytes: Vec::new(),
-            hello: ctrl_support::HelloInfo::default(),
+            hello: client_hello::HelloInfo::default(),
+            raw_hello: None,
             status_failed: false,
             peer_group_ids: Vec::new(),
             raw_client_ciphers: Vec::new(),
@@ -1205,6 +1212,7 @@ impl Ssl {
             cipher_override: None,
             peer_ciphers: None,
             session_state: client_session::SslSessionState::new(inner.caches.context()),
+            quic: None,
         }
     }
 
@@ -1294,7 +1302,11 @@ impl Ssl {
 
     /// Keep what the client hello says that rustls does not show.
     fn read_hello(&mut self) {
-        self.hello = ctrl_support::HelloInfo::parse(&mem::take(&mut self.hello_bytes));
+        self.raw_hello = client_hello::ClientHello::parse(&mem::take(&mut self.hello_bytes));
+        self.hello = match &self.raw_hello {
+            Some(hello) => client_hello::HelloInfo::new(hello),
+            None => client_hello::HelloInfo::default(),
+        };
         // on a server, this reports what the client asked for
         self.status_type = match self.hello.wants_ocsp {
             true => TLSEXT_STATUSTYPE_OCSP,
@@ -1405,12 +1417,17 @@ impl Ssl {
         // XXX: unfortunately `ClientConnection::early_data()` and
         // `ServerConnection::early_data()` both require a mut self;
         // which means this getter is mut too.
-        match self.conn_mut() {
-            Some(Connection::Server(server)) => match server.early_data() {
+        let (ConnState::Client(quic::Transport::Tls(conn))
+        | ConnState::Server(quic::Transport::Tls(conn), _)) = &mut self.conn
+        else {
+            return EarlyDataStatus::NotSent;
+        };
+        match conn {
+            Connection::Server(server) => match server.early_data() {
                 Some(_) => EarlyDataStatus::Accepted,
                 None => EarlyDataStatus::NotSent,
             },
-            Some(Connection::Client(client)) => {
+            Connection::Client(client) => {
                 let accepted = client.is_early_data_accepted();
                 match (client.early_data(), accepted) {
                     (_, true) => EarlyDataStatus::Accepted,
@@ -1418,7 +1435,6 @@ impl Ssl {
                     (Some(_), _) => EarlyDataStatus::NotSent,
                 }
             }
-            None => EarlyDataStatus::NotSent,
         }
     }
 
@@ -1608,11 +1624,21 @@ impl Ssl {
         self.refused_settings.check()?;
 
         let (config, server_name, schemes) = client_session::client_config(self)?;
-        let client_conn =
-            client_session::offering(schemes, || ClientConnection::new(config, server_name))
-                .map_err(error::Error::from_rustls)?;
+        let params = self.quic.as_mut().map(quic::Quic::send_params);
+        let transport = client_session::offering(schemes, || match params {
+            None => ClientConnection::new(config, server_name)
+                .map(|conn| quic::Transport::Tls(conn.into())),
+            Some(params) => rustls::quic::ClientConnection::new(
+                config,
+                rustls::quic::Version::V1,
+                server_name,
+                params,
+            )
+            .map(|conn| quic::Transport::Quic(conn.into())),
+        })
+        .map_err(error::Error::from_rustls)?;
 
-        self.conn = ConnState::Client(client_conn.into());
+        self.conn = ConnState::Client(transport);
         Ok(())
     }
 
@@ -1702,6 +1728,9 @@ impl Ssl {
         config.send_tls13_tickets = self.num_tickets;
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
         config.session_storage = cache.clone();
+        if let Some(quic) = &self.quic {
+            config.key_log = quic.secrets.clone();
+        }
         cache::SessionStats::count(&self.session_ctx.get().caches.stats().accept);
 
         match mem::replace(&mut self.conn, ConnState::Busy) {
@@ -1716,15 +1745,8 @@ impl Ssl {
         }
     }
 
-    fn conn(&self) -> Option<&Connection> {
+    fn conn(&self) -> Option<&CommonState> {
         match &self.conn {
-            ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
-            _ => None,
-        }
-    }
-
-    fn conn_mut(&mut self) -> Option<&mut Connection> {
-        match &mut self.conn {
             ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
             _ => None,
         }
