@@ -53,7 +53,7 @@ Phase 1:
 - [x] Protocol versions switched off through `SSL_set_options`
 - [x] Client sessions: `SSL_get1_session` and `SSL_set_session`
 - [x] First benchmark, see [BENCHMARKS.md](BENCHMARKS.md)
-- [ ] The choice of crypto library
+- [x] The choice of crypto library: AWS-LC, see [BENCHMARKS.md](BENCHMARKS.md#engines)
 
 ## Design rules
 
@@ -139,5 +139,6 @@ Smaller differences in errors:
 
 ## Benchmarks
 
-`openssl-bench` runs as one compiled binary against OpenSSL and then BlazeSSL. A small round in phase 1
-decides between `aws-lc-rs` and the system libcrypto for the TLS cryptography. The full round is in phase 4.
+`openssl-bench` runs as one compiled binary against OpenSSL and then BlazeSSL. The small round of phase 1
+is in [BENCHMARKS.md](BENCHMARKS.md), with a comparison of crypto engines. The full round is in phase 4. The engine is
+looked at again before the first release.

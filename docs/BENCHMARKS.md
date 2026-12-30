@@ -41,3 +41,24 @@ What a profile shows about the two slow cases:
   sockets, this also means more system calls.
 - **Resuming with TLS 1.2 as a client.** We read the ticket out of rustls's debugging output, because it has no other
   way to get it, and that takes a third of the time.
+
+## Engines
+
+The same machine and program, OpenSSL 3.5, with our library built once for each engine. TLS 1.3 with AES-256-GCM,
+X25519 and, for the handshakes, an ECDSA certificate. Medians of five rounds, relative to OpenSSL. Rind was measured
+in a second run, in which OpenSSL, AWS-LC and Graviola came out within 3% of the first.
+
+| | AWS-LC | Rind 0.5.0 | Graviola 0.4.6 | ring | RustCrypto | `rustls-openssl` |
+|---|---:|---:|---:|---:|---:|---:|
+| Send | 1.05 | 1.06 | 0.80 | 1.06 | 0.60 | 0.94 |
+| Receive | 0.78 | 0.78 | 0.68 | 0.78 | 0.49 | 0.69 |
+| Full handshake, server | 1.38 | 1.81 | 1.77 | 1.52 | 1.39 | 0.39 |
+| Full handshake, client | 0.83 | 1.02 | 1.00 | 0.95 | 0.71 | 0.28 |
+| Failures in our 103 tests | 0 | 1 | 2 | 13 | 13 | 3 |
+
+The server signs with the system's libcrypto whatever the engine is. These handshakes use X25519 alone, because ring
+and RustCrypto have no post-quantum groups, so they do not compare with the first table.
+
+We use AWS-LC: it is widely used and passes everything. It is C and assembly. Rind and Graviola have no C, but Rind is
+two months old, little known and not independently audited, and Graviola is slower with bulk data and needs a CPU with
+certain features. `src/engine.rs` says how to change the engine.

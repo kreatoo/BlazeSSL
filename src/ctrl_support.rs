@@ -33,10 +33,11 @@ use core::ffi::CStr;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use rustls::crypto::{aws_lc_rs as provider, SupportedKxGroup};
-use rustls::SignatureScheme;
+use rustls::crypto::SupportedKxGroup;
+use rustls::{NamedGroup, SignatureScheme};
 
 use crate::callbacks::SslCallbackContext;
+use crate::engine;
 use crate::error::Error;
 
 /// The OpenSSL default signature algorithms, in OpenSSL's order, restricted to
@@ -71,16 +72,22 @@ pub fn default_group_list() -> &'static str {
 /// The default group list, parsed, including which groups get a predicted key share.
 pub fn default_parsed_groups() -> ParsedGroups {
     // The default string is ours, and only mentions optional unknown groups.
-    parse_group_list(default_group_list()).unwrap_or_else(|_| ParsedGroups {
-        groups: default_groups_fallback(),
-        tuples: vec![0, 1, 1, 1],
-        shares: Vec::new(),
+    parse_group_list(default_group_list()).unwrap_or_else(|_| {
+        let groups: Vec<_> = [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ]
+        .into_iter()
+        .filter_map(engine::group)
+        .collect();
+        ParsedGroups {
+            tuples: vec![0; groups.len()],
+            groups,
+            shares: Vec::new(),
+        }
     })
-}
-
-fn default_groups_fallback() -> Vec<&'static dyn SupportedKxGroup> {
-    use provider::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
-    vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
 }
 
 /// The result of parsing a group list.
@@ -94,32 +101,29 @@ pub struct ParsedGroups {
     pub shares: Vec<usize>,
 }
 
-fn supported_group_by_name(name: &str) -> Option<&'static dyn SupportedKxGroup> {
-    use provider::kx_group::{
-        SECP256R1, SECP256R1MLKEM768, SECP384R1, SECP384R1MLKEM1024, X25519, X25519MLKEM768,
-    };
-    let lower = name.to_ascii_lowercase();
-    Some(match lower.as_str() {
-        "x25519" => X25519,
-        "x25519mlkem768" => X25519MLKEM768,
-        "secp256r1" | "p-256" | "prime256v1" => SECP256R1,
-        "secp384r1" | "p-384" => SECP384R1,
-        "secp256r1mlkem768" => SECP256R1MLKEM768,
-        "secp384r1mlkem1024" => SECP384R1MLKEM1024,
-        "mlkem768" => provider::kx_group::MLKEM768,
-        "mlkem1024" => provider::kx_group::MLKEM1024,
+/// The groups that an engine may have, by their names in OpenSSL.
+fn group_by_name(name: &str) -> Option<NamedGroup> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "x25519" => NamedGroup::X25519,
+        "secp256r1" | "p-256" | "prime256v1" => NamedGroup::secp256r1,
+        "secp384r1" | "p-384" => NamedGroup::secp384r1,
+        "secp521r1" | "p-521" => NamedGroup::secp521r1,
+        "x25519mlkem768" => NamedGroup::X25519MLKEM768,
+        "secp256r1mlkem768" => NamedGroup::secp256r1MLKEM768,
+        "secp384r1mlkem1024" => NamedGroup::secp384r1MLKEM1024,
+        "mlkem512" => NamedGroup::MLKEM512,
+        "mlkem768" => NamedGroup::MLKEM768,
+        "mlkem1024" => NamedGroup::MLKEM1024,
         _ => return None,
     })
 }
 
-/// Names OpenSSL knows, but whose implementation our rustls provider lacks.
+/// Names OpenSSL knows, of groups that no engine for rustls has.
 fn is_openssl_known_unsupported_group(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "x448"
-            | "secp521r1"
-            | "p-521"
             | "ffdhe2048"
             | "ffdhe3072"
             | "ffdhe4096"
@@ -131,7 +135,6 @@ fn is_openssl_known_unsupported_group(name: &str) -> bool {
             | "brainpoolp256r1tls13"
             | "brainpoolp384r1tls13"
             | "brainpoolp512r1tls13"
-            | "mlkem512"
             | "curvesm2"
             | "curvesm2mlkem768"
             | "secp256k1"
@@ -166,22 +169,23 @@ fn is_openssl_known_unsupported_group(name: &str) -> bool {
     )
 }
 
-/// Map an OpenSSL group NID to a group. `Ok(None)` is a group OpenSSL has and rustls
-/// does not. OpenSSL has no NIDs for the ML-KEM groups here.
+/// Map an OpenSSL group NID to a group. `Ok(None)` is a group OpenSSL has and we
+/// do not. OpenSSL has no NIDs for the ML-KEM groups here.
 fn group_from_nid_if_known(
     nid: core::ffi::c_int,
 ) -> Result<Option<&'static dyn SupportedKxGroup>, Error> {
-    use openssl_sys::{NID_X9_62_prime256v1, NID_secp384r1, NID_X25519};
-    use provider::kx_group::{SECP256R1, SECP384R1, X25519};
-    /// X448, secp521r1 and the FFDHE groups.
-    const UNSUPPORTED: [core::ffi::c_int; 7] = [1035, 716, 1126, 1127, 1128, 1129, 1130];
-    match nid {
-        n if n == NID_X9_62_prime256v1 => Ok(Some(SECP256R1)),
-        n if n == NID_secp384r1 => Ok(Some(SECP384R1)),
-        n if n == NID_X25519 => Ok(Some(X25519)),
-        n if UNSUPPORTED.contains(&n) => Ok(None),
-        _ => Err(Error::not_supported("SSL_CTRL_SET_GROUPS group NID")),
-    }
+    use openssl_sys::{NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, NID_X25519};
+    /// X448 and the FFDHE groups.
+    const UNSUPPORTED: [core::ffi::c_int; 6] = [1035, 1126, 1127, 1128, 1129, 1130];
+    let name = match nid {
+        n if n == NID_X9_62_prime256v1 => NamedGroup::secp256r1,
+        n if n == NID_secp384r1 => NamedGroup::secp384r1,
+        n if n == NID_secp521r1 => NamedGroup::secp521r1,
+        n if n == NID_X25519 => NamedGroup::X25519,
+        n if UNSUPPORTED.contains(&n) => return Ok(None),
+        _ => return Err(Error::not_supported("SSL_CTRL_SET_GROUPS group NID")),
+    };
+    Ok(engine::group(name))
 }
 
 /// The group of a `SSL_CTX_set_tmp_ecdh` key.
@@ -347,9 +351,10 @@ fn parse_group_elem(
         return Err(Error::bad_data("group name too long"));
     }
 
-    let Some(group) = supported_group_by_name(rest) else {
+    let name = group_by_name(rest);
+    let Some(group) = name.and_then(engine::group) else {
         // Unknown names are mistakes, unless marked optional.
-        let known = is_openssl_known_unsupported_group(rest);
+        let known = name.is_some() || is_openssl_known_unsupported_group(rest);
         // `DEFAULT` names some groups we lack, which the application did not ask for.
         *left_out |= known && !remove && !in_default;
         return if known || ignore || in_default {
@@ -795,29 +800,40 @@ impl Drop for OwnedOsslBuf {
     }
 }
 
-/// The groups our provider implements, as OpenSSL names them and in its order (by
+/// The groups our engine implements, as OpenSSL names them and in its order (by
 /// IANA number), for `SSL_CTX_get0_implemented_groups`.
 pub fn implemented_group_names(all: bool, tls13: bool) -> Vec<&'static CStr> {
-    let mut out = Vec::new();
-    out.push(c"secp256r1");
-    if all {
-        out.push(c"P-256");
-    }
-    out.push(c"secp384r1");
-    if all {
-        out.push(c"P-384");
-    }
-    out.push(c"x25519");
-    if tls13 {
-        out.extend([
-            c"MLKEM768",
-            c"MLKEM1024",
+    /// The group, its name, its other name, and whether it needs TLS1.3.
+    const NAMES: [(NamedGroup, &CStr, Option<&CStr>, bool); 10] = [
+        (NamedGroup::secp256r1, c"secp256r1", Some(c"P-256"), false),
+        (NamedGroup::secp384r1, c"secp384r1", Some(c"P-384"), false),
+        (NamedGroup::secp521r1, c"secp521r1", Some(c"P-521"), false),
+        (NamedGroup::X25519, c"x25519", None, false),
+        (NamedGroup::MLKEM512, c"MLKEM512", None, true),
+        (NamedGroup::MLKEM768, c"MLKEM768", None, true),
+        (NamedGroup::MLKEM1024, c"MLKEM1024", None, true),
+        (
+            NamedGroup::secp256r1MLKEM768,
             c"SecP256r1MLKEM768",
-            c"X25519MLKEM768",
+            None,
+            true,
+        ),
+        (NamedGroup::X25519MLKEM768, c"X25519MLKEM768", None, true),
+        (
+            NamedGroup::secp384r1MLKEM1024,
             c"SecP384r1MLKEM1024",
-        ]);
-    }
-    out
+            None,
+            true,
+        ),
+    ];
+    NAMES
+        .into_iter()
+        .filter(|(group, _, _, needs_tls13)| {
+            (tls13 || !needs_tls13) && engine::group(*group).is_some()
+        })
+        .flat_map(|(_, name, other, _)| [Some(name), other.filter(|_| all)])
+        .flatten()
+        .collect()
 }
 
 /// What OpenSSL looks at in a client hello, and rustls does not show.

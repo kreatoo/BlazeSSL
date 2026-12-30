@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
 
-use rustls::crypto::{aws_lc_rs as provider, CryptoProvider, SupportedKxGroup};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::{Accepted, Acceptor};
 use rustls::{
@@ -23,6 +23,7 @@ mod cipher_list;
 mod client_session;
 #[macro_use]
 mod constants;
+mod engine;
 #[allow(
     // relax naming convention lints for openssl API
     non_camel_case_types,
@@ -102,7 +103,6 @@ pub struct SslCipher {
     pub version: &'static CStr,
     pub description: &'static CStr,
     protocol_id: u16,
-    rustls: Option<&'static rustls::SupportedCipherSuite>,
 }
 
 impl SslCipher {
@@ -152,8 +152,14 @@ impl SslCipher {
         0x03000000u32 | (self.protocol_id as u32)
     }
 
-    pub fn rustls_suite(&self) -> Option<&'static rustls::SupportedCipherSuite> {
-        self.rustls
+    /// What rustls does this with, unless the engine lacks it.
+    pub fn rustls_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        engine::cipher_suite(CipherSuite::from(self.protocol_id))
+    }
+
+    /// Whether a cipher list may name this. The signalling values are not real suites.
+    fn is_selectable(&self) -> bool {
+        self.is_scsv() || self.rustls_suite().is_some()
     }
 
     pub fn is_tls13(&self) -> bool {
@@ -167,7 +173,6 @@ impl SslCipher {
 
 static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
     protocol_id: 0xc02b,
-    rustls: Some(&provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
     auth: constants::NID_AUTH_ECDSA,
     kx: constants::NID_KX_ECDHE,
     bits: 128,
@@ -179,7 +184,6 @@ static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
 
 static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
     protocol_id: 0xc02c,
-    rustls: Some(&provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
     auth: constants::NID_AUTH_ECDSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -191,7 +195,6 @@ static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
 
 static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
     protocol_id: 0xcca9,
-    rustls: Some(&provider::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
     auth: constants::NID_AUTH_ECDSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -203,7 +206,6 @@ static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
 
 static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
     protocol_id: 0xc02f,
-    rustls: Some(&provider::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256),
     auth: constants::NID_AUTH_RSA,
     kx: constants::NID_KX_ECDHE,
     bits: 128,
@@ -215,7 +217,6 @@ static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
 
 static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
     protocol_id: 0xc030,
-    rustls: Some(&provider::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384),
     auth: constants::NID_AUTH_RSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -227,7 +228,6 @@ static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: SslCipher = SslCipher {
 
 static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
     protocol_id: 0xcca8,
-    rustls: Some(&provider::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
     auth: constants::NID_AUTH_RSA,
     kx: constants::NID_KX_ECDHE,
     bits: 256,
@@ -239,7 +239,6 @@ static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
 
 static TLS13_AES_128_GCM_SHA256: SslCipher = SslCipher {
     protocol_id: 0x1301,
-    rustls: Some(&provider::cipher_suite::TLS13_AES_128_GCM_SHA256),
     auth: constants::NID_AUTH_ANY,
     kx: constants::NID_KX_ANY,
     bits: 128,
@@ -251,7 +250,6 @@ static TLS13_AES_128_GCM_SHA256: SslCipher = SslCipher {
 
 static TLS13_AES_256_GCM_SHA384: SslCipher = SslCipher {
     protocol_id: 0x1302,
-    rustls: Some(&provider::cipher_suite::TLS13_AES_256_GCM_SHA384),
     auth: constants::NID_AUTH_ANY,
     kx: constants::NID_KX_ANY,
     bits: 256,
@@ -263,7 +261,6 @@ static TLS13_AES_256_GCM_SHA384: SslCipher = SslCipher {
 
 static TLS13_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
     protocol_id: 0x1303,
-    rustls: Some(&provider::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256),
     auth: constants::NID_AUTH_ANY,
     kx: constants::NID_KX_ANY,
     bits: 256,
@@ -282,7 +279,6 @@ static TLS_EMPTY_RENEGOTIATION_INFO_SCSV: SslCipher = SslCipher {
     version: c"unknown",
     description: c"TLS_EMPTY_RENEGOTIATION_INFO_SCSV unknown Kx=any      Au=any   Enc=unknown                Mac=unknown\n",
     protocol_id: 0x00ff,
-    rustls: None,
 };
 
 static TLS_FALLBACK_SCSV: SslCipher = SslCipher {
@@ -294,11 +290,25 @@ static TLS_FALLBACK_SCSV: SslCipher = SslCipher {
     version: c"unknown",
     description: c"TLS_FALLBACK_SCSV              unknown Kx=any      Au=any   Enc=unknown                Mac=unknown\n",
     protocol_id: 0x5600,
-    rustls: None,
 };
 
-/// All supported cipher suites, for name lookups.
-pub(crate) static ALL_CIPHERS: &[&SslCipher] = &[
+/// The cipher suites that a list can select by name.
+pub(crate) fn selectable_ciphers() -> impl Iterator<Item = &'static SslCipher> {
+    ALL_CIPHERS
+        .iter()
+        .copied()
+        .filter(|cipher| cipher.is_selectable())
+}
+
+/// The TLS 1.2 suites that the engine has, in OpenSSL's preference order.
+pub(crate) fn tls12_ciphers() -> impl Iterator<Item = &'static SslCipher> {
+    TLS12_PREFERENCE_ORDER
+        .iter()
+        .copied()
+        .filter(|cipher| cipher.is_selectable())
+}
+
+static ALL_CIPHERS: &[&SslCipher] = &[
     &TLS13_AES_128_GCM_SHA256,
     &TLS13_AES_256_GCM_SHA384,
     &TLS13_CHACHA20_POLY1305_SHA256,
@@ -312,8 +322,7 @@ pub(crate) static ALL_CIPHERS: &[&SslCipher] = &[
     &TLS_FALLBACK_SCSV,
 ];
 
-/// The TLS 1.2 suites in OpenSSL's preference order.
-pub(crate) static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
+static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
     &TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     &TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     &TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
@@ -939,10 +948,7 @@ fn crypto_provider(
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
     cipher_suites: Vec<rustls::SupportedCipherSuite>,
 ) -> Arc<CryptoProvider> {
-    let mut provider = provider::default_provider();
-    provider.kx_groups = kx_groups;
-    provider.cipher_suites = cipher_suites;
-    Arc::new(provider)
+    Arc::new(engine::provider(kx_groups, cipher_suites))
 }
 
 /// Parse the ALPN wire format (which is used in the openssl API)

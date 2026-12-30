@@ -384,8 +384,9 @@ impl CipherConfig {
         let tls13 = [0x1302u16, 0x1303, 0x1301]
             .into_iter()
             .filter_map(SslCipher::find_by_protocol_id)
+            .filter(|cipher| cipher.is_selectable())
             .collect();
-        Self::new(tls13, crate::TLS12_PREFERENCE_ORDER.to_vec())
+        Self::new(tls13, crate::tls12_ciphers().collect())
     }
 
     pub(crate) fn stack_ptr(&self) -> *mut stack_st_SSL_CIPHER {
@@ -396,7 +397,7 @@ impl CipherConfig {
         self.tls13
             .iter()
             .chain(self.tls12.iter())
-            .filter_map(|cipher| cipher.rustls_suite().copied())
+            .filter_map(|cipher| cipher.rustls_suite())
             .collect()
     }
 }
@@ -558,7 +559,7 @@ struct ParseState {
 impl ParseState {
     fn new() -> Self {
         let mut nodes = Vec::new();
-        for cipher in crate::TLS12_PREFERENCE_ORDER {
+        for cipher in crate::tls12_ciphers() {
             let Some(rules) = suite_rules(cipher) else {
                 continue;
             };
@@ -631,7 +632,7 @@ impl ParseState {
     }
 
     fn lookup(&self, token: &[u8]) -> Option<Hit> {
-        for cipher in crate::TLS12_PREFERENCE_ORDER {
+        for cipher in crate::tls12_ciphers() {
             let Some(rules) = suite_rules(cipher) else {
                 continue;
             };
@@ -897,7 +898,7 @@ pub(crate) fn parse_ciphersuites(
         if name.is_empty() || name.len() > 79 {
             continue;
         }
-        let found = crate::ALL_CIPHERS.iter().copied().find(|cipher| {
+        let found = crate::selectable_ciphers().find(|cipher| {
             if cfg!(ossl_abi = "4") && !cipher.is_tls13() {
                 return false;
             }
@@ -923,7 +924,7 @@ pub(crate) fn parse_ciphersuites(
 }
 
 pub(crate) fn find_cipher_by_std_name(bytes: &[u8]) -> Option<&'static SslCipher> {
-    crate::ALL_CIPHERS.iter().copied().find(|cipher| {
+    crate::selectable_ciphers().find(|cipher| {
         bytes_eq_name(
             cipher.standard_name.to_str().unwrap(),
             bytes,
