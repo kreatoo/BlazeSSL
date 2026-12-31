@@ -89,6 +89,7 @@ A function ends with a `Stop` value when it does not finish. A `Stop` value says
 The application sets callbacks, for example for certificates, client hellos, sessions and certificate checks. The library stores them and calls them. Each callback runs in one of these places:
 
 - rustls calls the certificate resolvers, the session store and the key log while it processes a message.
+- rustls calls the record padding callback while it makes a TLS 1.3 record. It keeps the events of the message callback, which `Io` hands to the application when it is dropped.
 - The `BIO` calls the application's read and write functions.
 - libcrypto calls the password callback when it reads an encrypted key.
 

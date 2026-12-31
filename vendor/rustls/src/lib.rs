@@ -428,6 +428,7 @@ mod sync {
 #[macro_use]
 mod msgs;
 mod common_state;
+mod msg_trace;
 pub mod compress;
 mod conn;
 /// Crypto provider interface.
@@ -438,6 +439,7 @@ mod hash_hs;
 mod limited_cache;
 mod rand;
 pub mod psk;
+mod max_fragment;
 mod record_layer;
 #[cfg(feature = "std")]
 mod stream;
@@ -556,6 +558,7 @@ pub use crate::error::{
     PeerMisbehaved,
 };
 pub use crate::key_log::{KeyLog, NoKeyLog};
+pub use crate::msg_trace::MessageEvent;
 #[cfg(feature = "std")]
 pub use crate::key_log_file::KeyLogFile;
 pub use crate::msgs::enums::NamedGroup;
@@ -643,7 +646,7 @@ pub mod server {
     pub use handy::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
     pub use server_conn::{
         Accepted, ClientHello, ProducesTickets, ResolvesServerCert, ServerConfig,
-        ServerConnectionData, StoresServerSessions, UnbufferedServerConnection,
+        ServerConnectionData, ServerResumption, StoresServerSessions, UnbufferedServerConnection,
     };
     #[cfg(feature = "std")]
     pub use server_conn::{AcceptedAlert, Acceptor, ReadEarlyData, ServerConnection};

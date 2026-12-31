@@ -71,6 +71,7 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
     to.modes = from.modes;
     to.max_cert_list = from.max_cert_list;
     to.read_ahead = from.read_ahead;
+    to.msg_callback = from.msg_callback;
     to.msg_callback_arg = from.msg_callback_arg;
     to.set_verify(from.verify_mode);
     // As in `SSL_set_verify`, a NULL callback keeps the current one.
@@ -89,6 +90,9 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
     to.cert_callback = from.cert_callback.clone();
     to.cert_flags = from.cert_flags;
     to.security_level = from.security_level;
+    to.sec_cb = from.sec_cb;
+    to.sec_ex = from.sec_ex;
+    to.generate_session_id_cb = from.generate_session_id_cb;
     to.sigalgs = from.sigalgs.clone();
     to.client_sigalgs = from.client_sigalgs.clone();
     to.client_cert_types = from.client_cert_types.clone();

@@ -167,6 +167,17 @@ impl Codec<'_> for SessionId {
 }
 
 impl SessionId {
+    /// A session ID of 1 to 32 bytes that the application chose. Longer or empty IDs are `None`.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let len = bytes.len();
+        if len == 0 || len > 32 {
+            return None;
+        }
+        let mut data = [0u8; 32];
+        data[..len].copy_from_slice(bytes);
+        Some(Self { data, len })
+    }
+
     pub(crate) fn random(secure_random: &dyn SecureRandom) -> Result<Self, rand::GetRandomFailed> {
         let mut data = [0u8; 32];
         secure_random.fill(&mut data)?;
@@ -913,6 +924,10 @@ extension_struct! {
         ExtensionType::ExtendedMasterSecret =>
             pub(crate) extended_master_secret_request: Option<()>,
 
+        /// Maximum fragment length code (RFC6066)
+        ExtensionType::MaxFragmentLength =>
+            pub(crate) max_fragment_length: Option<u8>,
+
         /// Offered certificate compression methods (RFC8879)
         ExtensionType::CompressCertificate =>
             pub(crate) certificate_compression_algorithms: Option<Vec<CertificateCompressionAlgorithm>>,
@@ -1008,6 +1023,7 @@ impl ClientExtensions<'_> {
             transport_parameters_draft,
             encrypted_client_hello,
             encrypted_client_hello_outer,
+            max_fragment_length,
             order_seed,
             contiguous_extensions,
         } = self;
@@ -1034,6 +1050,7 @@ impl ClientExtensions<'_> {
             ticket_request,
             renegotiation_info,
             transport_parameters_draft: transport_parameters_draft.map(|x| x.into_owned()),
+            max_fragment_length,
             encrypted_client_hello,
             encrypted_client_hello_outer,
             order_seed,
@@ -1188,6 +1205,10 @@ extension_struct! {
         ExtensionType::ServerName =>
             pub(crate) server_name_ack: Option<()>,
 
+        /// Maximum fragment length code, echoed by the server (RFC6066)
+        ExtensionType::MaxFragmentLength =>
+            pub(crate) max_fragment_length: Option<u8>,
+
         /// Session ticket acknowledgement (RFC5077)
         ExtensionType::SessionTicket =>
             pub(crate) session_ticket_ack: Option<()>,
@@ -1272,6 +1293,7 @@ impl ServerExtensions<'_> {
             ticket_request,
             encrypted_client_hello_ack,
             unknown_extensions,
+            max_fragment_length,
         } = self;
         ServerExtensions {
             ec_point_formats,
@@ -1292,6 +1314,7 @@ impl ServerExtensions<'_> {
             ticket_request,
             encrypted_client_hello_ack,
             unknown_extensions,
+            max_fragment_length,
         }
     }
 }

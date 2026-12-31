@@ -4,6 +4,7 @@
 //! `SSL_CTX_use_PrivateKey`. [`CertifiedKeySet`] keeps them by signature algorithm. A resolver then picks
 //! the key that matches the algorithms that the peer accepts.
 
+use core::ffi::c_int;
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -45,6 +46,12 @@ pub struct SigningPolicy {
     pub chain_store: Option<OwnedX509Store>,
     /// Our cipher suites in order, if a server's order decides.
     pub suites: Vec<u16>,
+    /// Schemes that the security callback refused, which we do not sign with.
+    pub refused: Vec<SignatureScheme>,
+    /// Certificate chains that the callback refused, by leaf, with OpenSSL's reason.
+    pub refused_leaves: Vec<(Vec<u8>, c_int)>,
+    /// Set when the chosen chain was refused, so that the connection fails with the reason.
+    pub failure: Arc<Mutex<Option<c_int>>>,
 }
 
 impl SigningPolicy {
@@ -60,11 +67,19 @@ impl SigningPolicy {
             version: None,
             chain_store: None,
             suites: Vec::new(),
+            refused: Vec::new(),
+            refused_leaves: Vec::new(),
+            failure: Default::default(),
         }
     }
 
     /// Order the schemes `offered` by the peer according to our configuration.
     pub fn order(&self, offered: &[SignatureScheme]) -> Vec<SignatureScheme> {
+        let offered: Vec<SignatureScheme> = offered
+            .iter()
+            .copied()
+            .filter(|s| !self.refused.contains(s))
+            .collect();
         match &self.schemes {
             Some(allowed) => {
                 if self.prefer_server {
@@ -378,6 +393,31 @@ impl CertifiedKeySet {
             .any(|item| item.constructed.is_some())
     }
 
+    /// The chains that a handshake may send, one for each key, as `ResolverByAlgorithm` builds
+    /// them: a configured chain with the extra chain, or one built from the store.
+    pub fn candidate_chains(
+        &self,
+        extra_chain: &[CertificateDer<'static>],
+        store: Option<&OwnedX509Store>,
+    ) -> Vec<Vec<CertificateDer<'static>>> {
+        self.by_algorithm
+            .values()
+            .filter_map(|item| item.constructed.as_ref())
+            .map(|constructed| {
+                let mut chain = constructed.rustls_chain.clone();
+                if chain.len() == 1 {
+                    chain.extend(extra_chain.iter().cloned());
+                }
+                if let (1, Some(store)) = (chain.len(), store) {
+                    if let Some(built) = build_chain(store, &chain[0]) {
+                        chain = built;
+                    }
+                }
+                chain
+            })
+            .collect()
+    }
+
     pub fn server_resolver_with(
         &self,
         extra_chain: &[CertificateDer<'static>],
@@ -398,7 +438,7 @@ impl CertifiedKeySet {
         version: ProtocolVersion,
         rsa_suites: bool,
         offered: &[SignatureScheme],
-    ) -> core::ffi::c_int {
+    ) -> c_int {
         let has = |slot| {
             self.item(slot)
                 .is_some_and(|item| item.constructed.is_some())
@@ -609,6 +649,28 @@ impl ResolverByAlgorithm {
         })
     }
 
+    /// Whether the callback refused the chain that `candidate` would send. If so, the connection
+    /// fails with that reason, as OpenSSL fails at the Certificate message.
+    fn refuse_chain(&self, candidate: &Candidate) -> bool {
+        let leaf = candidate.chain.first().map(|cert| cert.as_ref());
+        let reason = leaf.and_then(|leaf| {
+            self.policy
+                .refused_leaves
+                .iter()
+                .find(|(der, _)| der.as_slice() == leaf)
+                .map(|(_, reason)| *reason)
+        });
+        match reason {
+            Some(reason) => {
+                if let Ok(mut failure) = self.policy.failure.lock() {
+                    *failure = Some(reason);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     fn certified_key(&self, candidate: &Candidate, scheme: SignatureScheme) -> sign::CertifiedKey {
         let mut chain = candidate.chain.clone();
         // A certificate without any configured chain gets one from the store.
@@ -660,7 +722,9 @@ impl ResolvesClientCert for ResolverByAlgorithm {
                 !ecdsa(candidate) || candidate.key.curve().is_some()
             }),
         });
-        chosen.map(|(candidate, scheme)| Arc::new(self.certified_key(candidate, scheme)))
+        chosen
+            .filter(|(candidate, _)| !self.refuse_chain(candidate))
+            .map(|(candidate, scheme)| Arc::new(self.certified_key(candidate, scheme)))
     }
 }
 
@@ -705,6 +769,9 @@ impl ResolvesServerCert for ResolverByAlgorithm {
                 })?
         };
 
+        if self.refuse_chain(candidate) {
+            return None;
+        }
         let mut certified = self.certified_key(candidate, scheme);
         if let Some(status) = self.status.filter(|status| status.cb.is_some()) {
             let end_entity = certified.cert.first()?.clone();
@@ -762,9 +829,9 @@ fn slot(key: &EvpPkey) -> Result<SignatureAlgorithm, error::Error> {
 const RSA_PSS_SLOT: SignatureAlgorithm = SignatureAlgorithm::Unknown(9);
 
 extern "C" {
-    fn EVP_PKEY_eq(a: *const EVP_PKEY, b: *const EVP_PKEY) -> core::ffi::c_int;
-    fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> core::ffi::c_int;
-    fn EVP_PKEY_copy_parameters(to: *mut EVP_PKEY, from: *const EVP_PKEY) -> core::ffi::c_int;
+    fn EVP_PKEY_eq(a: *const EVP_PKEY, b: *const EVP_PKEY) -> c_int;
+    fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> c_int;
+    fn EVP_PKEY_copy_parameters(to: *mut EVP_PKEY, from: *const EVP_PKEY) -> c_int;
 }
 
 /// Fill in the parameters that one of two keys lacks, such as an EC group, from the other, as

@@ -522,6 +522,7 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_use_certificate(ctx: *mut SSL_CTX, x: *mut X509) -> c_int {
+        let raw = ctx;
         let ctx = try_clone_arc!(ctx);
 
         if x.is_null() {
@@ -530,6 +531,12 @@ entry! {
 
         let x509 = OwnedX509::new_incref(x);
         let ee = CertificateDer::from(x509.der_bytes());
+        if let Err(err) = security::check_certs(
+            security::LoadTarget::Ctx(raw.cast_const()),
+            &[&x509.der_bytes()],
+        ) {
+            return err.raise().into();
+        }
 
         let result = ctx.get_mut().stage_certificate_end_entity(ee);
         match result {
@@ -629,17 +636,9 @@ entry! {
 pub type SSL_CTX_info_callback_func =
     Option<unsafe extern "C" fn(ssl: *mut SSL, type_: c_int, val: c_int)>;
 
-entry! {
-    pub fn _SSL_CTX_set_msg_callback(_ctx: *mut SSL_CTX, _cb: SSL_CTX_msg_cb_func) {
-        log::warn!("SSL_CTX_set_msg_callback not implemented; callback will not be called");
-    }
-}
-
-entry! {
-    pub fn _SSL_set_msg_callback(_ssl: *mut SSL, _cb: SSL_CTX_msg_cb_func) {
-        log::warn!("SSL_set_msg_callback not implemented; callback will not be called");
-    }
-}
+pub type SSL_CTX_record_padding_cb_func = Option<
+    unsafe extern "C" fn(ssl: *mut SSL, type_: c_int, len: usize, arg: *mut c_void) -> usize,
+>;
 
 pub type SSL_CTX_msg_cb_func = Option<
     unsafe extern "C" fn(
@@ -788,7 +787,17 @@ entry! {
     pub fn _SSL_new(ctx: *mut SSL_CTX) -> *mut SSL {
         let ctx = try_clone_arc!(ctx);
 
+        // The security callback is copied from the context, as OpenSSL copies it into the SSL.
+        let (sec_cb, sec_ex) = {
+            let ctx = ctx.get();
+            (ctx.sec_cb, ctx.sec_ex)
+        };
         let out = to_arc_mut_ptr(NotThreadSafe::new(crate::Ssl::new(ContextRef(ctx))));
+        if let Some(new) = clone_arc(out as *const SSL) {
+            let mut new = new.get_mut();
+            new.sec_cb = sec_cb;
+            new.sec_ex = sec_ex;
+        }
         let Some(ex_data) = ExData::new_ssl(out) else {
             _SSL_free(out);
             return ptr::null_mut();
@@ -1406,6 +1415,7 @@ entry! {
 
 entry! {
     pub fn _SSL_use_certificate(ssl: *mut SSL, x: *mut X509) -> c_int {
+        let raw = ssl;
         let ssl = try_clone_arc!(ssl);
 
         if x.is_null() {
@@ -1414,6 +1424,12 @@ entry! {
 
         let x509 = OwnedX509::new_incref(x);
         let ee = CertificateDer::from(x509.der_bytes());
+        if let Err(err) = security::check_certs(
+            security::LoadTarget::Ssl(raw.cast_const()),
+            &[&x509.der_bytes()],
+        ) {
+            return err.raise().into();
+        }
 
         let result = ssl.get_mut().stage_certificate_end_entity(ee);
         match result {
@@ -1771,17 +1787,26 @@ mod config_file;
 mod ctrl;
 mod dup;
 mod export;
+mod extensions;
 mod files;
+mod finished;
 mod handshake_values;
 mod info;
+mod max_fragment;
+mod msg_callback;
 mod names;
 mod padding;
 mod psk;
+mod resumption;
+pub(crate) mod security;
+mod sendfile;
 mod session_text;
 mod sessions;
 mod sigalgs;
 mod small;
 mod ssl_bio;
+mod trace;
+mod trace_tables;
 
 pub use export::*;
 pub use psk::*;
@@ -2078,14 +2103,6 @@ entry! {
 }
 
 // No low level protocol details.
-
-entry_stub! {
-    pub fn _SSL_get_finished(_ssl: *const SSL, _buf: *mut c_void, _count: usize) -> usize;
-}
-
-entry_stub! {
-    pub fn _SSL_get_peer_finished(_ssl: *const SSL, _buf: *mut c_void, _count: usize) -> usize;
-}
 
 // No TLS 1.2 protocol compression.
 

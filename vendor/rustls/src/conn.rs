@@ -1018,6 +1018,11 @@ impl<Data> ConnectionCore<Data> {
                 buffer_progress.add_discard(discard);
                 message
             });
+        if let Some(handshake) = &message {
+            let version = self.common_state.trace_version();
+            self.common_state
+                .trace_read_message(ContentType::Handshake, version, handshake.payload);
+        }
         self.common_state.aligned_handshake = self.hs_deframer.is_aligned();
         message
     }
@@ -1044,6 +1049,8 @@ impl<Data> ConnectionCore<Data> {
                     Ok(None) => return Ok(None),
                     Err(err) => return Err(self.handle_deframe_error(err, state)),
                 };
+
+                self.common_state.trace_read_record(&message);
 
                 let allowed_plaintext = match message.typ {
                     // CCS messages are always plaintext.
@@ -1072,6 +1079,7 @@ impl<Data> ConnectionCore<Data> {
                     break (message.into_plain_message(), iter.bytes_consumed());
                 }
 
+                let decrypting = self.common_state.record_layer.is_decrypting();
                 let message = match self
                     .common_state
                     .record_layer
@@ -1097,6 +1105,9 @@ impl<Data> ConnectionCore<Data> {
                     want_close_before_decrypt,
                     plaintext,
                 } = message;
+                if decrypting {
+                    self.common_state.trace_read_inner(plaintext.typ);
+                }
 
                 if want_close_before_decrypt {
                     self.common_state.send_close_notify();
@@ -1214,10 +1225,17 @@ impl<Data> ConnectionCore<Data> {
                 ));
             }
 
+            self.common_state.trace_read_middlebox_ccs(msg.payload);
             self.common_state
                 .received_tls13_change_cipher_spec()?;
             trace!("Dropping CCS");
             return Ok(state);
+        }
+
+        if msg.typ == ContentType::Alert {
+            let version = self.common_state.trace_version();
+            self.common_state
+                .trace_read_message(ContentType::Alert, version, msg.payload);
         }
 
         // Now we can fully parse the message payload.

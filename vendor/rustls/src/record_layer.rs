@@ -2,11 +2,15 @@ use alloc::boxed::Box;
 use core::cmp::min;
 
 use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
-use crate::enums::ContentType;
+use crate::enums::{CipherSuite, ContentType};
 use crate::error::Error;
 use crate::log::trace;
 use crate::msgs::fragmenter::MAX_FRAGMENT_LEN;
 use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
+
+/// The application's padding callback. It gets the content type, the record's length with its content
+/// type byte, and the negotiated cipher suite, if there is one.
+pub(crate) type PaddingCallback = Box<dyn FnMut(ContentType, usize, Option<CipherSuite>) -> usize + Send>;
 
 #[derive(PartialEq)]
 enum DirectionState {
@@ -40,7 +44,16 @@ pub(crate) struct RecordLayer {
     block_padding: usize,
     handshake_padding: usize,
     max_plaintext: usize,
+    /// The largest content that the peer may send, if a maximum fragment length is in force.
+    max_inbound: Option<usize>,
     padding_enabled: bool,
+    // The application's padding callback, which replaces the block padding when there is one.
+    padding_callback: Option<PaddingCallback>,
+    // As OpenSSL, the callback applies to the records made with the keys that were installed while
+    // it was set. Changing it later does not change those keys.
+    padding_callback_active: bool,
+    // OpenSSL before 3.5 applies the callback to every record while it is set.
+    padding_at_record: bool,
 }
 
 impl RecordLayer {
@@ -59,7 +72,11 @@ impl RecordLayer {
             block_padding: 0,
             handshake_padding: 0,
             max_plaintext: MAX_FRAGMENT_LEN,
+            max_inbound: None,
             padding_enabled: false,
+            padding_callback: None,
+            padding_callback_active: false,
+            padding_at_record: false,
         }
     }
 
@@ -69,6 +86,20 @@ impl RecordLayer {
     /// If it can be decrypted, its decryption is returned.  Otherwise,
     /// an error is returned.
     pub(crate) fn decrypt_incoming<'a>(
+        &mut self,
+        encr: InboundOpaqueMessage<'a>,
+    ) -> Result<Option<Decrypted<'a>>, Error> {
+        let decrypted = self.decrypt_message(encr)?;
+        // A peer may not send more than the negotiated maximum fragment length (RFC 6066).
+        if let (Some(max), Some(decrypted)) = (self.max_inbound, &decrypted) {
+            if decrypted.plaintext.payload.len() > max {
+                return Err(Error::PeerSentOversizedRecord);
+            }
+        }
+        Ok(decrypted)
+    }
+
+    fn decrypt_message<'a>(
         &mut self,
         encr: InboundOpaqueMessage<'a>,
     ) -> Result<Option<Decrypted<'a>>, Error> {
@@ -119,10 +150,11 @@ impl RecordLayer {
     pub(crate) fn encrypt_outgoing(
         &mut self,
         mut plain: OutboundPlainMessage<'_>,
+        suite: Option<CipherSuite>,
     ) -> OutboundOpaqueMessage {
         debug_assert!(self.encrypt_state == DirectionState::Active);
         assert!(self.next_pre_encrypt_action() != PreEncryptAction::Refuse);
-        plain.padding = self.padding_for(plain.typ, plain.payload.len());
+        plain.padding = self.padding_for(plain.typ, plain.payload.len(), suite);
         let seq = self.write_seq;
         self.write_seq += 1;
         self.message_encrypter
@@ -176,6 +208,7 @@ impl RecordLayer {
         self.start_encrypting();
         // Only TLS 1.3 installs its keys this way, and only TLS 1.3 pads records.
         self.padding_enabled = true;
+        self.padding_callback_active = self.padding_callback.is_some();
     }
 
     /// Set and start using the given `MessageDecrypter` for future incoming
@@ -219,6 +252,11 @@ impl RecordLayer {
         }
     }
 
+    /// Whether records from the peer are decrypted now. Before that they are plaintext.
+    pub(crate) fn is_decrypting(&self) -> bool {
+        self.decrypt_state == DirectionState::Active
+    }
+
     pub(crate) fn is_encrypting(&self) -> bool {
         self.encrypt_state == DirectionState::Active
     }
@@ -238,16 +276,46 @@ impl RecordLayer {
     }
 
     /// The length of the ciphertext for `payload_len` bytes of `typ`, with any padding.
+    ///
+    /// With a padding callback, the padding is not known before the record is made. So this gives
+    /// the most padding that the record can have, and the callback is not called here.
     pub(crate) fn encrypted_len(&self, typ: ContentType, payload_len: usize) -> usize {
-        let padding = self.padding_for(typ, payload_len);
+        let padding = match self.padding_callback {
+            Some(_) if self.padding_enabled && self.callback_applies() => {
+                self.room_after(payload_len)
+            }
+            _ => self.padding_for_blocks(typ, payload_len),
+        };
         self.message_encrypter
             .encrypted_payload_len(payload_len + padding)
+    }
+
+    /// Whether the callback gives the padding of the records that are made now.
+    fn callback_applies(&self) -> bool {
+        self.padding_callback.is_some() && (self.padding_callback_active || self.padding_at_record)
+    }
+
+    /// Set whether the callback applies to every record while it is set, as OpenSSL before 3.5 does.
+    pub(crate) fn set_padding_at_record(&mut self, on: bool) {
+        self.padding_at_record = on;
+    }
+
+    /// Set the callback that gives the padding of each TLS 1.3 record, or remove it. Like OpenSSL's
+    /// callback, it is called with the content type and the length of the record, which includes
+    /// its content type byte, and its padding replaces the block padding.
+    pub(crate) fn set_padding_callback(&mut self, callback: Option<PaddingCallback>) {
+        self.padding_callback = callback;
     }
 
     /// Set the block sizes that TLS 1.3 records are padded to, from now on. Zero means none.
     pub(crate) fn set_padding(&mut self, block: usize, handshake: usize) {
         self.block_padding = block;
         self.handshake_padding = handshake;
+    }
+
+    /// Refuse a record whose content is longer than `max`, which is the maximum fragment length.
+    pub(crate) fn set_max_inbound(&mut self, max: usize) {
+        self.max_inbound = Some(max);
     }
 
     /// Set the largest TLS 1.3 record, which is the largest content plus its content type.
@@ -257,9 +325,30 @@ impl RecordLayer {
 
     /// The zero bytes that pad a record of `payload_len` bytes of `typ`, as in OpenSSL.
     ///
-    /// The padding brings the content and the content type to a multiple of the block size,
-    /// and is cut short so that the record stays within the largest one.
-    fn padding_for(&self, typ: ContentType, payload_len: usize) -> usize {
+    /// The callback, when there is one, gives the padding instead of the block size. It is called
+    /// only here, once for each record. Otherwise the padding brings the content and the content
+    /// type to a multiple of the block size.
+    fn padding_for(
+        &mut self,
+        typ: ContentType,
+        payload_len: usize,
+        suite: Option<CipherSuite>,
+    ) -> usize {
+        if !self.padding_enabled || payload_len.saturating_add(1) >= self.max_plaintext {
+            return 0;
+        }
+        if self.callback_applies() {
+            let room = self.room_after(payload_len);
+            if let Some(callback) = self.padding_callback.as_mut() {
+                return callback(typ, payload_len + 1, suite).min(room);
+            }
+        }
+        self.padding_for_blocks(typ, payload_len)
+    }
+
+    /// The padding that the block sizes give, as in OpenSSL. The padding is cut short so that the
+    /// record stays within the largest one.
+    fn padding_for_blocks(&self, typ: ContentType, payload_len: usize) -> usize {
         if !self.padding_enabled {
             return 0;
         }
@@ -276,6 +365,13 @@ impl RecordLayer {
             0 => 0,
             remainder => (block - remainder).min(self.max_plaintext - record_len),
         }
+    }
+
+    /// The most padding that a record of `payload_len` bytes can have, which is what is left below
+    /// the largest record.
+    fn room_after(&self, payload_len: usize) -> usize {
+        self.max_plaintext
+            .saturating_sub(payload_len.saturating_add(1))
     }
 
     fn doing_trial_decryption(&mut self, requested: usize) -> bool {

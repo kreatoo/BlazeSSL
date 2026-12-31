@@ -222,6 +222,10 @@ pub struct ClientConfig {
     /// `block_padding`. Zero, the default, adds no padding.
     pub handshake_padding: usize,
 
+    /// The maximum fragment length that the client offers, as a code from 1 to 4 for 512, 1024,
+    /// 2048 or 4096 bytes (RFC 6066). `None`, the default, offers none.
+    pub max_fragment_length: Option<u8>,
+
     /// The external PSK to offer in TLS1.3 handshakes, which the server may select instead of
     /// certificates. See [`crate::psk`]. The default is `None`, which offers none.
     pub external_psk: Option<Arc<dyn OffersExternalPsk>>,

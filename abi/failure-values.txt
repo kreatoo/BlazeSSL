@@ -27,7 +27,6 @@ SSL_get_stream_read_error_code -1 out=2p  # doc/man3/SSL_get_stream_read_state.p
 SSL_get_stream_write_error_code -1 out=2p  # doc/man3/SSL_get_stream_read_state.pod: -1 on error/non-QUIC; ssl/ssl_lib.c returns -1 for non-QUIC; 0 means normal termination
 SSL_is_stream_local -1  # doc/man3/SSL_get_stream_id.pod and ssl/ssl_lib.c: returns -1 for non-QUIC; 0 means a peer-initiated stream
 SSL_listen_ex -1  # doc/man3/SSL_new_listener.pod: 0 means no connection available, -1 on error; ssl/ssl_lib.c returns -1 on error
-SSL_sendfile -1  # doc/man3/SSL_write.pod: SSL_sendfile returns >=0 on success, <0 on failure; ssl/ssl_lib.c returns -1 if uninitialized or kTLS unavailable
 SSL_set_srp_server_param -1  # doc/man3/SSL_CTX_set_srp_password.pod: returns 1 on success and -1 on failure; ssl/tls_srp.c
 SSL_set_srp_server_param_pw -1  # ssl/tls_srp.c returns -1 on failure and 1 on success (doc/man3/SSL_CTX_set_srp_password.pod names it but omits its failure value)
 SSL_set_tlsext_use_srtp 1  # doc/man3/SSL_CTX_set_tlsext_use_srtp.pod: returns 0 on success or 1 on error
@@ -59,9 +58,4 @@ SSL_write_ex2 0 out=5p  # outputs only: callers may read them after a failure
 
 # Security settings that must not be ignored
 SSL_CTX_set_allow_early_data_cb 0 refuse=ctx  # returns void, so failure cannot be reported; decides whether replayable data is accepted
-SSL_CTX_set_not_resumable_session_callback 0 refuse=ctx  # returns void, so failure cannot be reported; forbids resuming some sessions
-SSL_CTX_set_record_padding_callback 0 refuse=ctx  # returns void, so failure cannot be reported; hides message lengths
-SSL_CTX_set_security_callback 0 refuse=ctx  # returns void, so failure cannot be reported; adds the application's own security policy
 SSL_set_allow_early_data_cb 0 refuse=ssl  # returns void, so failure cannot be reported; decides whether replayable data is accepted
-SSL_set_not_resumable_session_callback 0 refuse=ssl  # returns void, so failure cannot be reported; forbids resuming some sessions
-SSL_set_security_callback 0 refuse=ssl  # returns void, so failure cannot be reported; adds the application's own security policy

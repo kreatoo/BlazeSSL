@@ -145,6 +145,55 @@ static void connect_pair(SSL **client, SSL **server, SSL_CTX *cctx,
   exit(1);
 }
 
+/** Print the alerts that the connection sends or receives. */
+static void alerts(const SSL *ssl, int where, int value) {
+  (void)ssl;
+  if (where & SSL_CB_ALERT) {
+    printf("  alert %s %d\n", (where & SSL_CB_WRITE) ? "sent" : "received",
+           value);
+  }
+}
+
+/**
+ * A client that does not trust the server's certificate fails, and sends an
+ * alert, which the info callback reports once it is written.
+ */
+static void client_alert_sent(void) {
+  printf("client alert sent\n");
+  SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+  SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+  check(cctx && sctx, "contexts");
+  SSL_CTX_set_verify(cctx, SSL_VERIFY_PEER, NULL);
+  SSL_CTX_set_info_callback(cctx, alerts);
+  check(SSL_CTX_use_certificate_chain_file(sctx, "test-ca/rsa/server.cert"),
+        "certificate");
+  check(SSL_CTX_use_PrivateKey_file(sctx, "test-ca/rsa/server.key",
+                                    SSL_FILETYPE_PEM),
+        "key");
+  BIO *cbio = NULL, *sbio = NULL;
+  check(BIO_new_bio_pair(&cbio, 0, &sbio, 0), "BIO pair");
+  SSL *client = SSL_new(cctx);
+  SSL *server = SSL_new(sctx);
+  check(client && server, "objects");
+  SSL_set_bio(client, cbio, cbio);
+  SSL_set_bio(server, sbio, sbio);
+  SSL_set_connect_state(client);
+  SSL_set_accept_state(server);
+  int failed = 0;
+  for (int i = 0; i < 20 && !failed; i++) {
+    if (SSL_do_handshake(client) <= 0) {
+      failed = 1;
+    }
+    SSL_do_handshake(server);
+  }
+  printf("client failed %d\n", failed);
+  ERR_clear_error();
+  SSL_free(client);
+  SSL_free(server);
+  SSL_CTX_free(cctx);
+  SSL_CTX_free(sctx);
+}
+
 static void free_with_pending_data(void) {
   SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
   SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
@@ -295,6 +344,7 @@ static void conf_argv(void) {
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   info_callbacks();
+  client_alert_sent();
   read_ahead();
   record_state();
   buffers();

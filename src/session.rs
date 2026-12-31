@@ -93,6 +93,10 @@ pub struct SessionExtra {
     /// From `SSL_SESSION_set1_master_key`. It is what `master_key` returns, and the secret when the
     /// session is used as an external PSK.
     pub application_master_key: Option<Vec<u8>>,
+    /// From `SSL_SESSION_set1_ticket_appdata`, or the callback of a ticket. It is in the ticket.
+    pub ticket_appdata: Option<Vec<u8>>,
+    /// The maximum fragment length code of the client's connection that made the session, or 0.
+    pub max_fragment: u8,
 }
 
 impl Default for SessionExtra {
@@ -117,6 +121,8 @@ impl Default for SessionExtra {
             token: None,
             extended_ms: false,
             application_master_key: None,
+            ticket_appdata: None,
+            max_fragment: 0,
         }
     }
 }
@@ -199,6 +205,8 @@ impl SslSession {
             token: None,
             extended_ms: extra.extended_ms,
             application_master_key: extra.application_master_key.clone(),
+            ticket_appdata: extra.ticket_appdata.clone(),
+            max_fragment: extra.max_fragment,
         };
         copy
     }
@@ -284,6 +292,7 @@ struct ServerValue<'a> {
     extended_ms: bool,
     client_certificates: Vec<&'a [u8]>,
     alpn: &'a [u8],
+    max_fragment: u8,
 }
 
 impl<'a> ServerValue<'a> {
@@ -312,6 +321,11 @@ impl<'a> ServerValue<'a> {
         if r.number(1)? == 1 {
             self.alpn = r.vector(1)?;
         }
+        // The fields after the ALPN protocol are not needed, except the fragment length code.
+        r.vector(2)?; // application data
+        r.bytes(8)?; // creation time
+        r.bytes(4)?; // age obfuscation offset
+        self.max_fragment = r.number(1)? as u8;
         Some(())
     }
 }
@@ -350,6 +364,14 @@ pub(crate) fn has_client_certificate(value: &[u8]) -> bool {
 }
 
 impl SslSession {
+    /// The maximum fragment length code of the session, or 0 for none.
+    pub(crate) fn max_fragment_code(&self) -> u8 {
+        if self.extra.max_fragment != 0 || self.extra.client.is_some() {
+            return self.extra.max_fragment;
+        }
+        ServerValue::parse(&self.value).max_fragment
+    }
+
     /// Fill in what a server's `value` says, so that a new-session callback can see it.
     pub(crate) fn describe_server_value(&mut self, keep_server_name: bool) {
         let value = std::mem::take(&mut self.value);
@@ -682,6 +704,7 @@ mod tests {
                 extended_ms: true,
                 client_certificates: vec![&[7, 8]],
                 alpn: b"h2",
+                max_fragment: 0,
             }
         );
         for len in 0..value.len() {

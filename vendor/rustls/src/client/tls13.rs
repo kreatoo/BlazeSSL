@@ -263,7 +263,8 @@ pub(super) fn handle_server_hello(
         cx.common,
     );
 
-    emit_fake_ccs(&mut sent_tls13_fake_ccs, cx.common);
+    // OpenSSL sends this with the client's second flight, not here.
+    defer_fake_ccs(&mut sent_tls13_fake_ccs, cx.common);
 
     Ok(Box::new(ExpectEncryptedExtensions {
         config,
@@ -646,6 +647,19 @@ pub(super) fn derive_early_traffic_secret(
     trace!("Starting early data traffic");
 }
 
+/// Like `emit_fake_ccs`, but with a message callback the message goes out before the client's next
+/// message, as OpenSSL does it.
+fn defer_fake_ccs(sent_tls13_fake_ccs: &mut bool, common: &mut CommonState) {
+    // Without a message callback the message goes out now, as it always did.
+    if !common.is_message_tracing() {
+        return emit_fake_ccs(sent_tls13_fake_ccs, common);
+    }
+    if common.is_quic() || core::mem::replace(sent_tls13_fake_ccs, true) {
+        return;
+    }
+    common.pending_middlebox_ccs = true;
+}
+
 pub(super) fn emit_fake_ccs(sent_tls13_fake_ccs: &mut bool, common: &mut CommonState) {
     if common.is_quic() {
         return;
@@ -716,6 +730,16 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         self.transcript.add_message(&m);
 
         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        let resumed = self
+            .resuming_session
+            .as_ref()
+            .and_then(|resuming| resuming.max_fragment_length());
+        crate::max_fragment::accept_echo(
+            cx.common,
+            self.config.max_fragment_length,
+            exts.max_fragment_length,
+            resumed,
+        )?;
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1611,6 +1635,7 @@ impl State<ClientConnectionData> for ExpectFinished {
         let expect_verify_data = st
             .key_schedule
             .sign_server_finish(&handshake_hash);
+        cx.common.set_received_finished(expect_verify_data.as_ref());
 
         let fin = match ConstantTimeEq::ct_eq(expect_verify_data.as_ref(), finished.bytes()).into()
         {
@@ -1685,6 +1710,7 @@ impl State<ClientConnectionData> for ExpectFinished {
                 &st.randoms.client,
             );
 
+        cx.common.set_sent_finished(verify_data.as_ref());
         emit_finished_tls13(&mut flight, &verify_data);
         flight.finish(cx.common);
 
@@ -1785,6 +1811,7 @@ impl ExpectTraffic {
                 .max_early_data_size
                 .unwrap_or_default(),
         );
+        value.max_fragment_length = cx.max_fragment_length;
 
         if cx.is_quic() {
             // RFC 9001 section 4.6.1: the only valid `max_early_data_size` is 0xffffffff.
@@ -1813,6 +1840,7 @@ impl ExpectTraffic {
             peer_certificates: cx.common.peer_certificates.as_ref(),
             protocol: cx.common.protocol,
             quic: &cx.common.quic,
+            max_fragment_length: cx.common.max_fragment_length(),
         };
         cx.common.tls13_tickets_received = cx
             .common

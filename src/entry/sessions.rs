@@ -677,6 +677,7 @@ entry! {
         id: *const c_uchar,
         id_len: c_uint,
     ) -> c_int {
+        let raw_ssl = ssl as usize;
         let Some(ssl) = clone_arc(ssl) else {
             return 0;
         };
@@ -686,14 +687,16 @@ entry! {
         // OpenSSL also compares the version, which an SSL only has once its handshake has
         // started. Before that, no session matches.
         let version = ssl.get().conn().and_then(|conn| conn.protocol_version());
-        let Some(version) = version else {
-            return 0;
+        // While the handshake chooses its session ID, its version is not in the connection yet.
+        let same_version = match version {
+            Some(version) => c_int::from(u16::from(version)),
+            None => match crate::resumption::choosing_version(raw_ssl) {
+                Some(version) => version,
+                None => return 0,
+            },
         };
         let storage = ssl.get().session_ctx.get().caches.server_storage();
-        let same_version = c_int::from(u16::from(version));
-        storage
-            .find_by_id(id)
-            .is_some_and(|sess| sess.get().extra.version == same_version) as c_int
+        storage.find_by_id(id, same_version).is_some() as c_int
     }
 }
 
@@ -721,19 +724,5 @@ entry! {
         };
         session::wipe(&mut master);
         length
-    }
-}
-
-entry! {
-    pub fn _SSL_SESSION_get0_ticket_appdata(
-        sess: *const SSL_SESSION,
-        data: *mut *mut c_void,
-        len: *mut usize,
-    ) -> c_int {
-        try_clone_arc!(sess);
-        // Nothing can be set, so there is none.
-        out(data, ptr::null_mut());
-        out(len, 0);
-        C_INT_SUCCESS
     }
 }

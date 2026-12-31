@@ -308,10 +308,10 @@ fn store<T>(out: *mut T, value: T) {
     }
 }
 
-/// The least security bits that a level allows, as `ssl_get_security_level_bits` has them.
-fn min_bits(level: c_int) -> c_int {
-    const MIN_BITS: [c_int; 6] = [0, 80, 112, 128, 192, 256];
-    MIN_BITS[level.clamp(0, 5) as usize]
+/// The security bits and digest NID of a scheme that the table has, for the security callback.
+/// A scheme that the table lacks has none.
+pub(super) fn security_of(codepoint: u16) -> (c_int, c_int) {
+    find_alg(codepoint).map_or((0, NID_UNDEF), |alg| (alg.secbits, alg.hash))
 }
 
 /// The signature algorithms that the peer offered: the client's hello for a server, and the
@@ -324,7 +324,7 @@ fn peer_list(ssl: &Ssl) -> Vec<u16> {
 }
 
 /// Our own list in preference order. A client uses its client list if it has one.
-fn configured_list(ssl: &Ssl) -> Vec<u16> {
+pub(super) fn configured_list(ssl: &Ssl) -> Vec<u16> {
     let list = match ssl.mode {
         ConnMode::Client => ssl.client_sigalgs.as_ref().or(ssl.sigalgs.as_ref()),
         _ => ssl.sigalgs.as_ref(),
@@ -335,11 +335,12 @@ fn configured_list(ssl: &Ssl) -> Vec<u16> {
     }
 }
 
-/// `tls12_sigalg_allowed` for the shared list, without a security callback.
-fn allowed_when_shared(alg: &SigAlg, tls13: bool, tls13_only_client: bool, level: c_int) -> bool {
+/// The part of `tls12_sigalg_allowed` for the shared list that does not come from the security
+/// callback. The callback's answer is kept by the connection, see `Ssl::sigalg_refused`.
+fn allowed_when_shared(alg: &SigAlg, tls13: bool, tls13_only_client: bool) -> bool {
     let dsa = alg.sig == KEY_DSA;
     let old_digest = alg.hash == NID_SHA1 || alg.hash == NID_SHA224;
-    !(tls13 && dsa) && !(tls13_only_client && (dsa || old_digest)) && alg.secbits >= min_bits(level)
+    !(tls13 && dsa) && !(tls13_only_client && (dsa || old_digest))
 }
 
 /// The signature algorithms that both sides have, in the order that the preferred side names,
@@ -366,7 +367,6 @@ fn shared_list(ssl: &Ssl) -> Vec<u16> {
                         .iter()
                         .all(|version| version.version == ProtocolVersion::TLSv1_3)
             });
-    let level = ssl.security_level;
     let configured = configured_list(ssl);
     let (preferred, allowed) = match ssl.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0 {
         true => (&configured, &peer),
@@ -377,7 +377,8 @@ fn shared_list(ssl: &Ssl) -> Vec<u16> {
         .copied()
         .filter(|codepoint| {
             find_alg(*codepoint)
-                .is_some_and(|alg| allowed_when_shared(alg, tls13, tls13_only_client, level))
+                .is_some_and(|alg| allowed_when_shared(alg, tls13, tls13_only_client))
+                && !ssl.sigalg_refused(*codepoint)
                 && allowed.contains(codepoint)
         })
         .collect()

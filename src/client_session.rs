@@ -283,16 +283,29 @@ impl ResolvesClientCert for CurrentResolver {
             ssl.get_mut().status.client_cert_failed = true;
             return None;
         }
+        // The callbacks may have changed the certificates, the security callback or the level, so
+        // everything is asked again, with nothing borrowed.
+        ssl.plan_client_security();
         Self::choose(&ssl, root_hint_subjects, sigschemes).or_else(|| {
             match ask_for_certificate(&ssl) {
-                true => Self::choose(&ssl, root_hint_subjects, sigschemes),
+                true => {
+                    ssl.plan_client_security();
+                    Self::choose(&ssl, root_hint_subjects, sigschemes)
+                }
                 false => None,
             }
         })
     }
 
     fn has_failed(&self) -> bool {
-        working_ssl().is_ok_and(|ssl| ssl.get().status.client_cert_failed)
+        working_ssl().is_ok_and(|ssl| {
+            ssl.get().status.client_cert_failed
+                || ssl
+                    .get()
+                    .chain_failure
+                    .lock()
+                    .is_ok_and(|failure| failure.is_some())
+        })
     }
 
     /// Asked for while the `SSL` is borrowed. Saying yes only makes rustls keep the handshake
@@ -336,6 +349,9 @@ impl CurrentResolver {
                     _ => None,
                 });
             policy.chain_store = inner.auto_chain_store();
+            policy.refused_leaves = inner.refusals.leaves.clone();
+            policy.refused = inner.signing_refused_schemes();
+            policy.failure = inner.chain_failure.clone();
             inner.auth_keys.client_resolver_with(&extra_chain, policy)?
         };
         resolver.resolve(root_hint_subjects, sigschemes)
@@ -463,13 +479,23 @@ pub(crate) fn client_config(
             ctx.caches.stats(),
         )
     };
-    let versions = ssl
+    let mut versions = ssl
         .versions
         .reduce_versions(method_versions, ssl.raw_options)?;
+    versions.retain(|v| !ssl.version_refused(u16::from(v.version)));
+    if versions.is_empty() {
+        // As in OpenSSL, when every version is refused, the client has no protocols.
+        return Err(Error::ssl(crate::error::NO_PROTOCOLS_AVAILABLE));
+    }
     let provider = ssl.client_crypto_provider();
     // As in OpenSSL, a list with only PSK suites has no ciphers for a client without a callback.
-    if provider.cipher_suites.is_empty() && ssl.only_psk_suites() {
+    if provider.cipher_suites.is_empty() {
         return Err(Error::ssl(crate::error::NO_CIPHERS_AVAILABLE));
+    }
+    // A client that offers only TLS 1.2 fails here too, because rustls needs a group. OpenSSL
+    // sends its ClientHello, which the server refuses.
+    if provider.kx_groups.is_empty() {
+        return Err(Error::ssl(crate::error::NO_SUITABLE_GROUPS));
     }
     let schemes = ServerCertVerifier::supported_verify_schemes(&*ssl.verifier(provider.clone()));
     let (verifier, resolver) = identity();
@@ -482,6 +508,7 @@ pub(crate) fn client_config(
         .with_client_cert_resolver(resolver);
     config.kx_selector = ctrl_support::key_share_selector(&ssl.group_shares);
     config.max_fragment_size = ssl.record_size_limit();
+    config.max_fragment_length = ssl.max_fragment_length();
     config.block_padding = ssl.block_padding;
     config.handshake_padding = ssl.handshake_padding;
     config.alpn_protocols.clone_from(&ssl.alpn);
@@ -526,7 +553,8 @@ pub(crate) fn client_config(
         received: received.clone(),
     };
     config.resumption = Resumption::store(Arc::new(store));
-    if ssl.raw_options & SSL_OP_NO_TICKET != 0 {
+    // A refused ticket leaves resumption by session id, as in OpenSSL.
+    if ssl.raw_options & SSL_OP_NO_TICKET != 0 || ssl.ticket_refused() {
         config.resumption = config
             .resumption
             .tls12_resumption(Tls12Resumption::SessionIdOnly);
@@ -571,6 +599,8 @@ struct Facts {
     alpn: Vec<u8>,
     certificates: Vec<Vec<u8>>,
     verify_result: c_long,
+    /// The maximum fragment length code in force, or 0.
+    max_fragment: u8,
 }
 
 impl Facts {
@@ -580,6 +610,7 @@ impl Facts {
         extra.cipher = self.cipher;
         extra.alpn.clone_from(&self.alpn);
         extra.verify_result = self.verify_result;
+        extra.max_fragment = self.max_fragment;
         session.set_peer(&self.certificates, peer_is_client);
     }
 }
@@ -607,6 +638,8 @@ enum Side {
         cached: Option<Session>,
         /// Creation time and timeout of a TLS 1.2 session resumed from a ticket.
         renewal: Option<(TimeBase, u64)>,
+        /// The application refused to resume the session.
+        refused: bool,
         server_name: Option<CString>,
     },
 }
@@ -637,6 +670,7 @@ impl Ssl {
             (_, true) if completed => Side::Server {
                 cached: cache.and_then(|cache| cache.session(resumed)),
                 renewal: cache.and_then(|cache| cache.renewal()),
+                refused: cache.is_some_and(|cache| cache.is_refused()),
                 server_name: self.server_name.clone(),
             },
             (Some(client), false) => {
@@ -683,6 +717,7 @@ impl Ssl {
                 .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
                 .unwrap_or_default(),
             verify_result: self.verify_state.result(),
+            max_fragment: conn.max_fragment_length().unwrap_or(0),
         };
         self.session_state.completed |= completed;
 
@@ -869,6 +904,7 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
             extra.ticket = fields.ticket;
             extra.ticket_lifetime_hint = fields.lifetime_secs.into();
             extra.max_early_data = value.max_early_data_size();
+            extra.max_fragment = value.max_fragment_length().unwrap_or(0);
             extra.client = Some(ClientValue::Tls13(Arc::new(Mutex::new(Some(value)))));
         }
         set_own(&session);
@@ -889,6 +925,7 @@ fn fill_tls12(session: &mut SslSession, value: Tls12ClientSessionValue, fields: 
         false => fields.lifetime_secs.into(),
     };
     session.extra.ticket = fields.ticket;
+    session.extra.max_fragment = value.max_fragment_length().unwrap_or(0);
     session.extra.client = Some(ClientValue::Tls12(value));
 }
 
@@ -896,6 +933,7 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
     let Side::Server {
         cached,
         renewal,
+        refused,
         server_name,
     } = news.side
     else {
@@ -922,6 +960,8 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
             session.creation_time = created;
             session.time_out = time_out;
         }
+        // A session that the application refused to resume is not resumable.
+        session.extra.not_resumable = refused;
         // As OpenSSL, which gives TLS 1.3 sessions an id but not TLS 1.2 ones with a ticket.
         if news.facts.version == TLS1_3 {
             let mut id = vec![0; 32];
@@ -947,6 +987,13 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
 
 /// `SSL_get_session`.
 pub(crate) fn current_session(ssl: &NotThreadSafe<Ssl>) -> Option<Session> {
+    // While a ticket callback runs for this `SSL`, it sees the session of that ticket.
+    if let Some(shown) =
+        crate::resumption::ticket_session_for(ssl as *const NotThreadSafe<Ssl> as usize)
+    {
+        session::ensure_ex_data(&shown);
+        return Some(shown);
+    }
     let session = ssl.get().session_state.current.clone()?;
     session::ensure_ex_data(&session);
     Some(session)

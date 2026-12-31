@@ -36,13 +36,13 @@ Phases 0, 1 and 2 are done. Each row below is the output of `ci/test.sh` on x86-
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 84 of 84 | 52 of 52 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 84 of 84 | 52 of 52 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 84 of 84 | 52 of 52 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 84 of 84 | 52 of 52 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04. It passed 11 of 20 on Debian 13.
-The 31 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
+The 58 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -67,7 +67,11 @@ Phase 2:
   fail. They need cipher suites that rustls does not have. See [PROGRAMS](https://kreatoo.github.io/BlazeSSL/ssl/manual/programs/index.html).
 - [x] TLS tests of Mosquitto with OpenSSL 3 and 4, with pre-shared keys. All pass.
 - [x] Block padding of TLS 1.3 records, with `SSL_set_block_padding` and `SSL_set_block_padding_ex` and their
-  context versions. BlazeSSL refuses the padding callbacks. See the compatibility chapter.
+  context versions, and the padding callbacks.
+- [x] The security callback and security levels 0 to 4. At level 5, no connection is possible.
+- [x] The message callback and `SSL_trace`.
+- [x] `SSL_get_finished` and `SSL_get_peer_finished`, and the maximum fragment length.
+- [x] Session callbacks: sessions that may not be resumed, session IDs, and application data in tickets.
 
 ## Filling the gaps in rustls
 

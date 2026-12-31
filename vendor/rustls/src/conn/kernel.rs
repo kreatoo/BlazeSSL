@@ -79,6 +79,8 @@ pub struct KernelConnection<Data> {
     negotiated_version: ProtocolVersion,
     protocol: Protocol,
     suite: SupportedCipherSuite,
+    /// The maximum fragment length code in force, which a session that is saved keeps.
+    max_fragment_length: Option<u8>,
 
     _data: PhantomData<Data>,
 }
@@ -87,6 +89,7 @@ impl<Data> KernelConnection<Data> {
     pub(crate) fn new(state: Box<dyn KernelState>, common: CommonState) -> Result<Self, Error> {
         Ok(Self {
             state,
+            max_fragment_length: common.max_fragment_length(),
 
             peer_certificates: common.peer_certificates,
             quic: common.quic,
@@ -228,6 +231,7 @@ impl KernelConnection<ClientConnectionData> {
             peer_certificates: self.peer_certificates.as_ref(),
             protocol: self.protocol,
             quic: &self.quic,
+            max_fragment_length: self.max_fragment_length,
         };
         self.state
             .handle_new_session_ticket(&mut cx, &nst)
@@ -253,6 +257,8 @@ pub(crate) struct KernelContext<'a> {
     pub(crate) peer_certificates: Option<&'a CertificateChain<'static>>,
     pub(crate) protocol: Protocol,
     pub(crate) quic: &'a Quic,
+    /// The maximum fragment length in force, which a session that is saved keeps.
+    pub(crate) max_fragment_length: Option<u8>,
 }
 
 impl KernelContext<'_> {

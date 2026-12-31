@@ -80,7 +80,13 @@ pub fn default_group_list() -> &'static str {
     }
     #[cfg(not(ossl_abi = "4"))]
     {
-        "?*X25519MLKEM768 / ?*X25519:?secp256r1 / ?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072"
+        // OpenSSL 3.5 added the hybrid group to its default list. The 3.0 to 3.4 releases do not
+        // have it, so they must not offer it.
+        if unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000 {
+            "?*X25519MLKEM768 / ?*X25519:?secp256r1 / ?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072"
+        } else {
+            "?*X25519:?secp256r1 / ?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072"
+        }
     }
 }
 

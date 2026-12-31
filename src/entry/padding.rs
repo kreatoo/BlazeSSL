@@ -1,8 +1,6 @@
-//! Record padding for TLS 1.3, which OpenSSL does with block sizes.
-//!
-//! The padding callbacks are not supported. The record is made by rustls while the connection is
-//! borrowed, and the application cannot be called from there. Block padding needs nothing from the
-//! application.
+//! Record padding for TLS 1.3, which OpenSSL does with block sizes, and with the application's
+//! padding callback. The callback is called by rustls while it makes a record. The connection is
+//! busy then, as it is for the other callbacks, and the `SSL` is not borrowed. See `msg_callback.rs`.
 
 use super::*;
 
@@ -95,6 +93,33 @@ entry! {
 entry! {
     pub fn _SSL_set_block_padding(ssl: *mut SSL, block_size: usize) -> c_int {
         _SSL_set_block_padding_ex(ssl, block_size, block_size)
+    }
+}
+
+entry! {
+    pub fn _SSL_CTX_set_record_padding_callback(
+        ctx: *mut SSL_CTX,
+        cb: SSL_CTX_record_padding_cb_func,
+    ) {
+        let ctx = try_clone_arc!(ctx);
+        ctx.get_mut().record_padding_cb = cb;
+    }
+}
+
+entry! {
+    pub fn _SSL_set_record_padding_callback(
+        ssl: *mut SSL,
+        cb: SSL_CTX_record_padding_cb_func,
+    ) -> c_int {
+        // OpenSSL refuses a NULL object and a QUIC object, which has no connection of its own.
+        let Some(ssl) = clone_arc(ssl) else {
+            return 0;
+        };
+        if ssl.get().quic.is_some() {
+            return 0;
+        }
+        ssl.get_mut().record_padding_cb = cb;
+        1
     }
 }
 

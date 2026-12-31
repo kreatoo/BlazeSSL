@@ -332,6 +332,7 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_ctrl(ctx: *mut SSL_CTX, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long {
+        let raw_ctx = ctx;
         if ctx.is_null() {
             // OpenSSL 3.5+ syntax checks a signature algorithm list without a context.
             return match cmd {
@@ -688,6 +689,12 @@ entry! {
                     }
                 } else {
                     let chain = chain_tail_from_stack(parg, larg != 0);
+                    let ders: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
+                    if let Err(e) =
+                        security::check_ca(security::LoadTarget::Ctx(raw_ctx.cast_const()), &ders)
+                    {
+                        return e.raise().into();
+                    }
                     match ctx.get_mut().auth_keys.stage_certificate_chain_tail(chain) {
                         Ok(()) => 1,
                         Err(e) => e.raise().into(),
@@ -699,6 +706,12 @@ entry! {
                     Ok(der) => der,
                     Err(e) => return e.raise().into(),
                 };
+                if let Err(e) = security::check_ca(
+                    security::LoadTarget::Ctx(raw_ctx.cast_const()),
+                    &[der.as_ref()],
+                ) {
+                    return e.raise().into();
+                }
                 match ctx.get_mut().auth_keys.add_certificate_chain_tail(der) {
                     Ok(()) => 1,
                     Err(e) => e.raise().into(),
@@ -784,7 +797,9 @@ entry! {
                 1
             }
             SSL_CTRL_SET_MSG_CALLBACK => {
-                // Informational debugging callback; we accept it but do not invoke it.
+                // safety: same layout
+                let fp = unsafe { mem::transmute::<SSL_CTX_any_func, SSL_CTX_msg_cb_func>(fp) };
+                ctx.get_mut().msg_callback = fp;
                 1
             }
             SSL_CTRL_SET_TMP_DH_CB => 1,
@@ -810,7 +825,9 @@ entry! {
         let ssl = try_clone_arc!(ssl);
         match cmd {
             SSL_CTRL_SET_MSG_CALLBACK => {
-                // Informational debugging callback; accepted, not invoked.
+                // safety: same layout
+                let fp = unsafe { mem::transmute::<SSL_CTX_any_func, SSL_CTX_msg_cb_func>(fp) };
+                ssl.get_mut().msg_callback = fp;
                 1
             }
             SSL_CTRL_SET_TMP_DH_CB => 1,
@@ -834,6 +851,7 @@ entry! {
 
 entry! {
     pub fn _SSL_ctrl(ssl: *mut SSL, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long {
+        let raw_ssl = ssl;
         let ssl = try_clone_arc!(ssl);
         match cmd {
             SSL_CTRL_GET_READ_AHEAD => ssl.get().read_ahead,
@@ -1039,6 +1057,12 @@ entry! {
                     }
                 } else {
                     let chain = chain_tail_from_stack(parg, larg != 0);
+                    let ders: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
+                    if let Err(e) =
+                        security::check_ca(security::LoadTarget::Ssl(raw_ssl.cast_const()), &ders)
+                    {
+                        return e.raise().into();
+                    }
                     match ssl.get_mut().auth_keys.stage_certificate_chain_tail(chain) {
                         Ok(()) => 1,
                         Err(e) => e.raise().into(),
@@ -1050,6 +1074,12 @@ entry! {
                     Ok(der) => der,
                     Err(e) => return e.raise().into(),
                 };
+                if let Err(e) = security::check_ca(
+                    security::LoadTarget::Ssl(raw_ssl.cast_const()),
+                    &[der.as_ref()],
+                ) {
+                    return e.raise().into();
+                }
                 match ssl.get_mut().auth_keys.add_certificate_chain_tail(der) {
                     Ok(()) => 1,
                     Err(e) => e.raise().into(),

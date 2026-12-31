@@ -335,6 +335,20 @@ static void list_result(const char *list) {
   SSL_CTX_free(ctx);
 }
 
+/* The same names, in contexts that are limited to TLS 1.2 in two ways. */
+static void list_result_limited(const char *list, int how) {
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  if (how == 0) {
+    SSL_CTX_set_options(ctx, SSL_OP_NO_TLSv1_3);
+  } else {
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
+  }
+  int ok = SSL_CTX_set_cipher_list(ctx, list);
+  printf("  limited %d set %s -> %d\n", how, list, ok);
+  SSL_CTX_free(ctx);
+}
+
 static void lists(void) {
   SSL_CTX *ctx;
   STACK_OF(SSL_CIPHER) * list;
@@ -350,6 +364,11 @@ static void lists(void) {
   list_result("PSK-AES256-GCM-SHA384");
   list_result("PSK-CHACHA20-POLY1305");
   list_result("NOT-A-SUITE");
+  for (int how = 0; how < 2; how++) {
+    list_result_limited("ECDHE-PSK-CHACHA20-POLY1305", how);
+    list_result_limited("kECDHEPSK", how);
+    list_result_limited("PSK-AES128-GCM-SHA256", how);
+  }
 
   ctx = SSL_CTX_new(TLS_method());
   list = SSL_CTX_get_ciphers(ctx);

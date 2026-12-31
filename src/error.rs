@@ -49,6 +49,9 @@ pub const HTTP_REQUEST: c_int = 156;
 pub const LENGTH_MISMATCH: c_int = 159;
 pub const NO_CERTIFICATE_ASSIGNED: c_int = 177;
 pub const NO_CIPHERS_AVAILABLE: c_int = 181;
+pub const NO_SUITABLE_GROUPS: c_int = 295;
+/// `ERR_R_INTERNAL_ERROR` with its flags, which OpenSSL raises for a refused first message.
+pub const ERR_R_INTERNAL_ERROR: c_int = 0x000C_0103;
 pub const NO_PRIVATE_KEY_ASSIGNED: c_int = 190;
 pub const NO_PROTOCOLS_AVAILABLE: c_int = 191;
 pub const NO_SHARED_CIPHER: c_int = 193;
@@ -68,6 +71,7 @@ pub const WRONG_VERSION_NUMBER: c_int = 267;
 pub const X509_LIB: c_int = 268;
 pub const BAD_LENGTH: c_int = 271;
 pub const UNINITIALIZED: c_int = 276;
+pub const INVALID_MAX_FRAGMENT_LENGTH: c_int = 232;
 pub const DECRYPTION_FAILED_OR_BAD_RECORD_MAC: c_int = 281;
 pub const APPLICATION_DATA_AFTER_CLOSE_NOTIFY: c_int = 291;
 pub const UNEXPECTED_EOF_WHILE_READING: c_int = 294;
@@ -256,6 +260,11 @@ impl Error {
         match err {
             rustls::Error::AlertReceived(alert) => Self::from_alert(alert),
             // A callback refused, and put its own error on the queue already.
+            // The verifier refuses a signature algorithm that we did not offer, or that the callback
+            // refused. OpenSSL gives the same reason for both.
+            rustls::Error::General(ref text) if text == crate::verifier::UNOFFERED_SCHEME => {
+                Self::ssl(WRONG_SIGNATURE_TYPE)
+            }
             rustls::Error::General(ref text)
                 if [
                     crate::psk::REFUSED,
@@ -290,6 +299,7 @@ impl Error {
             Reason::Ssl(NO_SHARED_CIPHER | NO_SUITABLE_SIGNATURE_ALGORITHM) => {
                 AlertDescription::HandshakeFailure
             }
+            Reason::Ssl(NO_SUITABLE_KEY_SHARE) => AlertDescription::HandshakeFailure,
             Reason::Ssl(NO_PROTOCOLS_AVAILABLE) => AlertDescription::ProtocolVersion,
             _ => AlertDescription::InternalError,
         }
@@ -492,6 +502,13 @@ impl From<Error> for u32 {
 impl From<Error> for u16 {
     fn from(_: Error) -> Self {
         // for `SSL_CIPHER_get_protocol_id`
+        0
+    }
+}
+
+impl From<Error> for u8 {
+    fn from(_: Error) -> Self {
+        // for `SSL_SESSION_get_max_fragment_length`, which cannot fail
         0
     }
 }

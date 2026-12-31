@@ -395,6 +395,23 @@ mod client_hello {
                 };
             }
 
+            // As in OpenSSL, a resumed connection sends at most one new ticket.
+            if resumedata.is_some() {
+                self.send_tickets = self.send_tickets.min(1);
+            }
+
+            // As in OpenSSL, the application is asked about a full handshake before anything is sent.
+            // Then no ticket is sent. TLS 1.3 gives the answer no forward secrecy flag, as OpenSSL does.
+            if resumedata.is_none()
+                && self
+                    .config
+                    .resumption
+                    .as_ref()
+                    .is_some_and(|resumption| resumption.not_resumable(false))
+            {
+                self.send_tickets = 0;
+            }
+
             if let Some(resume) = &resumedata {
                 cx.data.received_resumption_data = Some(resume.application_data.0.clone());
                 cx.common
@@ -906,6 +923,7 @@ mod client_hello {
     ) -> KeyScheduleTrafficWithClientFinishedPending {
         let handshake_hash = flight.transcript.current_hash();
         let verify_data = key_schedule.sign_server_finish(&handshake_hash);
+        cx.common.set_sent_finished(verify_data.as_ref());
         let verify_data_payload = Payload::new(verify_data.as_ref());
 
         let fin = HandshakeMessagePayload(HandshakePayload::Finished(verify_data_payload));
@@ -1348,7 +1366,7 @@ fn get_server_session_value(
 
     let secret = resumption.derive_ticket_psk(nonce);
 
-    persist::ServerSessionValue::new(
+    let mut value = persist::ServerSessionValue::new(
         cx.data.sni.as_ref(),
         version,
         suite.common.suite,
@@ -1358,7 +1376,9 @@ fn get_server_session_value(
         cx.data.resumption_data.clone(),
         time_now,
         age_obfuscation_offset,
-    )
+    );
+    value.max_fragment_length = cx.common.max_fragment_length();
+    value
 }
 
 struct ExpectFinished {
@@ -1441,6 +1461,7 @@ impl State<ServerConnectionData> for ExpectFinished {
         let (key_schedule_before_finished, expect_verify_data) = self
             .key_schedule
             .sign_client_finish(&handshake_hash, cx.common);
+        cx.common.set_received_finished(expect_verify_data.as_ref());
 
         let fin = match ConstantTimeEq::ct_eq(expect_verify_data.as_ref(), finished.bytes()).into()
         {

@@ -330,6 +330,10 @@ pub struct ServerConfig {
     /// certificates. See [`crate::psk`]. The default is `None`, which accepts none.
     pub external_psk: Option<Arc<dyn FindsExternalPsk>>,
 
+    /// Answers that the application gives for resumption, see [`ServerResumption`]. `None` by
+    /// default, so the defaults of rustls apply.
+    pub resumption: Option<Arc<dyn ServerResumption>>,
+
     /// How to store client sessions.
     ///
     /// See [ServerConfig#sharing-resumption-storage-between-serverconfigs]
@@ -473,6 +477,22 @@ pub struct ServerConfig {
     ///
     /// [RFC8779]: https://datatracker.ietf.org/doc/rfc8879/
     pub cert_decompressors: Vec<&'static dyn compress::CertDecompressor>,
+}
+
+/// Answers that a server takes from its application, as OpenSSL takes them from its callbacks.
+///
+/// BlazeSSL sets this for each connection. rustls asks while it handles a ClientHello, so the
+/// methods must not call rustls.
+pub trait ServerResumption: Debug + Send + Sync {
+    /// Asked once for each full handshake that is not resumed, before ServerHello. `true` means
+    /// that the session may not be resumed: no ticket is sent, and nothing is stored.
+    /// `forward_secure` is true for a TLS 1.2 key exchange with ephemeral keys.
+    fn not_resumable(&self, forward_secure: bool) -> bool;
+
+    /// The session ID of a TLS 1.2 session, which goes in ServerHello. It must be 1 to 32 bytes,
+    /// or the handshake fails. `None` means that no session ID is made, because a ticket is
+    /// expected.
+    fn session_id(&self) -> Result<Option<Vec<u8>>, Error>;
 }
 
 impl ServerConfig {
@@ -885,6 +905,22 @@ mod connection {
     }
 
     impl Acceptor {
+        /// Keep the events of the message callback, or stop keeping them. See
+        /// `CommonState::set_message_trace`.
+        pub fn set_message_trace(&mut self, on: bool) {
+            if let Some(conn) = &mut self.inner {
+                conn.set_message_trace(on);
+            }
+        }
+
+        /// Return the events of the message callback that were kept since the last call.
+        pub fn take_message_events(&mut self) -> alloc::vec::Vec<crate::msg_trace::MessageEvent> {
+            match &mut self.inner {
+                Some(conn) => conn.take_message_events(),
+                None => alloc::vec::Vec::new(),
+            }
+        }
+
         /// Read TLS content from `rd`.
         ///
         /// Returns an error if this `Acceptor` has already yielded an [`Accepted`]. For more details,
@@ -1067,6 +1103,11 @@ pub struct Accepted {
 }
 
 impl Accepted {
+    /// Return the events of the message callback that were kept since the last call.
+    pub fn take_message_events(&mut self) -> Vec<crate::msg_trace::MessageEvent> {
+        self.connection.take_message_events()
+    }
+
     /// Get the [`ClientHello`] for this connection.
     pub fn client_hello(&self) -> ClientHello<'_> {
         let payload = Self::client_hello_payload(&self.message);

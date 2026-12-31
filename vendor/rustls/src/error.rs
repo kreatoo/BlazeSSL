@@ -315,6 +315,8 @@ pub enum PeerMisbehaved {
     UnsolicitedEncryptedExtension,
     UnsolicitedSctList,
     UnsolicitedServerHelloExtension,
+    MaxFragmentLengthInvalid,
+    MaxFragmentLengthNotOffered,
     WrongGroupForKeyShare,
     UnsolicitedEchExtension,
 }

@@ -95,6 +95,10 @@ impl ExtensionProcessing {
         hello: &ClientHelloPayload,
         resumedata: Option<&persist::ServerSessionValue>,
     ) -> Result<(), Error> {
+        // The maximum fragment length. The server echoes the code that is in force.
+        self.extensions.max_fragment_length =
+            crate::max_fragment::server_accept(cx.common, hello.max_fragment_length, resumedata)?;
+
         // ALPN
         let our_protocols = &config.alpn_protocols;
         if let Some(their_protocols) = &hello.protocols {
@@ -783,6 +787,7 @@ impl State<ServerConnectionData> for ExpectClientHello {
     where
         Self: 'm,
     {
+        cx.common.trace_client_hello_read();
         let (client_hello, sig_schemes) =
             process_client_hello(&m, self.previous_hello.is_some(), cx)?;
         self.with_certified_key(sig_schemes, client_hello, &m, cx)
@@ -823,6 +828,8 @@ pub(super) fn process_client_hello<'m>(
 
     // No handshake messages should follow this one in this flight.
     cx.common.check_aligned_handshake()?;
+
+    crate::max_fragment::check_offer(cx.common, client_hello.max_fragment_length)?;
 
     // Extract and validate the SNI DNS name, if any, before giving it to
     // the cert resolver. In particular, if it is invalid then we should

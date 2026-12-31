@@ -139,6 +139,18 @@ mod server_hello {
                 debug!("Server may staple OCSP response");
             }
 
+            // The maximum fragment length. A session that is resumed keeps its own code.
+            let resumed = resuming_session
+                .as_ref()
+                .filter(|resuming| resuming.session_id == server_hello.session_id)
+                .and_then(|resuming| resuming.max_fragment_length());
+            crate::max_fragment::accept_echo(
+                cx.common,
+                config.max_fragment_length,
+                server_hello.max_fragment_length,
+                resumed,
+            )?;
+
             // See if we're successfully resuming.
             if let Some(resuming) = resuming_session {
                 if resuming.session_id == server_hello.session_id {
@@ -619,6 +631,7 @@ fn emit_finished(
 ) {
     let vh = transcript.current_hash();
     let verify_data = secrets.client_verify_data(&vh);
+    common.set_sent_finished(&verify_data);
     let verify_data_payload = Payload::new(verify_data);
 
     let f = Message {
@@ -1608,7 +1621,7 @@ impl ExpectFinished {
             return;
         };
 
-        let session_value = persist::Tls12ClientSessionValue::new(
+        let mut session_value = persist::Tls12ClientSessionValue::new(
             self.secrets.suite(),
             self.session_id,
             ticket,
@@ -1624,6 +1637,7 @@ impl ExpectFinished {
             self.using_ems,
         );
 
+        session_value.max_fragment_length = cx.common.max_fragment_length();
         self.config
             .resumption
             .store
@@ -1649,6 +1663,7 @@ impl State<ClientConnectionData> for ExpectFinished {
         // Work out what verify_data we expect.
         let vh = st.transcript.current_hash();
         let expect_verify_data = st.secrets.server_verify_data(&vh);
+        cx.common.set_received_finished(&expect_verify_data);
 
         // Constant-time verification of this is relatively unimportant: they only
         // get one chance.  But it can't hurt.

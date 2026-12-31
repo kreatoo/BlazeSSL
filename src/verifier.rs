@@ -106,6 +106,9 @@ impl Default for VerifyState {
 }
 
 /// How the application wants the peer's certificate checked.
+/// The error text for a signature algorithm that the peer did not offer, or that is refused.
+pub const UNOFFERED_SCHEME: &str = "peer used a signature algorithm we did not offer";
+
 pub struct VerifyPolicy {
     /// The connection, to give to callbacks.
     pub ssl: *mut SSL,
@@ -133,6 +136,13 @@ pub struct VerifyPolicy {
 
     /// Client authentication signature algorithms, sent in a CertificateRequest.
     pub client_sigalgs: Option<Vec<SignatureScheme>>,
+
+    /// Signature schemes that the security callback refused, which we neither use nor accept.
+    pub refused_schemes: Vec<SignatureScheme>,
+
+    /// Signature schemes that the security callback refused to offer or to use. A scheme that is
+    /// only refused for checking the peer's signature is still offered, as in OpenSSL.
+    pub refused_offers: Vec<SignatureScheme>,
 
     /// Maximum size of the peer's certificate chain in bytes.
     pub max_cert_list: core::ffi::c_long,
@@ -327,9 +337,7 @@ impl Verifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
         if !self.scheme_allowed(dss.scheme) {
-            return Err(Error::General(
-                "peer used a signature algorithm we did not offer".to_string(),
-            ));
+            return Err(Error::General(UNOFFERED_SCHEME.to_string()));
         }
         self.state.set_sig_scheme(dss.scheme);
         if is_rsa_pss_pss(dss.scheme) {
@@ -349,9 +357,7 @@ impl Verifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
         if !self.scheme_allowed(dss.scheme) {
-            return Err(Error::General(
-                "peer used a signature algorithm we did not offer".to_string(),
-            ));
+            return Err(Error::General(UNOFFERED_SCHEME.to_string()));
         }
         self.state.set_sig_scheme(dss.scheme);
         if is_rsa_pss_pss(dss.scheme) {
@@ -386,6 +392,11 @@ impl Verifier {
     }
 
     fn scheme_allowed(&self, scheme: SignatureScheme) -> bool {
+        // The security callback's refusals count in both cases, including the check of the peer's
+        // signature, which is why this list is the full one.
+        if self.policy.refused_schemes.contains(&scheme) {
+            return false;
+        }
         match &self.policy.sigalgs {
             Some(list) => list.contains(&scheme),
             None => self.supported_schemes().contains(&scheme),
@@ -398,6 +409,7 @@ impl Verifier {
             .signature_verification_algorithms
             .supported_schemes();
         schemes.extend([RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512]);
+        schemes.retain(|s| !self.policy.refused_offers.contains(s));
         schemes
     }
 

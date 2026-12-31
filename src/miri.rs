@@ -6,6 +6,18 @@
 use core::ptr;
 use std::ffi::{c_char, c_int, c_void, CStr};
 
+/// OpenSSL 3.5.0.
+#[no_mangle]
+pub extern "C" fn OpenSSL_version_num() -> std::ffi::c_ulong {
+    0x3050_0000
+}
+
+/// Writes nothing, and says that all was written.
+#[no_mangle]
+pub extern "C" fn BIO_write(_bio: *mut c_void, _data: *const c_void, len: c_int) -> c_int {
+    len
+}
+
 pub struct X509_STORE(());
 
 #[no_mangle]

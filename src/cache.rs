@@ -132,40 +132,48 @@ impl Default for SessionCaches {
 
 type Session = Arc<Shared<SslSession>>;
 
-/// The sessions of a cache, by the id they had when they were added, and in the order in which
+/// What OpenSSL keys a session by: its protocol version and its ID. `SSL_CTX_add_session` treats
+/// two sessions with the same key as one.
+type SessionKey = (c_int, Vec<u8>);
+
+fn session_key(sess: &SslSession) -> SessionKey {
+    (sess.extra.version, sess.get_id().to_vec())
+}
+
+/// The sessions of a cache, by the key they had when they were added, and in the order in which
 /// they make room for others.
 #[derive(Debug, Default)]
 struct Sessions {
-    map: BTreeMap<Vec<u8>, ((u64, u64), Session)>,
-    /// (creation time, sequence number) to id.
-    order: BTreeMap<(u64, u64), Vec<u8>>,
+    map: BTreeMap<SessionKey, ((u64, u64), Session)>,
+    /// (creation time, sequence number) to key.
+    order: BTreeMap<(u64, u64), SessionKey>,
     sequence: u64,
 }
 
 impl Sessions {
-    fn get(&self, id: &[u8]) -> Option<&Session> {
-        self.map.get(id).map(|(_, session)| session)
-    }
-
-    /// Put `session` in, and return the one that had its id.
-    fn insert(&mut self, id: Vec<u8>, session: Session) -> Option<Session> {
-        let old = self.remove(&id);
+    /// Put `session` in, and return the one that had its key.
+    fn insert(&mut self, key: SessionKey, session: Session) -> Option<Session> {
+        let old = self.remove(&key);
         self.sequence += 1;
-        let key = (session.get().creation_time.0, self.sequence);
-        self.order.insert(key, id.clone());
-        self.map.insert(id, (key, session));
+        let order = (session.get().creation_time.0, self.sequence);
+        self.order.insert(order, key.clone());
+        self.map.insert(key, (order, session));
         old
     }
 
-    fn remove(&mut self, id: &[u8]) -> Option<Session> {
-        let (key, session) = self.map.remove(id)?;
-        self.order.remove(&key);
+    fn get(&self, key: &SessionKey) -> Option<&Session> {
+        self.map.get(key).map(|(_, session)| session)
+    }
+
+    fn remove(&mut self, key: &SessionKey) -> Option<Session> {
+        let (order, session) = self.map.remove(key)?;
+        self.order.remove(&order);
         Some(session)
     }
 
     fn remove_oldest(&mut self) -> Option<Session> {
-        let (_, id) = self.order.pop_first()?;
-        self.map.remove(&id).map(|(_, session)| session)
+        let (_, key) = self.order.pop_first()?;
+        self.map.remove(&key).map(|(_, session)| session)
     }
 }
 
@@ -355,6 +363,8 @@ impl ServerSessionStorage {
         (matches && !expired && !not_resumable).then_some(sess)
     }
 
+    /// Store `new`, as `ssl_update_cache` does. A session with the same key is replaced, which
+    /// `SSL_CTX_add_session` does too.
     fn insert(&self, new: Arc<Shared<SslSession>>) -> bool {
         self.tick();
 
@@ -364,20 +374,17 @@ impl ServerSessionStorage {
             .map(|inner| inner.max_size)
             .unwrap_or_default();
 
-        let id = new.get().get_id().to_vec();
-
-        let (inserted, evicted) = match self.items.lock() {
+        let key = session_key(&new.get());
+        let (replaced, evicted) = match self.items.lock() {
             Ok(mut items) => {
-                let inserted = items.get(&id).is_none();
-                if inserted {
-                    items.insert(id, new);
-                }
-                (inserted, self.evict(&mut items, max_size))
+                let replaced = items.insert(key, new);
+                (replaced, self.evict(&mut items, max_size))
             }
             Err(_) => return false,
         };
+        drop(replaced);
         self.removed(evicted);
-        inserted
+        true
     }
 
     /// `SSL_CTX_add_session`. Returns false if this very session is in the cache already.
@@ -390,17 +397,16 @@ impl ServerSessionStorage {
             .map(|inner| inner.max_size)
             .unwrap_or_default();
 
-        let id = new.get().get_id().to_vec();
+        let key = session_key(&new.get());
 
         let (replaced, evicted) = match self.items.lock() {
             Ok(mut items) => {
-                if items.get(&id).is_some_and(|old| Arc::ptr_eq(old, &new)) {
+                if items.get(&key).is_some_and(|old| Arc::ptr_eq(old, &new)) {
                     return false;
                 }
-                let replaced = items.remove(&id);
                 // Make room first, so that the new session is not the one to go.
                 let evicted = self.evict(&mut items, max_size.saturating_sub(1));
-                items.insert(id, new);
+                let replaced = items.insert(key, new);
                 (replaced, evicted)
             }
             Err(_) => return false,
@@ -413,15 +419,17 @@ impl ServerSessionStorage {
     /// `SSL_CTX_remove_session`: forget the session with the id of `sess`, and tell the
     /// application, whether or not we had it. Returns whether we had it.
     pub fn remove(&self, sess: &Arc<Shared<SslSession>>) -> bool {
-        let id = sess.get().get_id().to_vec();
-        if id.is_empty() {
+        let key = session_key(&sess.get());
+        if key.1.is_empty() {
             return false;
         }
         let found = self
             .items
             .lock()
             .ok()
-            .and_then(|mut items| items.remove(&id));
+            .and_then(|mut items| items.remove(&key));
+        // As OpenSSL, the session given is not resumable after this, even if another one was removed.
+        sess.get_mut().extra.not_resumable = true;
         self.removed(vec![sess.clone()]);
         found.is_some()
     }
@@ -439,21 +447,23 @@ impl ServerSessionStorage {
         evicted
     }
 
-    fn take(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
+    /// Take out the session with `id` and `version`, as a TLS 1.3 resumption does.
+    fn take(&self, id: &[u8], version: c_int) -> Option<Arc<Shared<SslSession>>> {
         self.tick();
 
         if let Ok(mut items) = self.items.lock() {
-            items.remove(id)
+            items.remove(&(version, id.to_vec()))
         } else {
             None
         }
     }
 
-    pub fn find_by_id(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
+    /// The session with `id` and `version`, as `SSL_has_matching_session_id` looks for it.
+    pub fn find_by_id(&self, id: &[u8], version: c_int) -> Option<Arc<Shared<SslSession>>> {
         self.tick();
 
         if let Ok(items) = self.items.lock() {
-            items.get(id).cloned()
+            items.get(&(version, id.to_vec())).cloned()
         } else {
             None
         }
@@ -470,13 +480,13 @@ impl ServerSessionStorage {
     pub fn flush_expired(&self, at_time: TimeBase) {
         let mut removed = Vec::new();
         if let Ok(mut items) = self.items.lock() {
-            let expired: Vec<Vec<u8>> = items
+            let expired: Vec<SessionKey> = items
                 .map
                 .iter()
                 .filter(|(_, (_, session))| session.get().expired(at_time))
-                .map(|(id, _)| id.clone())
+                .map(|(key, _)| key.clone())
                 .collect();
-            removed.extend(expired.iter().filter_map(|id| items.remove(id)));
+            removed.extend(expired.iter().filter_map(|key| items.remove(key)));
         }
         self.removed(removed);
     }
@@ -576,9 +586,18 @@ struct ResumeState {
     /// Creation time and timeout of what is being resumed, which what replaces it keeps.
     renewal: Option<(TimeBase, u64)>,
     /// The ticket that is being resumed does not need to be replaced.
-    keep_ticket: bool,
+    decision: Option<bool>,
     /// The reason code of an error that must end the handshake.
     failure: Option<c_int>,
+    /// The application refused to resume this connection's session, so none is stored or sent.
+    refused: bool,
+    /// The session of the ticket that this connection resumed, which `SSL_get_session` gives.
+    resumed: Option<Session>,
+    /// The session that the last ticket of this connection was made from, with its application
+    /// data, as `SSL_get_session` gives it for a full handshake.
+    issued: Option<Session>,
+    /// The application ignored the ticket that the client offered. OpenSSL sends no new ticket then.
+    ignored: bool,
 }
 
 impl SingleServerCache {
@@ -639,10 +658,8 @@ impl SingleServerCache {
     }
 
     /// A ticket or session from `created` is about to be resumed.
-    pub(crate) fn renewing(&self, created: TimeBase, time_out: u64, keep_ticket: bool) {
-        let mut state = self.state();
-        state.renewal = Some((created, time_out));
-        state.keep_ticket = keep_ticket;
+    pub(crate) fn renewing(&self, created: TimeBase, time_out: u64) {
+        self.state().renewal = Some((created, time_out));
     }
 
     pub(crate) fn renewal(&self) -> Option<(TimeBase, u64)> {
@@ -650,14 +667,80 @@ impl SingleServerCache {
     }
 
     pub(crate) fn keeps_ticket(&self) -> bool {
-        self.state().keep_ticket
+        self.state().decision == Some(false)
     }
 
     /// The handshake is a full one, whatever was looked at before.
     pub(crate) fn not_resumed(&self) {
         let mut state = self.state();
         state.renewal = None;
-        state.keep_ticket = false;
+        state.resumed = None;
+    }
+
+    /// The handshake that rustls runs for this connection is a full one, and nothing from the
+    /// ticket that the ticketer accepted applies to it.
+    pub(crate) fn full_handshake(&self) {
+        let mut state = self.state();
+        state.renewal = None;
+        state.resumed = None;
+    }
+
+    /// The application said that the session may not be resumed: nothing is stored or sent for it.
+    pub(crate) fn refuse_resumption(&self) {
+        self.state().refused = true;
+    }
+
+    pub(crate) fn is_refused(&self) -> bool {
+        self.state().refused
+    }
+
+    /// Whether no ticket is sent for this connection: the session is refused, or the application
+    /// ignored the ticket that the client offered.
+    pub(crate) fn declines_tickets(&self) -> bool {
+        let state = self.state();
+        state.refused || state.ignored
+    }
+
+    /// What the ticket that the client offered decides, as OpenSSL's `ticket_expected`.
+    pub(crate) fn expect_ticket(&self, expected: bool) {
+        self.state().decision = Some(expected);
+    }
+
+    pub(crate) fn ticket_expected(&self) -> bool {
+        self.state().decision == Some(true)
+    }
+
+    /// The application ignored the ticket that the client offered. OpenSSL then expects none, and
+    /// sends none.
+    pub(crate) fn ignore_ticket(&self) {
+        let mut state = self.state();
+        state.ignored = true;
+        state.decision = Some(false);
+    }
+
+    /// Whether the server's cache has a session with `id` and `version`, as
+    /// `SSL_has_matching_session_id` says.
+    pub(crate) fn matches_id(&self, id: &[u8], version: c_int) -> bool {
+        self.parent.find_by_id(id, version).is_some()
+    }
+
+    /// The session that a ticket of this connection was made from.
+    pub(crate) fn issued(&self, session: Session) {
+        self.state().issued = Some(session);
+    }
+
+    /// The session of a ticket that this connection resumed.
+    pub(crate) fn accept_resumed(&self, session: Session) {
+        self.state().resumed = Some(session);
+    }
+
+    /// The application data of the ticket that this connection resumed, which a new ticket keeps
+    /// unless the callback changes it.
+    pub(crate) fn resumed_appdata(&self) -> Option<Vec<u8>> {
+        self.state()
+            .resumed
+            .as_ref()
+            .and_then(|sess| sess.get().extra.ticket_appdata.clone())
     }
 
     pub(crate) fn ticket_issued(&self) {
@@ -688,6 +771,8 @@ impl SingleServerCache {
             .stored
             .clone()
             .or_else(|| state.looked_up.clone().filter(|_| resumed))
+            .or_else(|| state.resumed.clone().filter(|_| resumed))
+            .or_else(|| state.issued.clone().filter(|_| !resumed))
     }
 
     fn keep(&self, sess: Session) -> bool {
@@ -728,7 +813,7 @@ impl SingleServerCache {
             let inner = sess.get();
             (inner.value.clone(), inner.creation_time, inner.time_out)
         };
-        self.renewing(created, time_out, false);
+        self.renewing(created, time_out);
         self.state().looked_up = Some(sess);
         Some(value)
     }
@@ -736,7 +821,7 @@ impl SingleServerCache {
 
 impl StoresServerSessions for SingleServerCache {
     fn put(&self, id: Vec<u8>, value: Vec<u8>) -> bool {
-        if !self.is_enabled() || !self.may_resume() || self.lacks_context() {
+        if !self.is_enabled() || !self.may_resume() || self.lacks_context() || self.is_refused() {
             return false;
         }
 
@@ -764,7 +849,11 @@ impl StoresServerSessions for SingleServerCache {
         }
 
         if self.parent.mode() & CACHE_MODE_NO_INTERNAL_LOOKUP == 0 {
-            if let Some(value) = self.parent.find_by_id(id).and_then(|s| self.offer(s)) {
+            if let Some(value) = self
+                .parent
+                .find_by_id(id, session::TLS1_2)
+                .and_then(|s| self.offer(s))
+            {
                 return Some(value);
             }
         }
@@ -783,7 +872,7 @@ impl StoresServerSessions for SingleServerCache {
         }
 
         if self.parent.mode() & CACHE_MODE_NO_INTERNAL_LOOKUP == 0 {
-            if let Some(sess) = self.parent.take(id) {
+            if let Some(sess) = self.parent.take(id, session::TLS1_3) {
                 if let Some(value) = self.offer(sess.clone()) {
                     // inform external cache that this session is being consumed
                     self.parent.invoke_remove_callback(sess);
@@ -885,11 +974,11 @@ mod tests {
         // expires items 1, 2
         cache.flush_expired(TimeBase(10 + 3));
 
-        assert!(cache.find_by_id(&[1]).is_none());
-        assert!(cache.find_by_id(&[2]).is_none());
-        assert!(cache.find_by_id(&[3]).is_some());
-        assert!(cache.find_by_id(&[4]).is_some());
-        assert!(cache.find_by_id(&[5]).is_some());
+        assert!(cache.find_by_id(&[1], 0).is_none());
+        assert!(cache.find_by_id(&[2], 0).is_none());
+        assert!(cache.find_by_id(&[3], 0).is_some());
+        assert!(cache.find_by_id(&[4], 0).is_some());
+        assert!(cache.find_by_id(&[5], 0).is_some());
     }
 
     #[test]
@@ -909,11 +998,11 @@ mod tests {
             ));
         }
 
-        assert!(cache.find_by_id(&[1]).is_none());
-        assert!(cache.find_by_id(&[2]).is_some());
-        assert!(cache.find_by_id(&[3]).is_some());
-        assert!(cache.find_by_id(&[4]).is_some());
-        assert!(cache.find_by_id(&[5]).is_some());
+        assert!(cache.find_by_id(&[1], 0).is_none());
+        assert!(cache.find_by_id(&[2], 0).is_some());
+        assert!(cache.find_by_id(&[3], 0).is_some());
+        assert!(cache.find_by_id(&[4], 0).is_some());
+        assert!(cache.find_by_id(&[5], 0).is_some());
     }
 
     #[test]
@@ -933,22 +1022,22 @@ mod tests {
             ));
         }
 
-        assert!(cache.find_by_id(&[1]).is_some());
-        assert!(cache.find_by_id(&[2]).is_some());
-        assert!(cache.find_by_id(&[3]).is_some());
-        assert!(cache.find_by_id(&[4]).is_some());
-        assert!(cache.find_by_id(&[5]).is_some());
+        assert!(cache.find_by_id(&[1], 0).is_some());
+        assert!(cache.find_by_id(&[2], 0).is_some());
+        assert!(cache.find_by_id(&[3], 0).is_some());
+        assert!(cache.find_by_id(&[4], 0).is_some());
+        assert!(cache.find_by_id(&[5], 0).is_some());
 
         cache.set_size(4);
         assert!(cache
             .insert(Shared::new(SslSession::new(vec![6], vec![], vec![], TimeBase(6), 10)).into()));
 
-        assert!(cache.find_by_id(&[1]).is_none());
-        assert!(cache.find_by_id(&[2]).is_none());
-        assert!(cache.find_by_id(&[3]).is_some());
-        assert!(cache.find_by_id(&[4]).is_some());
-        assert!(cache.find_by_id(&[5]).is_some());
-        assert!(cache.find_by_id(&[6]).is_some());
+        assert!(cache.find_by_id(&[1], 0).is_none());
+        assert!(cache.find_by_id(&[2], 0).is_none());
+        assert!(cache.find_by_id(&[3], 0).is_some());
+        assert!(cache.find_by_id(&[4], 0).is_some());
+        assert!(cache.find_by_id(&[5], 0).is_some());
+        assert!(cache.find_by_id(&[6], 0).is_some());
     }
 
     fn connection(caches: &SessionCaches) -> Arc<SingleServerCache> {
@@ -959,7 +1048,10 @@ mod tests {
     #[cfg(not(miri))]
     fn a_session_that_was_only_looked_at_is_not_the_connections() {
         let caches = SessionCaches::with_size(5);
-        assert!(connection(&caches).put(vec![1], vec![]));
+        // Lookups are for TLS 1.2 sessions, whose value starts with that version.
+        let first = connection(&caches);
+        assert!(first.put(vec![1], vec![0, 3, 3]));
+        first.commit();
 
         // rustls looks a session up, and then makes a full handshake after all.
         let second = connection(&caches);
@@ -968,7 +1060,8 @@ mod tests {
         assert!(second.session(false).is_none());
         assert_eq!(second.session(true).unwrap().get().id, [1]);
 
-        assert!(second.put(vec![2], vec![]));
+        assert!(second.put(vec![2], vec![0, 3, 3]));
+        second.commit();
         assert_eq!(second.session(false).unwrap().get().id, [2]);
     }
 
@@ -999,11 +1092,11 @@ mod tests {
         ));
 
         assert!(cache
-            .find_by_id(&[1])
+            .find_by_id(&[1], 0)
             .and_then(|sess| cache.filter_session(sess, b"hello"))
             .is_some());
         assert!(cache
-            .find_by_id(&[2])
+            .find_by_id(&[2], 0)
             .and_then(|sess| cache.filter_session(sess, b"hello"))
             .is_none());
     }

@@ -27,6 +27,15 @@
   `SSL_KEY_UPDATE_NOT_REQUESTED`, and `key_update_answer_pending`, which says whether a `KeyUpdate` that answers the peer
   is still to be written. `refresh_traffic_keys` does what it did.
 
+- `src/server/server_conn.rs`, `src/server/builder.rs`, `src/lib.rs`, `src/msgs/handshake.rs`, `src/server/tls12.rs`,
+  `src/server/tls13.rs`: the `ServerResumption` trait, and `ServerConfig::resumption`, which is `None` by default, so
+  nothing changes unless it is set. Its `not_resumable` method is asked for each full TLS 1.2 or TLS 1.3 handshake before
+  ServerHello, before the session ID is chosen, as OpenSSL's `not_resumable_session_cb` is. A `true` answer sends no ticket and no session ID
+  acknowledgement, and the TLS 1.3 server sends no tickets. Its `session_id` method chooses the session ID of a TLS 1.2
+  session, which must be 1 to 32 bytes (`SessionId::from_bytes`), or says that none is made, because a ticket is expected.
+  A resumed TLS 1.3 connection sends at most one new ticket, as OpenSSL does. `tls12.rs` also shows an empty ticket
+  extension to the ticketer, as OpenSSL shows `SSL_TICKET_EMPTY`; the answer is not used.
+
 - `src/psk.rs` (new), `src/lib.rs`, `src/common_state.rs`, `src/tls13/key_schedule.rs`, `src/client/{builder,client_conn,hs,tls13}.rs`,
   `src/server/{builder,server_conn,hs,tls13}.rs`: external pre-shared keys for TLS 1.3, as in RFC 8446 section 4.2.11, with
   `psk_dhe_ke` only and no early data. `ClientConfig::external_psk` and `ServerConfig::external_psk` are `None` by default,
@@ -49,6 +58,42 @@
   parameters. The certificate path refuses a PSK suite, and the PSK path creates the `ServerCertVerified` and
   `HandshakeSignatureValid` assertions only after it has checked that the suite is a PSK suite that was offered.
   `ServerKeyExchange::dss` is `None` for PSK suites.
+
+- `src/msg_trace.rs` (new), `src/common_state.rs`, `src/conn.rs`, `src/record_layer.rs`, `src/server/hs.rs`,
+  `src/server/server_conn.rs`, `src/lib.rs`: the events of OpenSSL's message callback. Record headers, the content type that
+  a TLS 1.3 record hides, handshake messages, change_cipher_spec and alerts are kept while `CommonState::set_message_trace`
+  is on, and `take_message_events` returns them. Application data is not kept. The records that were queued before tracing
+  started, such as a client's ClientHello, are noted when it starts. `CommonState::set_message_trace_version` gives the
+  version before negotiation. `Acceptor` and `Accepted` have the same two functions for the ClientHello. Nothing is kept,
+  and nothing is copied, unless tracing is on.
+- `src/common_state.rs`, `send_flight`: with a message callback, a flight is sent message by message, each with its own
+  records, as OpenSSL writes them. Without one, the flight is one message, as before.
+- `src/client/tls13.rs`, `src/common_state.rs`: with a message callback, the TLS 1.3 middlebox compatibility
+  change_cipher_spec of a client that does not send early data is sent with the client's next message, not right after
+  the ServerHello. This is `pending_middlebox_ccs`. Without one, it is sent as before.
+- `src/common_state.rs`, `src/msg_trace.rs`, `src/record_layer.rs`: `CommonState::set_openssl_before_3_5`. For OpenSSL 3.0
+  to 3.4, a TLS 1.3 middlebox change_cipher_spec that is read is not reported to the message callback, and the padding
+  callback applies to every record while it is set. Nothing changes unless it is called.
+- `src/record_layer.rs`, `src/common_state.rs`: `CommonState::set_record_padding_callback`, a callback that gives the padding
+  of each TLS 1.3 record, for `SSL_set_record_padding_callback`. It replaces the block padding, as OpenSSL does, and it is
+  called only from the encryption of a record. It applies to the keys that are installed while it is set. The estimate of a
+  record's length, which the unbuffered API uses, gives the most padding that the callback can ask for, and calls nothing.
+  Nothing changes unless a callback is set.
+- `src/common_state.rs`, `src/client/tls12.rs`, `src/client/tls13.rs`, `src/server/tls12.rs`, `src/server/tls13.rs`: keep the
+  `verify_data` of our last `Finished` and of the peer's in `CommonState`, and read them with `sent_finished()` and
+  `received_finished()`, for `SSL_get_finished` and `SSL_get_peer_finished`. Nothing else reads them.
+
+- `src/max_fragment.rs` (new), `src/lib.rs`, `src/common_state.rs`, `src/record_layer.rs`, `src/error.rs`,
+  `src/conn/kernel.rs`, `src/msgs/handshake.rs`, `src/msgs/persist.rs`, `src/client/{builder,client_conn,hs,tls12,tls13}.rs`,
+  `src/server/{hs,tls12,tls13}.rs`: the maximum fragment length extension of RFC 6066, for `SSL_set_tlsext_max_fragment_length`.
+  The client offers `ClientConfig::max_fragment_length`, which is `None` by default. The server echoes the code in
+  `ServerHello` (TLS 1.2) and in `EncryptedExtensions` (TLS 1.3). The client refuses an echo that it did not offer. A
+  code in force sets the largest fragment that we send, and the largest content that we accept (`record_overflow`
+  otherwise). A resumed session keeps its code: `ServerSessionValue` has it as its last byte, and the client's session
+  values have a field for it. Nothing changes unless a code is set.
+
+- `src/common_state.rs`: `take_fatal_alert`, which gives the last fatal alert that was queued, so that the application
+  can be told about it once it is written, for `SSL_CTX_set_info_callback`. Nothing else reads it.
 
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.

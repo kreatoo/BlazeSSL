@@ -202,59 +202,55 @@ entry! {
 
 entry! {
     pub fn _SSL_get1_supported_ciphers(ssl: *mut SSL) -> *mut stack_st_SSL_CIPHER {
-        let Some(ssl) = clone_arc(ssl) else {
+        let Some(object) = clone_arc(ssl) else {
             return ptr::null_mut();
         };
-        let ssl = ssl.get();
-        let ciphers: Vec<&'static SSL_CIPHER> = match &ssl.cipher_override {
-            Some(ciphers) => ciphers
-                .tls13
-                .iter()
-                .chain(ciphers.tls12.iter())
-                .copied()
-                .collect(),
-            None => {
-                let ctx = ssl.ctx.get();
-                ctx.ciphers
+        // The candidates are chosen with the borrow, then the callback is asked without it.
+        let candidates: Vec<&'static SSL_CIPHER> = {
+            let ssl = object.get();
+            let ciphers: Vec<&'static SSL_CIPHER> = match &ssl.cipher_override {
+                Some(ciphers) => ciphers
                     .tls13
                     .iter()
-                    .chain(ctx.ciphers.tls12.iter())
+                    .chain(ciphers.tls12.iter())
                     .copied()
-                    .collect()
-            }
-        };
-        let negotiated = ssl.get_negotiated_cipher_suite_id();
-        let min_ver = ssl.versions.min.map(u16::from).unwrap_or(0);
-        let max_ver = ssl.versions.max.map(u16::from).unwrap_or(0xffff);
-        let level = ssl.security_level.clamp(0, 5) as usize;
-        const MINBITS: [i32; 6] = [0, 80, 112, 128, 192, 256];
-        let minbits = MINBITS[level];
-        let negotiated_tls13 = negotiated.map(|id| (u16::from(id) >> 8) == 0x13);
-        // As in OpenSSL, a PSK suite is disabled for a client without a client callback.
-        let psk_client = ssl.psk_client.client.is_some();
-        let mut out: Option<CipherStack> = None;
-        for cipher in ciphers {
-            if cipher.is_scsv() || (cipher.is_psk() && !psk_client) {
-                continue;
-            }
-            let version_ok = match negotiated_tls13 {
-                Some(is_tls13) => cipher.is_tls13() == is_tls13,
+                    .collect(),
                 None => {
-                    let ver = if cipher.is_tls13() { 0x0304u16 } else { 0x0303 };
-                    min_ver <= ver && ver <= max_ver
+                    let ctx = ssl.ctx.get();
+                    ctx.ciphers
+                        .tls13
+                        .iter()
+                        .chain(ctx.ciphers.tls12.iter())
+                        .copied()
+                        .collect()
                 }
             };
-            if !version_ok {
-                continue;
-            }
-            if (cipher.bits as i32) < minbits {
-                continue;
-            }
-            out.get_or_insert_with(CipherStack::new).push(cipher);
-        }
-        match out {
-            Some(out) => out.into_raw(),
-            None => ptr::null_mut(),
+            let negotiated = ssl.get_negotiated_cipher_suite_id();
+            let min_ver = ssl.versions.min.map(u16::from).unwrap_or(0);
+            let max_ver = ssl.versions.max.map(u16::from).unwrap_or(0xffff);
+            let negotiated_tls13 = negotiated.map(|id| (u16::from(id) >> 8) == 0x13);
+            // As in OpenSSL, a PSK suite is disabled for a client without a client callback.
+            let psk_client = ssl.psk_client.client.is_some();
+            ciphers
+                .into_iter()
+                .filter(|cipher| {
+                    if cipher.is_scsv() || (cipher.is_psk() && !psk_client) {
+                        return false;
+                    }
+                    match negotiated_tls13 {
+                        Some(is_tls13) => cipher.is_tls13() == is_tls13,
+                        None => {
+                            let ver = if cipher.is_tls13() { 0x0304u16 } else { 0x0303 };
+                            min_ver <= ver && ver <= max_ver
+                        }
+                    }
+                })
+                .collect()
+        };
+        let allowed = security::supported_ciphers(&object, candidates);
+        match allowed.is_empty() {
+            true => ptr::null_mut(),
+            false => CipherStack::from_ciphers(&allowed).into_raw(),
         }
     }
 }

@@ -9,6 +9,10 @@ fn main() {
 
     println!("cargo:rustc-check-cfg=cfg(ossl_abi, values(\"3\", \"4\"))");
     println!("cargo:rustc-cfg=ossl_abi=\"{abi}\"");
+    println!("cargo:rustc-check-cfg=cfg(blazessl_openssl_before_3_5)");
+    if openssl_before_3_5() {
+        println!("cargo:rustc-cfg=blazessl_openssl_before_3_5");
+    }
     println!("cargo:rerun-if-env-changed=BLAZESSL_ABI");
     println!("cargo:rerun-if-env-changed=DEP_OPENSSL_VERSION_NUMBER");
     println!("cargo:rerun-if-changed=build.rs");
@@ -91,6 +95,17 @@ fn write_reasons(path: &Path) {
 }
 
 /// Pick the ABI from the OpenSSL headers openssl-sys found, with an optional
+/// Whether the OpenSSL headers are 3.0 to 3.4. The message callback and the record padding callback
+/// differ before OpenSSL 3.5. `src/msg_callback.rs` says how, and it was compared with 3.0.
+fn openssl_before_3_5() -> bool {
+    let raw = env::var("DEP_OPENSSL_VERSION_NUMBER").unwrap_or_default();
+    let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    match u64::from_str_radix(hex, 16) {
+        Ok(version) => version >> 28 == 3 && (version >> 20) & 0xff < 5,
+        Err(_) => false,
+    }
+}
+
 /// BLAZESSL_ABI cross-check.
 fn detect_abi() -> u8 {
     let raw = env::var("DEP_OPENSSL_VERSION_NUMBER").expect(

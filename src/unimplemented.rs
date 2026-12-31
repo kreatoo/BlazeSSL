@@ -60,31 +60,9 @@ fn refuse_ssl(ssl: *mut c_void, name: &'static str, in_use: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::{_SSL_CTX_free, _SSL_CTX_new, _SSL_free, _SSL_new, _TLS_method};
 
     fn callback() -> *mut c_void {
         ptr::NonNull::dangling().as_ptr()
-    }
-
-    fn refuses(ssl: *mut SSL) -> bool {
-        clone_arc(ssl)
-            .unwrap()
-            .get()
-            .refused_settings
-            .check()
-            .is_err()
-    }
-
-    #[test]
-    #[cfg(not(miri))]
-    fn only_lookups_leave_no_error() {
-        use openssl_sys::{ERR_clear_error, ERR_get_error};
-        unsafe { ERR_clear_error() };
-        unsupported("SSL_get0_something");
-        unsupported("SSL_ct_is_enabled");
-        assert_eq!(unsafe { ERR_get_error() }, 0);
-        unsupported("SSL_do_something");
-        assert_ne!(unsafe { ERR_get_error() }, 0);
     }
 
     #[test]
@@ -110,36 +88,5 @@ mod tests {
     #[test]
     fn null_outputs_are_ignored() {
         _SSL_get0_client_cert_type(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-    }
-
-    #[test]
-    fn a_setting_on_the_context_stops_later_connections() {
-        let ctx = _SSL_CTX_new(_TLS_method());
-        let before = _SSL_new(ctx);
-        _SSL_CTX_set_security_callback(ctx.cast(), callback());
-        let after = _SSL_new(ctx);
-        assert!(!refuses(before));
-        assert!(refuses(after));
-        _SSL_free(before);
-        _SSL_free(after);
-        _SSL_CTX_free(ctx);
-    }
-
-    #[test]
-    fn removing_the_setting_allows_connections_again() {
-        let ctx = _SSL_CTX_new(_TLS_method());
-        let ssl = _SSL_new(ctx);
-        _SSL_set_security_callback(ssl.cast(), callback());
-        assert!(refuses(ssl));
-        _SSL_set_security_callback(ssl.cast(), ptr::null_mut());
-        assert!(!refuses(ssl));
-        _SSL_free(ssl);
-        _SSL_CTX_free(ctx);
-    }
-
-    #[test]
-    fn settings_on_a_null_object_are_ignored() {
-        _SSL_CTX_set_security_callback(ptr::null_mut(), callback());
-        _SSL_set_security_callback(ptr::null_mut(), callback());
     }
 }

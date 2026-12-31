@@ -78,6 +78,8 @@ pub struct Tls13ClientSessionValue {
     max_early_data_size: u32,
     pub(crate) common: ClientSessionCommon,
     quic_params: PayloadU16,
+    /// The maximum fragment length code of the connection that made the session.
+    pub(crate) max_fragment_length: Option<u8>,
 }
 
 impl Tls13ClientSessionValue {
@@ -107,7 +109,13 @@ impl Tls13ClientSessionValue {
                 client_creds,
             ),
             quic_params: PayloadU16::new(Vec::new()),
+            max_fragment_length: None,
         }
+    }
+
+    /// The maximum fragment length code of the connection that made the session, if it had one.
+    pub fn max_fragment_length(&self) -> Option<u8> {
+        self.max_fragment_length
     }
 
     pub fn max_early_data_size(&self) -> u32 {
@@ -155,6 +163,7 @@ impl fmt::Debug for Tls13ClientSessionValue {
             max_early_data_size,
             common,
             quic_params,
+            max_fragment_length: _,
         } = self;
 
         f.debug_struct("Tls13ClientSessionValue")
@@ -178,6 +187,9 @@ pub struct Tls12ClientSessionValue {
     #[doc(hidden)]
     #[cfg(feature = "tls12")]
     pub(crate) common: ClientSessionCommon,
+    /// The maximum fragment length code of the connection that made the session, if it had one.
+    #[cfg(feature = "tls12")]
+    pub(crate) max_fragment_length: Option<u8>,
 }
 
 #[cfg(feature = "tls12")]
@@ -198,6 +210,7 @@ impl Tls12ClientSessionValue {
             suite,
             session_id,
             extended_ms,
+            max_fragment_length: None,
             common: ClientSessionCommon::new(
                 ticket,
                 master_secret,
@@ -216,6 +229,11 @@ impl Tls12ClientSessionValue {
 
     pub(crate) fn extended_ms(&self) -> bool {
         self.extended_ms
+    }
+
+    /// The maximum fragment length code of the connection that made the session, if it had one.
+    pub fn max_fragment_length(&self) -> Option<u8> {
+        self.max_fragment_length
     }
 
     pub(crate) fn suite(&self) -> &'static Tls12CipherSuite {
@@ -351,6 +369,8 @@ pub struct ServerSessionValue {
     pub(crate) application_data: PayloadU16,
     pub creation_time_sec: u64,
     pub(crate) age_obfuscation_offset: u32,
+    /// The maximum fragment length code that the session was made with.
+    pub(crate) max_fragment_length: Option<u8>,
     freshness: Option<bool>,
 }
 
@@ -367,6 +387,7 @@ impl fmt::Debug for ServerSessionValue {
             application_data,
             creation_time_sec,
             age_obfuscation_offset,
+            max_fragment_length: _,
             freshness,
         } = self;
         f.debug_struct("ServerSessionValue")
@@ -413,6 +434,10 @@ impl Codec<'_> for ServerSessionValue {
         self.creation_time_sec.encode(bytes);
         self.age_obfuscation_offset
             .encode(bytes);
+        // 0 means no code, which is never a valid code.
+        self.max_fragment_length
+            .unwrap_or(0)
+            .encode(bytes);
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
@@ -448,6 +473,8 @@ impl Codec<'_> for ServerSessionValue {
         let application_data = PayloadU16::read(r)?;
         let creation_time_sec = u64::read(r)?;
         let age_obfuscation_offset = u32::read(r)?;
+        let code = u8::read(r)?;
+        let max_fragment_length = crate::max_fragment::length_of(code).map(|_| code);
 
         Ok(Self {
             sni,
@@ -460,6 +487,7 @@ impl Codec<'_> for ServerSessionValue {
             application_data,
             creation_time_sec,
             age_obfuscation_offset,
+            max_fragment_length,
             freshness: None,
         })
     }
@@ -488,8 +516,14 @@ impl ServerSessionValue {
             application_data: PayloadU16::new(application_data),
             creation_time_sec: creation_time.as_secs(),
             age_obfuscation_offset,
+            max_fragment_length: None,
             freshness: None,
         }
+    }
+
+    /// The maximum fragment length code that the session was made with, if any.
+    pub(crate) fn max_fragment_length(&self) -> Option<u8> {
+        self.max_fragment_length
     }
 
     #[cfg(feature = "tls12")]

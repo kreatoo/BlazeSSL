@@ -22,7 +22,9 @@ use openssl_sys::{
 };
 use rustls::quic::Space;
 use rustls::server::AcceptedAlert;
-use rustls::{AlertDescription, Connection, HandshakeKind, ProtocolVersion, ServerConfig};
+use rustls::{
+    AlertDescription, Connection, HandshakeKind, MessageEvent, ProtocolVersion, ServerConfig,
+};
 
 use crate::bio::{self, Bio, Retry, BIO};
 use crate::cache::SingleServerCache;
@@ -30,6 +32,7 @@ use crate::callbacks::{Info, Refusal, SslCallbackContext};
 use crate::client_session;
 use crate::ctrl_support;
 use crate::error::{self, Error};
+use crate::msg_callback::{PaddingHook, OPENSSL_BEFORE_3_5};
 use crate::not_thread_safe::NotThreadSafe;
 use crate::quic::{self, Event, Quic, Transport};
 use crate::{
@@ -52,11 +55,53 @@ pub const SSL_KEY_UPDATE_REQUESTED: c_int = 1;
 pub struct Randoms {
     pub client: [u8; 32],
     pub server: [u8; 32],
+    /// The `verify_data` of our last `Finished`, and of the peer's. They are kept with the randoms
+    /// for the same reason.
+    pub sent_finished: FinishedData,
+    pub received_finished: FinishedData,
+}
+
+/// The longest `verify_data`, which is `EVP_MAX_MD_SIZE`. A `Finished` message has 12 bytes in
+/// TLS 1.2, and the hash length in TLS 1.3.
+const MAX_FINISHED: usize = 64;
+
+/// The `verify_data` of a `Finished` message, as `SSL_get_finished` gives it. It is empty until
+/// the message is made or checked.
+#[derive(Clone, Copy, Debug)]
+pub struct FinishedData {
+    len: usize,
+    bytes: [u8; MAX_FINISHED],
+}
+
+impl Default for FinishedData {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; MAX_FINISHED],
+        }
+    }
+}
+
+impl FinishedData {
+    /// A copy of `data`. Nothing longer than `MAX_FINISHED` comes from rustls, so such data is
+    /// left out.
+    pub fn from_slice(data: &[u8]) -> Self {
+        let mut out = Self::default();
+        if data.len() <= MAX_FINISHED {
+            out.len = data.len();
+            out.bytes[..data.len()].copy_from_slice(data);
+        }
+        out
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 /// What rustls has for a connection, if it has one: its randoms, and whether it has a `KeyUpdate`
 /// that answers the peer and is not written yet.
-fn snapshot_of(conn: &ConnState) -> Option<(Randoms, bool)> {
+fn snapshot_of(conn: &ConnState) -> Option<(Randoms, bool, Option<rustls::CipherSuite>)> {
     let (ConnState::Client(Transport::Tls(tls)) | ConnState::Server(Transport::Tls(tls), _)) = conn
     else {
         return None;
@@ -64,8 +109,11 @@ fn snapshot_of(conn: &ConnState) -> Option<(Randoms, bool)> {
     let randoms = Randoms {
         client: tls.client_random(),
         server: tls.server_random(),
+        sent_finished: FinishedData::from_slice(tls.sent_finished()),
+        received_finished: FinishedData::from_slice(tls.received_finished()),
     };
-    Some((randoms, tls.key_update_answer_pending()))
+    let suite = tls.negotiated_cipher_suite().map(|suite| suite.suite());
+    Some((randoms, tls.key_update_answer_pending(), suite))
 }
 
 /// The most application data that fits in a record.
@@ -184,6 +232,9 @@ impl Stop {
     }
 }
 
+/// `SSL3_RT_HEADER`, the content type that the message callback uses for a record header.
+const SSL3_RT_HEADER: u16 = 256;
+
 /// The connection and `BIO` of an `SSL`, taken out to be used.
 ///
 /// Dropping this puts them back.
@@ -192,6 +243,8 @@ struct Io<'a> {
     conn: ConnState,
     bio: Option<Bio>,
     _callbacks: SslCallbackContext,
+    /// The message callback's events for alerts that were sent without a rustls connection.
+    early_events: Vec<MessageEvent>,
 }
 
 impl<'a> Io<'a> {
@@ -204,12 +257,48 @@ impl<'a> Io<'a> {
         }
 
         inner.busy_bio = (inner.get_rbio(), inner.get_wbio());
-        Ok(Self {
+        let tracing = inner.msg_callback.is_some();
+        let padding = inner
+            .record_padding_cb
+            .map(|callback| PaddingHook::new(inner.pointer, callback, inner.record_padding_arg));
+        let mut io = Self {
             ssl,
             conn: mem::replace(&mut inner.conn, ConnState::Busy),
             bio: inner.bio.take(),
             _callbacks: SslCallbackContext::new(inner.pointer),
-        })
+            early_events: Vec::new(),
+        };
+        io.install_callbacks(tracing, padding);
+        Ok(io)
+    }
+
+    /// Set what rustls calls while it runs: the message callback, which keeps its events, and the
+    /// record padding callback.
+    fn install_callbacks(&mut self, tracing: bool, padding: Option<PaddingHook>) {
+        match &mut self.conn {
+            ConnState::Client(Transport::Tls(conn))
+            | ConnState::Server(Transport::Tls(conn), _) => {
+                conn.set_message_trace(tracing);
+                conn.set_openssl_before_3_5(OPENSSL_BEFORE_3_5);
+                conn.set_record_padding_callback(padding.map(PaddingHook::into_callback));
+            }
+            ConnState::Accepting(acceptor) => acceptor.set_message_trace(tracing),
+            _ => {}
+        }
+    }
+
+    /// Take the events of the message callback: those of the connection, then those of the alerts
+    /// that were sent without one.
+    fn take_message_events(&mut self) -> Vec<MessageEvent> {
+        let mut events = match &mut self.conn {
+            ConnState::Client(Transport::Tls(conn))
+            | ConnState::Server(Transport::Tls(conn), _) => conn.take_message_events(),
+            ConnState::Accepting(acceptor) => acceptor.take_message_events(),
+            ConnState::Accepted(accepted) => accepted.take_message_events(),
+            _ => Vec::new(),
+        };
+        events.append(&mut self.early_events);
+        events
     }
 
     /// Queue the `KeyUpdate` that `SSL_key_update` asked for, and return whether there was one.
@@ -255,10 +344,11 @@ impl<'a> Io<'a> {
 
     fn tell_application(&self, info: Info) {
         // The application may ask for these in its callback.
-        if let Some((randoms, answer)) = snapshot_of(&self.conn) {
+        if let Some((randoms, answer, suite)) = snapshot_of(&self.conn) {
             let mut ssl = self.ssl.get_mut();
             ssl.randoms = randoms;
             ssl.peer_key_update = answer;
+            ssl.suite_snapshot = suite;
         }
         let callback = {
             let ssl = self.ssl.get();
@@ -316,11 +406,33 @@ impl<'a> Io<'a> {
 
         let processed = conn.process_new_packets();
         let kind = conn.handshake_kind();
+        // The client's check of the suite that the server chose, as OpenSSL does it.
+        let chosen = conn
+            .negotiated_cipher_suite()
+            .map(|suite| u16::from(suite.suite()));
+        if !self.ssl.get().is_server()
+            && chosen.is_some_and(|id| self.ssl.get().cipher_check_refused(id))
+        {
+            // OpenSSL's client sends an illegal parameter alert, and sends nothing else.
+            self.send_early_alert(&plain_alert(AlertDescription::IllegalParameter));
+            return Err(Stop::broken(Error::ssl(error::WRONG_CIPHER_RETURNED)));
+        }
         if let ConnState::Server(_, cache) = &self.conn {
             let cache = cache.clone();
             if let Some(reason) = settle_resumption(&cache, kind) {
                 return Err(self.abort_resumption(reason));
             }
+        }
+        // A chosen chain that the callback refused fails with OpenSSL's reason.
+        let chain = self
+            .ssl
+            .get()
+            .chain_failure
+            .lock()
+            .ok()
+            .and_then(|mut f| f.take());
+        if let Some(reason) = chain {
+            return Err(self.abort(reason));
         }
         if mem::take(&mut self.ssl.get_mut().status.client_cert_failed) {
             return Err(self.abort(error::CALLBACK_FAILED));
@@ -343,8 +455,13 @@ impl<'a> Io<'a> {
                 Err(Stop::Alert(alert))
             }
             Err(err) => {
-                // rustls has an alert for the peer. The first error is the one to report.
-                let _ = self.send_and_flush();
+                // rustls has an alert for the peer. The first error is the one to report. It is
+                // reported to the application once it is written, as OpenSSL does.
+                let flushed = self.send_and_flush();
+                let alert = self.established().and_then(|conn| conn.take_fatal_alert());
+                if let (Ok(()), Some(alert)) = (flushed, alert) {
+                    self.tell_application(Info::AlertSent(alert));
+                }
                 Err(Stop::from_rustls(err))
             }
         }
@@ -370,6 +487,8 @@ impl<'a> Io<'a> {
             self.refuse_client(ALERT);
         } else if let Some(conn) = self.established() {
             conn.send_application_alert(ALERT);
+            // reported below, so it must not be reported again by the next error
+            conn.take_fatal_alert();
             self.tell_application(Info::AlertSent(ALERT));
             // the peer may be gone, and we have an error to report already
             let _ = self.send_and_flush();
@@ -428,6 +547,23 @@ impl<'a> Io<'a> {
             return;
         }
 
+        // As OpenSSL does, the header of the record comes first, then the alert.
+        if record.len() >= 5 && self.ssl.get().msg_callback.is_some() {
+            let version = u16::from_be_bytes([record[1], record[2]]);
+            self.early_events.push(MessageEvent {
+                write: true,
+                version,
+                content_type: SSL3_RT_HEADER,
+                bytes: record[..5].to_vec(),
+            });
+            self.early_events.push(MessageEvent {
+                write: true,
+                version,
+                content_type: u16::from(record[0]),
+                bytes: record[5..].to_vec(),
+            });
+        }
+
         if let Some(bio) = &mut self.bio {
             let _ = bio.write_all(record).and_then(|()| bio.flush_written());
         }
@@ -440,12 +576,44 @@ impl<'a> Io<'a> {
 
 impl Drop for Io<'_> {
     fn drop(&mut self) {
+        let events = self.take_message_events();
+        self.put_back();
+        // The application's message callback runs once nothing is borrowed. Its events go behind
+        // any still waiting, so a call from the callback cannot pass them.
+        if !events.is_empty() && !std::thread::panicking() {
+            self.ssl.get_mut().msg_events.extend(events);
+            crate::msg_callback::drain(self.ssl);
+        }
+    }
+}
+
+impl<'a> Io<'a> {
+    /// Hand over the events so far, and begin again. The loops that run for a long time do this
+    /// after each round, so the callback sees the events during the call, and the queue stays short.
+    /// Without events, which is always so without a callback, this does nothing.
+    fn restart(mut self) -> Result<Self, Stop> {
+        let events = self.take_message_events();
+        if events.is_empty() {
+            return Ok(self);
+        }
+        let ssl = self.ssl;
+        ssl.get_mut().msg_events.extend(events);
+        drop(self);
+        crate::msg_callback::drain(ssl);
+        Io::begin(ssl)
+    }
+}
+
+impl Io<'_> {
+    /// Put the connection and the `BIO` back into the `SSL`.
+    fn put_back(&mut self) {
         let mut inner = self.ssl.get_mut();
         inner.conn = mem::replace(&mut self.conn, ConnState::Nothing);
         let snapshot = snapshot_of(&inner.conn);
-        if let Some((randoms, answer)) = snapshot {
+        if let Some((randoms, answer, suite)) = snapshot {
             inner.randoms = randoms;
             inner.peer_key_update = answer;
+            inner.suite_snapshot = suite;
         }
         // keep a `BIO` that a callback has set in the meantime
         match (&mut inner.bio, &mut self.bio) {
@@ -658,6 +826,7 @@ impl NotThreadSafe<Ssl> {
                 let _ = io.send();
             }
             io.receive_data()?;
+            io = io.restart()?;
         }
     }
 
@@ -728,6 +897,24 @@ impl NotThreadSafe<Ssl> {
     }
 
     /// Returns whether both sides have closed the connection.
+    /// `SSL_sendfile`. Without kernel TLS on the `BIO`, OpenSSL refuses, and so do we. The result
+    /// is -1 in every case.
+    pub fn sendfile(&self) -> isize {
+        // OpenSSL 4 reports nothing new for a connection that already failed.
+        if self.get().status.failed && ABI_4 {
+            return -1;
+        }
+        let _ = self.operation::<()>(|| {
+            self.check_role()?;
+            if self.get().shutdown_flags.is_sent() {
+                self.get_mut().status.want = Want::Nothing;
+                return Err(Stop::Refused(Error::ssl(error::PROTOCOL_IS_SHUTDOWN)));
+            }
+            Err(Stop::Refused(Error::ssl(error::UNINITIALIZED)))
+        });
+        -1
+    }
+
     pub fn try_shutdown(&self) -> Result<bool, c_int> {
         let result = self.operation(|| {
             self.check_role()?;
@@ -785,6 +972,7 @@ impl NotThreadSafe<Ssl> {
                 io.tell_application(Info::AlertSent(AlertDescription::CloseNotify));
             } else if !received {
                 while !self.get().shutdown_flags.is_received() {
+                    io = io.restart()?;
                     if io.has_plaintext() {
                         // it is lost, so nothing may be left that looks readable
                         if let Some(conn) = io.established() {
@@ -1105,8 +1293,25 @@ impl NotThreadSafe<Ssl> {
             let ssl = self.get();
             matches!(ssl.conn, ConnState::Nothing) && !ssl.is_server()
         };
+        // A server checks the version of its first message too, which is the highest of the method.
+        let server_start = {
+            let ssl = self.get();
+            matches!(ssl.conn, ConnState::Nothing) && ssl.is_server()
+        };
+        if server_start {
+            self.plan_server_start();
+            if self.get().start_version_refused() {
+                return Err(Stop::broken(crate::entry::security::start_refusal()));
+            }
+        }
         if client_start {
             self.prepare_client_psk()?;
+            // Before the connection is borrowed, so that the callback may use it.
+            self.plan_client_security();
+            // OpenSSL checks the version of the first message before it writes anything.
+            if self.get().start_version_refused() {
+                return Err(Stop::broken(crate::entry::security::start_refusal()));
+            }
         }
 
         {
@@ -1119,7 +1324,14 @@ impl NotThreadSafe<Ssl> {
                             if let Some(quic) = &mut ssl.quic {
                                 quic.events.push_back(Event::Alert(error.alert()));
                             }
+                            let alert = error.alert();
+                            let quic = ssl.quic.is_some();
                             drop(ssl);
+                            // OpenSSL's client sends a fatal alert when it cannot make its ClientHello.
+                            // QUIC carries the alert as an event instead.
+                            if !quic {
+                                self.send_client_failure_alert(alert);
+                            }
                             self.report_quic_failure();
                             return Err(Stop::broken(error));
                         }
@@ -1175,6 +1387,7 @@ impl NotThreadSafe<Ssl> {
                 self.get_mut().status.want = Want::Reading;
                 return Err(Stop::Return(-1));
             }
+            io = io.restart()?;
         }
     }
 
@@ -1183,6 +1396,14 @@ impl NotThreadSafe<Ssl> {
         ssl.status.want = Want::Nothing;
         ssl.status.handshake_done = true;
         Ok(())
+    }
+
+    /// Send the alert for the reason that the client failed before its first message, as OpenSSL
+    /// does with SSLfatal.
+    fn send_client_failure_alert(&self, alert: AlertDescription) {
+        if let Ok(mut io) = Io::begin(self) {
+            io.send_early_alert(&plain_alert(alert));
+        }
     }
 
     /// Read until we have the whole client hello, if this is a server that waits for one.
@@ -1224,7 +1445,13 @@ impl NotThreadSafe<Ssl> {
                 Ok(None) => {}
                 Err((error, alert)) => {
                     io.send_early_alert(&alert_record(alert));
-                    return Err(Stop::from_rustls(error));
+                    // An alert where the ClientHello should be is an unexpected message, as in OpenSSL.
+                    return Err(match error {
+                        rustls::Error::AlertReceived(_) => {
+                            Stop::broken(Error::ssl(error::UNEXPECTED_MESSAGE))
+                        }
+                        error => Stop::from_rustls(error),
+                    });
                 }
             }
 
@@ -1288,11 +1515,16 @@ impl NotThreadSafe<Ssl> {
                     self.get_mut().alpn = vec![choice];
                 }
             }
+            self.plan_server_security();
             self.get_mut().status.callbacks_done = 2;
         }
 
         let cert = self.get().cert_callback.clone();
-        self.check_answer(cert.invoke())
+        self.check_answer(cert.invoke())?;
+        // The certificate callback may have set certificates, an extra chain or the security
+        // callback, so everything is asked again, now that nothing is borrowed.
+        self.plan_server_security();
+        Ok(())
     }
 
     fn check_answer<T>(&self, answer: Result<T, Refusal>) -> Result<T, Stop> {
@@ -1353,12 +1585,26 @@ impl NotThreadSafe<Ssl> {
             Err((rustls::Error::General(text), _)) if text.contains("no server certificate") => {
                 self.get_mut().conn = ConnState::Nothing;
                 // The server's OCSP callback fails the handshake by leaving us without one.
-                let error = Error::ssl(match self.get().status_failed {
+                let chain = self
+                    .get()
+                    .chain_failure
+                    .lock()
+                    .ok()
+                    .and_then(|mut f| f.take());
+                let error = Error::ssl(chain.unwrap_or_else(|| match self.get().status_failed {
                     true => ctrl_support::CLIENTHELLO_TLSEXT,
                     false => self.get().why_no_certificate_fits(&config),
-                });
+                }));
                 Io::begin(self)?.refuse_client(error.alert());
                 Err(Stop::broken(error))
+            }
+            // The cache recorded why the handshake fails, such as a session ID that the application
+            // refused. That is the reason OpenSSL gives, not the one that rustls has.
+            Err((_, record)) if cache.failure().is_some() => {
+                self.get_mut().conn = ConnState::Nothing;
+                Io::begin(self)?.send_early_alert(&record);
+                let reason = cache.failure().unwrap_or(error::INTERNAL_ERROR);
+                Err(Stop::broken(Error::ssl(reason)))
             }
             Err((error, record)) => {
                 self.get_mut().conn = ConnState::Nothing;

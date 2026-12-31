@@ -24,9 +24,12 @@ use rustls::server::ProducesTickets;
 
 use crate::cache::{SingleServerCache, TimeBase};
 use crate::callbacks::SslCallbackContext;
-use crate::entry::SSL;
+use crate::entry::{SSL, SSL_SESSION};
 use crate::error;
+use crate::not_thread_safe::Shared;
+use crate::resumption;
 use crate::session::{self, wipe};
+use crate::SslSession;
 
 /// The callback of `SSL_CTX_set_tlsext_ticket_key_cb`.
 pub type TicketKeyCb = Option<
@@ -51,6 +54,33 @@ pub type TicketKeyEvpCb = Option<
         enc: c_int,
     ) -> c_int,
 >;
+
+/// The callback of `SSL_CTX_set_session_ticket_cb` that makes the application's data for a ticket.
+pub type TicketGenCb = Option<unsafe extern "C" fn(*mut SSL, *mut c_void) -> c_int>;
+
+/// The callback of `SSL_CTX_set_session_ticket_cb` that is told about a ticket.
+pub type TicketDecCb = Option<
+    unsafe extern "C" fn(
+        *mut SSL,
+        *mut SSL_SESSION,
+        *const c_uchar,
+        usize,
+        c_int,
+        *mut c_void,
+    ) -> c_int,
+>;
+
+// The `SSL_TICKET_*` values that the decrypt callback is told, from `ssl.h`.
+const TICKET_EMPTY: c_int = 3;
+const TICKET_NO_DECRYPT: c_int = 4;
+const TICKET_SUCCESS: c_int = 5;
+const TICKET_SUCCESS_RENEW: c_int = 6;
+// The `SSL_TICKET_RETURN_*` values that the decrypt callback answers, from `ssl.h`.
+const RETURN_ABORT: c_int = 0;
+const RETURN_IGNORE: c_int = 1;
+const RETURN_IGNORE_RENEW: c_int = 2;
+const RETURN_USE: c_int = 3;
+const RETURN_USE_RENEW: c_int = 4;
 
 // Deprecated, so not in openssl-sys, but still the types the older callback is given.
 extern "C" {
@@ -85,6 +115,11 @@ pub struct TicketKeyState {
     pub keys_usable: bool,
     pub legacy_cb: TicketKeyCb,
     pub evp_cb: TicketKeyEvpCb,
+    /// `SSL_CTX_set_session_ticket_cb`.
+    pub gen_cb: TicketGenCb,
+    pub dec_cb: TicketDecCb,
+    /// The argument of both callbacks. It is kept as an address, so that the state is `Send`.
+    pub cb_arg: usize,
 }
 
 impl TicketKeyState {
@@ -98,6 +133,9 @@ impl TicketKeyState {
             keys_usable,
             legacy_cb: None,
             evp_cb: None,
+            gen_cb: None,
+            dec_cb: None,
+            cb_arg: 0,
         }
     }
 }
@@ -114,6 +152,89 @@ pub struct OpenSslTicketer {
     connection: Arc<SingleServerCache>,
     /// `SSL_CTX_set_timeout`, in seconds.
     timeout: u64,
+}
+
+/// The session that a ticket holds, as the application's callbacks see it.
+type Session = Arc<Shared<SslSession>>;
+
+/// The version of the encoding, the first byte of a body. Other values are refused, so an old or
+/// changed encoding is never read as this one.
+const BODY_VERSION: u8 = 1;
+
+/// What a ticket's encryption holds besides the session: when the session was made, its timeout,
+/// the session ID context, and the application's data for the ticket.
+///
+/// The encoding is `version || created || time_out || context_len || context || appdata_len ||
+/// appdata || session`, with the integers big endian. Only this library reads it, inside the
+/// encryption.
+struct Body<'a> {
+    created: u64,
+    time_out: u64,
+    context: &'a [u8],
+    appdata: &'a [u8],
+    session: &'a [u8],
+}
+
+impl<'a> Body<'a> {
+    fn encode(
+        created: TimeBase,
+        time_out: u64,
+        context: &[u8],
+        appdata: &[u8],
+        session: &[u8],
+    ) -> Option<Vec<u8>> {
+        let context_len = u8::try_from(context.len()).ok()?;
+        let appdata_len = u32::try_from(appdata.len()).ok()?;
+        let mut body = Vec::with_capacity(22 + context.len() + appdata.len() + session.len());
+        body.push(BODY_VERSION);
+        body.extend_from_slice(&created.0.to_be_bytes());
+        body.extend_from_slice(&time_out.to_be_bytes());
+        body.push(context_len);
+        body.extend_from_slice(context);
+        body.extend_from_slice(&appdata_len.to_be_bytes());
+        body.extend_from_slice(appdata);
+        body.extend_from_slice(session);
+        Some(body)
+    }
+
+    fn parse(body: &'a [u8]) -> Option<Self> {
+        let (&version, body) = body.split_first()?;
+        if version != BODY_VERSION {
+            return None;
+        }
+        let (created, rest) = body.split_first_chunk::<8>()?;
+        let (time_out, rest) = rest.split_first_chunk::<8>()?;
+        let (&context_len, rest) = rest.split_first()?;
+        let (context, rest) = take(rest, usize::from(context_len))?;
+        let (appdata_len, rest) = rest.split_first_chunk::<4>()?;
+        let (appdata, session) = take(rest, u32::from_be_bytes(*appdata_len) as usize)?;
+        Some(Self {
+            created: u64::from_be_bytes(*created),
+            time_out: u64::from_be_bytes(*time_out),
+            context,
+            appdata,
+            session,
+        })
+    }
+}
+
+/// The first `len` bytes of `bytes`, and the rest, if there are that many.
+fn take(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    (bytes.len() >= len).then(|| bytes.split_at(len))
+}
+
+/// The session of a ticket body, as `SSL_get_session` and the decrypt callback show it.
+fn session_of(body: &Body<'_>) -> Session {
+    let mut session = SslSession::new(
+        Vec::new(),
+        body.session.to_vec(),
+        body.context.to_vec(),
+        TimeBase(body.created),
+        body.time_out,
+    );
+    session.describe_server_value(true);
+    session.extra.ticket_appdata = (!body.appdata.is_empty()).then(|| body.appdata.to_vec());
+    session::shared(session)
 }
 
 impl OpenSslTicketer {
@@ -144,44 +265,71 @@ impl OpenSslTicketer {
         }
     }
 
-    fn wrap(&self, session: &[u8], created: TimeBase, time_out: u64) -> Vec<u8> {
-        let context = self.connection.context();
-        let mut body = Vec::with_capacity(17 + context.len() + session.len());
-        body.extend_from_slice(&created.0.to_be_bytes());
-        body.extend_from_slice(&time_out.to_be_bytes());
-        body.push(context.len() as u8);
-        body.extend_from_slice(context);
-        body.extend_from_slice(session);
-        body
+    /// The application's ticket callbacks and their argument. They are copied out, so that no lock
+    /// is held while they run.
+    fn app_callbacks(&self) -> (TicketGenCb, TicketDecCb, *mut c_void) {
+        match self.state.lock() {
+            Ok(state) => (state.gen_cb, state.dec_cb, state.cb_arg as *mut c_void),
+            Err(_) => (None, None, ptr::null_mut()),
+        }
     }
 
-    /// The session in `body`, if it is still valid and belongs to this context.
-    ///
-    /// `replace` is what a key callback says about replacing the ticket. Without one, OpenSSL
-    /// does that in TLS 1.3 only.
-    fn unwrap(&self, body: &[u8], now: u64, replace: Option<bool>) -> Option<Vec<u8>> {
-        let (created, rest) = body.split_first_chunk::<8>()?;
-        let (time_out, rest) = rest.split_first_chunk::<8>()?;
-        let (&len, rest) = rest.split_first()?;
-        if rest.len() < usize::from(len) {
-            return None;
-        }
-        let (context, session) = rest.split_at(usize::from(len));
-        if context != self.connection.context()
+    /// Checks a decrypted ticket against this connection, after the decrypt callback has had its
+    /// say, as OpenSSL does. `renew` says whether the ticket is replaced.
+    fn accept(&self, body: &Body<'_>, session: Session, now: u64) -> Option<Vec<u8>> {
+        if body.context != self.connection.context()
             || self.connection.refuses_offer()
-            || self.connection.lacks_client_certificate(session)
+            || self.connection.lacks_client_certificate(body.session)
         {
             return None;
         }
-        let (created, time_out) = (u64::from_be_bytes(*created), u64::from_be_bytes(*time_out));
-        if now >= created.saturating_add(time_out) {
+        if now >= body.created.saturating_add(body.time_out) {
             self.connection.count_timeout();
             return None;
         }
-        let replace = replace.unwrap_or_else(|| !session::is_tls12_value(session));
         self.connection
-            .renewing(TimeBase(created), time_out, !replace);
-        Some(session.to_vec())
+            .renewing(TimeBase(body.created), body.time_out);
+        self.connection.accept_resumed(session);
+        Some(body.session.to_vec())
+    }
+
+    /// The application's data for a new ticket of `plain`. The generate callback sets it, on the
+    /// session that `SSL_get_session` shows while the callback runs. Without the callback, a
+    /// resumed session keeps its data, as OpenSSL does. `None` if the callback failed.
+    fn make_appdata(&self, plain: &[u8], created: TimeBase, time_out: u64) -> Option<Vec<u8>> {
+        let (generate, _, arg) = self.app_callbacks();
+        let inherited = self.connection.resumed_appdata();
+        let Some(generate) = generate else {
+            return Some(inherited.unwrap_or_default());
+        };
+        let body = Body {
+            created: created.0,
+            time_out,
+            context: self.connection.context(),
+            appdata: inherited.as_deref().unwrap_or(&[]),
+            session: plain,
+        };
+        let session = session_of(&body);
+        let ssl = SslCallbackContext::ssl_ptr();
+        let answer = {
+            let _shown = resumption::show_ticket_session(ssl as usize, session.clone());
+            // Not holding a lock while the application runs.
+            unsafe { generate(ssl, arg) }
+        };
+        if answer == 0 {
+            self.connection.fail(error::INTERNAL_ERROR);
+            return None;
+        }
+        let appdata = session.get().extra.ticket_appdata.clone();
+        // As OpenSSL, a TLS 1.3 session has an ID, which the handshake makes.
+        if session.get().extra.version == session::TLS1_3 {
+            let mut id = vec![0; 32];
+            if unsafe { RAND_bytes(id.as_mut_ptr(), 32) } == 1 {
+                session.get_mut().id = id;
+            }
+        }
+        self.connection.issued(session);
+        Some(appdata.unwrap_or_default())
     }
 }
 
@@ -209,12 +357,15 @@ impl ProducesTickets for OpenSslTicketer {
         // A resumed connection would report a certificate that a callback let through as good.
         // Without a session id context, we would only refuse the ticket later. OpenSSL before 4.1
         // sends it all the same, and then the client's next connection fails.
-        if !self.connection.may_resume() || self.connection.lacks_context() {
+        if !self.connection.may_resume()
+            || self.connection.lacks_context()
+            || self.connection.declines_tickets()
+        {
             return None;
         }
         self.connection.ticket_issued();
-        // rustls replaces the ticket whenever it resumes, and OpenSSL does not always. In TLS 1.2
-        // an empty one leaves the client with what it has.
+        // rustls replaces the ticket whenever it resumes, and OpenSSL does not always. In TLS 1.2 an
+        // empty one leaves the client with what it has.
         if self.connection.keeps_ticket() {
             return None;
         }
@@ -226,11 +377,23 @@ impl ProducesTickets for OpenSslTicketer {
 
         // Not holding the lock while the application's callback runs.
         let keys = self.keys_and_callbacks()?;
-        let mut body = self.wrap(plain, created, time_out);
+        let appdata = self.make_appdata(plain, created, time_out)?;
+        let mut body = Body::encode(
+            created,
+            time_out,
+            self.connection.context(),
+            &appdata,
+            plain,
+        )?;
         let sealed = unsafe { keys.seal(&body) };
         wipe(&mut body);
         match sealed {
-            Ok(ticket) => Some(ticket),
+            // A ticket that does not fit in a handshake message cannot be sent.
+            Ok(ticket) if u16::try_from(ticket.len()).is_ok() => Some(ticket),
+            Ok(_) => {
+                self.connection.fail(error::INTERNAL_ERROR);
+                None
+            }
             Err(result) => {
                 if result < 0 {
                     self.connection.fail(error::CALLBACK_FAILED);
@@ -241,24 +404,97 @@ impl ProducesTickets for OpenSslTicketer {
     }
 
     fn decrypt(&self, ticket: &[u8]) -> Option<Vec<u8>> {
-        let keys = self.keys_and_callbacks()?;
-        let (mut body, result) = match unsafe { keys.open(ticket) } {
-            Ok(opened) => opened,
-            Err(result) => {
-                if result < 0 {
-                    self.connection.fail(error::INTERNAL_ERROR);
+        // The body of the ticket, if it opened. An empty ticket has none.
+        let mut body = Vec::new();
+        let mut key_result = None;
+        // Without usable keys the ticket is not read, and the callback is told NO_DECRYPT, as
+        // OpenSSL tells it when a ticket does not decrypt.
+        if let (false, Some(keys)) = (ticket.is_empty(), self.keys_and_callbacks()) {
+            match unsafe { keys.open(ticket) } {
+                Ok((opened, result)) => {
+                    body = opened;
+                    key_result = Some(result);
                 }
-                return None;
+                Err(result) if result < 0 => {
+                    self.connection.fail(error::INTERNAL_ERROR);
+                    return None;
+                }
+                Err(_) => {}
             }
+        }
+        let plain = {
+            let parsed = Body::parse(&body);
+            let is_tls13 = parsed
+                .as_ref()
+                .is_some_and(|parsed| !session::is_tls12_value(parsed.session));
+            // A key callback decides on a renewal only with the answer 2, as OpenSSL does.
+            let renew_status = match key_result {
+                Some(result) if self.has_callback() => result == 2,
+                _ => is_tls13,
+            };
+            let status = match (&parsed, ticket.is_empty()) {
+                (Some(_), _) if renew_status => TICKET_SUCCESS_RENEW,
+                (Some(_), _) => TICKET_SUCCESS,
+                (None, true) => TICKET_EMPTY,
+                (None, false) => TICKET_NO_DECRYPT,
+            };
+            let session = parsed.as_ref().map(session_of);
+            let (_, decrypt, arg) = self.app_callbacks();
+            let answer = decrypt.map(|decrypt| {
+                let name = &ticket[..ticket.len().min(KEY_NAME_LEN)];
+                let session = session.as_ref().map_or(ptr::null_mut(), |session| {
+                    Arc::as_ptr(session) as *mut SSL_SESSION
+                });
+                unsafe {
+                    decrypt(
+                        SslCallbackContext::ssl_ptr(),
+                        session,
+                        name.as_ptr(),
+                        name.len(),
+                        status,
+                        arg,
+                    )
+                }
+            });
+            // What the answer says, as OpenSSL acts on it: the ticket is used, ignored or renewed.
+            let renew = match answer {
+                None => match status {
+                    TICKET_SUCCESS | TICKET_SUCCESS_RENEW => renew_status,
+                    _ => {
+                        self.connection.expect_ticket(true);
+                        return None;
+                    }
+                },
+                Some(RETURN_ABORT) => {
+                    self.connection.fail(error::INTERNAL_ERROR);
+                    return None;
+                }
+                Some(RETURN_IGNORE) => {
+                    self.connection.ignore_ticket();
+                    return None;
+                }
+                Some(RETURN_IGNORE_RENEW) => {
+                    self.connection.expect_ticket(true);
+                    return None;
+                }
+                Some(answer @ (RETURN_USE | RETURN_USE_RENEW))
+                    if matches!(status, TICKET_SUCCESS | TICKET_SUCCESS_RENEW) =>
+                {
+                    answer == RETURN_USE_RENEW
+                }
+                // A session that is not there, or an unknown answer, is a fatal error.
+                Some(_) => {
+                    self.connection.fail(error::INTERNAL_ERROR);
+                    return None;
+                }
+            };
+            self.connection.expect_ticket(renew);
+            let (parsed, session) = (parsed?, session?);
+            let now = unix_time()?;
+            self.accept(&parsed, session, now)
         };
-        // A callback answers 2 to have the ticket replaced, see `unwrap`.
-        let replace = match self.has_callback() {
-            true => Some(result == 2),
-            false => None,
-        };
-        let session = self.unwrap(&body, unix_time()?, replace);
         wipe(&mut body);
-        session
+        plain
     }
 }
 
@@ -579,6 +815,37 @@ mod tests {
         OpenSslTicketer::new(state, connection(context, false), timeout)
     }
 
+    /// The body that `encrypt` seals for `session`, made as the ticketer would make it.
+    fn body_of(
+        t: &OpenSslTicketer,
+        session: &[u8],
+        created: TimeBase,
+        time_out: u64,
+        appdata: &[u8],
+    ) -> Vec<u8> {
+        Body::encode(created, time_out, t.connection.context(), appdata, session).unwrap()
+    }
+
+    /// Whether `t` accepts `body` after the decrypt callback, as `decrypt` does.
+    fn accepted(t: &OpenSslTicketer, body: &[u8], now: u64) -> Option<Vec<u8>> {
+        let parsed = Body::parse(body)?;
+        let session = session_of(&parsed);
+        // A TLS 1.3 session is renewed, as `decrypt` decides.
+        t.connection
+            .expect_ticket(!session::is_tls12_value(parsed.session));
+        t.accept(&parsed, session, now)
+    }
+
+    fn seal(t: &OpenSslTicketer, body: &[u8]) -> Vec<u8> {
+        unsafe { t.keys_and_callbacks().unwrap().seal(body) }.unwrap()
+    }
+
+    fn open(t: &OpenSslTicketer, ticket: &[u8]) -> Vec<u8> {
+        unsafe { t.keys_and_callbacks().unwrap().open(ticket) }
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn round_trip() {
         let t = ticketer(b"ctx", 300);
@@ -601,9 +868,9 @@ mod tests {
     #[test]
     fn expiry_and_context_are_checked() {
         let t = ticketer(b"one", 300);
-        let body = t.wrap(b"a session", TimeBase(1000), 300);
-        assert_eq!(t.unwrap(&body, 1299, None).unwrap(), b"a session");
-        assert_eq!(t.unwrap(&body, 1300, None), None);
+        let body = body_of(&t, b"a session", TimeBase(1000), 300, &[]);
+        assert_eq!(accepted(&t, &body, 1299).unwrap(), b"a session");
+        assert_eq!(accepted(&t, &body, 1300), None);
         let other = OpenSslTicketer::new(t.state.clone(), connection(b"two", false), 300);
         assert_eq!(other.decrypt(&t.encrypt(b"a session").unwrap()), None);
         assert_eq!(other.connection.failure(), None);
@@ -613,35 +880,32 @@ mod tests {
     fn a_new_ticket_keeps_the_time_of_the_old_one() {
         let first = ticketer(b"ctx", 300);
         let now = unix_time().unwrap();
-        let body = first.wrap(b"a session", TimeBase(now - 200), 300);
-        let old = unsafe { first.keys_and_callbacks().unwrap().seal(&body) }.unwrap();
+        let body = body_of(&first, b"a session", TimeBase(now - 200), 300, &[]);
+        let old = seal(&first, &body);
 
         // This connection has a longer timeout, which must not apply to the old session.
         let second = OpenSslTicketer::new(first.state.clone(), connection(b"ctx", false), 9000);
         // the start of a TLS 1.2 session
         let session = [0, 3, 3];
-        let body = first.wrap(&session, TimeBase(now - 200), 300);
-        let old_12 = unsafe { first.keys_and_callbacks().unwrap().seal(&body) }.unwrap();
+        let body = body_of(&first, &session, TimeBase(now - 200), 300, &[]);
+        let old_12 = seal(&first, &body);
         assert_eq!(second.decrypt(&old_12).unwrap(), session);
         // A TLS 1.2 ticket is only replaced if the key callback asks for that.
         assert_eq!(second.encrypt(&session), None);
-        second.connection.renewing(TimeBase(now - 200), 300, false);
+        second.connection.renewing(TimeBase(now - 200), 300);
+        second.connection.expect_ticket(true);
         let new = second.encrypt(&session).unwrap();
-        let body = unsafe { second.keys_and_callbacks().unwrap().open(&new) }
-            .unwrap()
-            .0;
-        assert_eq!(body[..8], (now - 200).to_be_bytes());
-        assert_eq!(body[8..16], 300u64.to_be_bytes());
-        assert_eq!(second.unwrap(&body, now + 100, None), None);
+        let body = open(&second, &new);
+        assert_eq!(body[1..9], (now - 200).to_be_bytes());
+        assert_eq!(body[9..17], 300u64.to_be_bytes());
+        assert_eq!(accepted(&second, &body, now + 100), None);
 
         // TLS 1.3 starts again.
         assert_eq!(second.decrypt(&old).unwrap(), b"a session");
         let new = second.encrypt(b"a session").unwrap();
-        let body = unsafe { second.keys_and_callbacks().unwrap().open(&new) }
-            .unwrap()
-            .0;
-        assert_ne!(body[..8], (now - 200).to_be_bytes());
-        assert_eq!(body[8..16], 9000u64.to_be_bytes());
+        let body = open(&second, &new);
+        assert_ne!(body[1..9], (now - 200).to_be_bytes());
+        assert_eq!(body[9..17], 9000u64.to_be_bytes());
     }
 
     #[test]
@@ -674,5 +938,45 @@ mod tests {
         let strict = OpenSslTicketer::new(issuing.state.clone(), connection(b"", true), 300);
         assert_eq!(strict.encrypt(b"a session"), None);
         assert_eq!(strict.connection.failure(), None);
+    }
+
+    #[test]
+    fn the_appdata_is_inside_the_encrypted_body() {
+        let t = ticketer(b"ctx", 300);
+        let body = body_of(&t, b"a session", TimeBase(1000), 300, b"app");
+        let opened = open(&t, &seal(&t, &body));
+        let parsed = Body::parse(&opened).unwrap();
+        assert_eq!(parsed.appdata, b"app");
+        assert_eq!(parsed.session, b"a session");
+        let session = session_of(&parsed);
+        assert_eq!(
+            session.get().extra.ticket_appdata.clone(),
+            Some(b"app".to_vec())
+        );
+    }
+
+    #[test]
+    fn only_the_current_version_of_a_body_is_read() {
+        let body = Body::encode(TimeBase(1), 2, b"c", b"", b"s").unwrap();
+        assert_eq!(body[0], BODY_VERSION);
+        for version in [0, BODY_VERSION + 1, 0x03, 0xff] {
+            let mut changed = body.clone();
+            changed[0] = version;
+            assert!(Body::parse(&changed).is_none(), "version {version}");
+        }
+        // A body without the version byte is read as a different version, so it is refused.
+        assert!(Body::parse(&body[1..]).is_none());
+    }
+
+    #[test]
+    fn a_short_body_does_not_parse() {
+        let body = Body::encode(TimeBase(1), 2, b"c", b"ab", b"s").unwrap();
+        // version, created, time-out, context length, context, appdata length and appdata
+        for len in 0..25 {
+            assert!(Body::parse(&body[..len]).is_none(), "length {len}");
+        }
+        let parsed = Body::parse(&body[..25]).unwrap();
+        assert_eq!(parsed.session, b"");
+        assert_eq!(Body::parse(&body).unwrap().session, b"s");
     }
 }

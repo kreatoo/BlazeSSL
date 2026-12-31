@@ -548,7 +548,15 @@ impl KeyScheduleTraffic {
             KeyUpdateRequest::UpdateNotRequested => Message::build_key_update_notify(),
             _ => Message::build_key_update_request(),
         };
+        // OpenSSL reports the message after its records, as it does for each message.
+        let event = common
+            .is_message_tracing()
+            .then(|| crate::msg_trace::outbound_event(&message))
+            .flatten();
         common.send_msg_encrypt(message.into());
+        if let Some((content_type, bytes)) = event {
+            common.trace_message_out(content_type, bytes);
+        }
         let secret = self.next_application_traffic_secret(common.side);
         self.ks.set_encrypter(&secret, common);
         // Sending the request with the exhausted keys asked for another update,

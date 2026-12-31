@@ -984,6 +984,15 @@ mod tests {
     }
 
     #[test]
+    fn ecdhe_psk_chacha_names_parse() {
+        assert_eq!(
+            parse_names("ECDHE-PSK-CHACHA20-POLY1305"),
+            ["ECDHE-PSK-CHACHA20-POLY1305"]
+        );
+        assert_eq!(parse_names("kECDHEPSK"), ["ECDHE-PSK-CHACHA20-POLY1305"]);
+    }
+
+    #[test]
     fn rule_ordering() {
         assert_eq!(
             parse_names("AES128:AES256"),

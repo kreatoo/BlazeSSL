@@ -23,6 +23,19 @@ Other differences in the handshake and in the records:
 - When one write sends both, a `KeyUpdate` that answers the peer and a `KeyUpdate` that the application asks for become two messages. OpenSSL sends one message.
 - A repeated `SSL_write` may use another buffer, even without `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`.
 
+## Fragments and Finished messages
+
+- `SSL_get_finished` and `SSL_get_peer_finished` give 0 for a QUIC connection. BlazeSSL keeps these values only for TLS connections.
+- `SSL_get_finished` and `SSL_get_peer_finished` give 0 for a `NULL` `SSL`, without a crash. OpenSSL 3.0 crashes here.
+- For a `NULL` buffer with a length above 0, nothing is copied, and the length is returned. OpenSSL crashes here.
+- `SSL_CTX_set_tlsext_max_fragment_length` gives 0 for a `NULL` context, without an error. OpenSSL crashes here.
+- `SSL_SESSION_get_max_fragment_length` gives 0 for a `NULL` session. OpenSSL crashes here.
+- `SSL_set_tlsext_max_fragment_length` gives 0 for a `NULL` `SSL`. OpenSSL 3.0 crashes here. OpenSSL 3.5 and 4.0 give 0.
+- `SSL_set_tlsext_max_fragment_length` with a length other than 0 gives 0 for a QUIC connection, as OpenSSL does.
+- When a client resumes a session and offers another fragment length, the server keeps the length of the session. OpenSSL does the same from 3.0.15, 3.1.7, 3.2.3 and 3.3.2 on. Older releases refuse the connection.
+- An OpenSSL 3.0 client can fail with an internal error on a large write. This happens when its session was not resumed, and the new session has no fragment length. BlazeSSL sends the data.
+- After a failed handshake, BlazeSSL does not show the resumed session in `SSL_session_reused` or `SSL_get_session`, although OpenSSL does.
+
 ## Ciphers
 
 BlazeSSL has nine cipher suites. Its lists of suites are shorter than OpenSSL's lists. BlazeSSL refuses these suites by design:
@@ -37,7 +50,7 @@ The differences in cipher strings are these:
 - A cipher string that matches only suites that BlazeSSL lacks fails with "no cipher match". Examples are `MEDIUM` and `SHA`.
 - BlazeSSL refuses Suite B strings.
 - With an empty list for TLS 1.3, connections use TLS 1.2 if both sides allow it. OpenSSL fails in this case.
-- At security levels 4 and 5, BlazeSSL refuses every connection.
+- At security level 5, no connection is possible, because BlazeSSL has no key exchange group of 256 bits. OpenSSL has P-521. At level 4, BlazeSSL has P-384 and the post-quantum groups, but not X448. With TLS 1.2 at these levels, a refused handshake can have another error reason than in OpenSSL.
 - `SSL_OP_PRIORITIZE_CHACHA` has no effect.
 - Cipher strings accept standard names, such as `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`. OpenSSL 3.2 and later accept them. OpenSSL 3.0 does not.
 - The cipher settings in the system's `openssl.cnf` are not applied.
@@ -65,15 +78,26 @@ Saved sessions and session tickets are not interchangeable with OpenSSL.
 - `SSL_SESSION_get_master_key` and `SSL_SESSION_print` know the master key in two cases only. The first case is a server's TLS 1.2 session. The second case is a session that the application gave a key to with `SSL_SESSION_set1_master_key`. For other sessions, the length is 0, and the printed key is empty.
 - A client offers a session only for the host names, the address, the email and the host flags that its certificate was checked for.
 - A ticket that arrives after `SSL_set_session` belongs to the connection that received it.
-- A TLS 1.3 session can be used once. A second use makes a full handshake.
+- A second use of the same TLS 1.3 session makes a full handshake. OpenSSL does the same.
+- A server does not resume a TLS 1.2 or TLS 1.3 session for another server name, or a TLS 1.2 session for another cipher suite. OpenSSL resumes these. Its client then fails in the TLS 1.2 cipher case.
+- After a TLS 1.3 resumption that is refused for another cipher suite, the connection sends no new ticket, as OpenSSL 3.0 does. OpenSSL 3.5 and 4.0 send them.
 - A server does not resume a session without a client certificate when one is now required. OpenSSL does resume it, within one session id context.
 - A TLS 1.2 ticket keeps its first lifetime, as in OpenSSL. This happens with the built-in keys and with a key callback.
-- With a key callback that answers 1, a server's TLS 1.3 resumption sends no new ticket. OpenSSL behaves the same way. Otherwise, the server sends as many tickets as after a full handshake. OpenSSL sends one ticket.
+- A resumed TLS 1.3 connection sends one new ticket, as in OpenSSL. It sends none if the ticket is not replaced, for example when a key callback answers 1. A full handshake sends as many tickets as `SSL_CTX_set_num_tickets` says.
 - A server that verifies clients, but has no session id context, sends no tickets. This is as in OpenSSL 4.1. Older OpenSSL releases send tickets, and refuse them later.
 - The server's session cache holds as many sessions as its size says. OpenSSL holds one fewer.
-- BlazeSSL refuses `SSL_CTX_sessions` and `SSL_SESSION_set1_ticket_appdata`.
-- An application cannot choose session ids.
-- An application cannot decide during a handshake that its session may not be resumed.
+- BlazeSSL refuses `SSL_CTX_sessions`, `SSL_new_session_ticket`, `SSL_set_session_secret_cb`, `SSL_set_session_ticket_ext` and `SSL_set_session_ticket_ext_cb`. Each of them fails with "not supported". `SSL_CTX_sessions` would need an OpenSSL hash table that stays in step with the cache. `SSL_new_session_ticket` needs the TLS 1.3 resumption secret after the handshake, which rustls 0.23 does not keep. The two session secret and ticket extension functions are for EAP-FAST, and need rustls to take a master secret from the application.
+- A TLS 1.2 server asks the application for a session ID with `SSL_CTX_set_generate_session_id`, as OpenSSL does. It does not ask when the session has a ticket. A TLS 1.3 server never asks, but OpenSSL asks for each TLS 1.3 ticket.
+- The session ID callback runs after the not-resumable callback. OpenSSL makes the session ID before the certificate callback, and asks the not-resumable question after it. The order of the callbacks differs.
+- With the session cache off, the session ID callback is still called, but ServerHello has an empty session ID, as in OpenSSL.
+- The session that the ticket decrypt callback gets has no session ID. OpenSSL gives it the session ID of the ClientHello.
+- The session that the ticket generate callback gets has no session ID. `SSL_get_session` gives that session while the callback runs.
+- `SSL_TICKET_RETURN_IGNORE` on a TLS 1.2 ticket does not look in the session cache. OpenSSL does look there.
+- A TLS 1.3 ticket that is empty is not shown to the decrypt callback. OpenSSL shows it.
+- The application data of a ticket is part of the encrypted ticket. A ticket that an older BlazeSSL made does not have it, so it is refused, and the client makes a full handshake.
+- `i2d_SSL_SESSION` keeps the application data, as OpenSSL does.
+- Neither OpenSSL nor BlazeSSL keeps TLS 1.3 tickets in the server's cache. `SSL_CTX_sess_number` is 0 after a handshake in both.
+- A session that the application refuses to resume is not stored, and no ticket is sent for it. `SSL_get_session` gives a session that is not resumable, as in OpenSSL.
 
 ## Pre-shared keys
 
@@ -108,9 +132,29 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 - `SSL_get_extms_support` returns 0 for TLS 1.2. rustls does not report this value.
 - A client always asks the server for a stapled OCSP response. On a server, the OCSP callback also runs when a session is resumed.
 - BlazeSSL refuses to export the peer's temporary key.
-- BlazeSSL accepts message callbacks, debug callbacks, read-ahead, split fragments and pipelines. They have no effect.
-- BlazeSSL does not support record padding callbacks. It makes the record while the connection is borrowed, so it cannot call the application there. `SSL_set_record_padding_callback` returns 0. `SSL_CTX_set_record_padding_callback` returns nothing, and handshakes fail.
+- BlazeSSL accepts debug callbacks, read-ahead, split fragments and pipelines. They have no effect.
+- The message callback gets the same calls as OpenSSL's, in the same order. BlazeSSL calls it at the end of a step, after the step's other callbacks. If the message callback calls the library, the order can change.
+- The message callback gets no event for a HelloRequest that a server sends during a handshake.
+- With a message callback, BlazeSSL sends each handshake message in its own records, as OpenSSL does. Without a callback, a server can put several messages in one record. When only the peer has a callback, its record counts can differ from OpenSSL's.
+- `SSL_trace` prints the same text as OpenSSL for TLS 1.2 and TLS 1.3 messages. The text depends on the libcrypto version at run time. Before 3.5, a record header reads "Sent Record" and an extension of a compressed certificate type is printed as bytes. From 3.5 on, it reads "Sent TLS Record" and decodes those extensions. The "UNPARSABLE" spelling starts with 3.0.19, 3.3.6, 3.4.4, 3.5.5, 3.6.1 and 4.0.0. Earlier releases print "UNPARSEABLE".
+- `SSL_trace` does not expand a CompressedCertificate. It prints the header and the bytes, then "Message length parse error!". OpenSSL expands zlib, brotli and zstd certificates. BlazeSSL has no expansion function that exists in both OpenSSL 3.0 and 4.0.
+- `SSL_trace` does not print DTLS messages, because BlazeSSL has no DTLS. It does not print raw public keys, because BlazeSSL does not negotiate them.
+- `SSL_trace` with a zero-length inner content type prints 0 as the type. OpenSSL reads one byte past the length it is given.
+- `SSL_trace` with a NULL BIO writes nothing. OpenSSL crashes.
+- Before a cipher is chosen, the key exchange is "UNKNOWN". OpenSSL crashes when it prints a key exchange then.
+- `SSL_trace` for a QUIC object prints the TLS form. OpenSSL uses its QUIC form.
+- `SSL_trace` parses certificates with libcrypto's default library context. OpenSSL uses the context of the `SSL_CTX`.
+- The trace of a live handshake differs in its details from OpenSSL's, because BlazeSSL and OpenSSL send different handshake messages.
+- The record padding callback works for TLS 1.3 only. OpenSSL 3.5 and 4.0 call it for the records made with keys that were installed while it was set. A callback that is set later applies only after the next change of keys. OpenSSL before 3.5 calls it for every record while it is set. BlazeSSL does the same as the OpenSSL that it is built against.
+- OpenSSL before 3.5 does not report a TLS 1.3 middlebox change_cipher_spec that it reads to the message callback. BlazeSSL does not either, for the same builds. The builds from 3.0 to 3.4 are the ones that follow this rule.
+- The record padding callback replaces the block padding, as in OpenSSL. The padding that it gives is cut short so that the record stays within the largest one.
+- While the padding callback runs, `SSL_get_version` and `SSL_get_current_cipher` answer from the cipher suite of the record. `SSL_get_peer_certificate` and the peer chain getters return NULL then, because the connection is busy. OpenSSL answers them.
+- `SSL_set_block_padding` applies at once to the records that follow. OpenSSL 3.5 and 4.1 apply it at the next change of keys, as they do for the padding callback.
+- `SSL_set_record_padding_callback` returns 0 for a QUIC object, as OpenSSL 4 does. OpenSSL 3.0 sets the callback and returns 1 for a QUIC object.
+- A NULL `SSL` in `SSL_set_msg_callback`, or in `SSL_set_record_padding_callback` for OpenSSL 3.0, crashes OpenSSL. BlazeSSL does nothing then.
+- Next protocol negotiation (`SSL_CTX_set_next_protos_advertised_cb` and `SSL_CTX_set_next_proto_select_cb`) is refused.
 - `SSL_CTX_new_ex` refuses a property query. The providers do not supply the algorithms of BlazeSSL.
+- BlazeSSL does not compress certificates (RFC 8879). Some OpenSSL builds compress a certificate when the peer offers compression.
 - There are no compression methods. OpenSSL lists zlib when it is built with zlib, but it does not use zlib by default. `SSL_COMP_get_compression_methods` returns a list that the application set. No connection uses the list.
 - `SSL_config` and `SSL_CTX_config` read the file that `OPENSSL_CONF` names, or the default file, when they are called. OpenSSL uses the file that it loaded at start. The two differ if that file changed after start.
 - `SSL_set_read_ahead` only stores its value.
@@ -127,3 +171,29 @@ These differences apply to `SSL_set_quic_tls_cbs`:
   - The result of `SSL_want` when nothing waits.
   - The result of `SSL_has_pending` after the peer closed the connection.
   - `SSL_shutdown` with a write that is not finished. OpenSSL 3.0 breaks the connection in this case. The later releases only refuse the call.
+
+## Security callback
+
+- BlazeSSL asks the security callback about ciphers, groups, signature algorithms, TLS versions, session tickets, compression and the certificates that the application loads. The arguments are the ones OpenSSL gives.
+- A client asks before its first message. A server asks after it reads the client hello and before it answers. rustls chooses the suite, group and signature while the connection is borrowed, so the answers are used from the list that rustls gets. A refused item is never chosen.
+- BlazeSSL asks about every item that it may use, not only about the one that the peer chose. A callback that counts its calls sees more calls than with OpenSSL.
+- Each answer is kept for one handshake. BlazeSSL asks again after a certificate callback. The level, the callback or its answers can also change at another moment, for example in a message callback. Then the handshake goes on with the old answers. OpenSSL asks at each step.
+- The peer's signature scheme is checked against the refused schemes. The callback is asked about every scheme that BlazeSSL has, before the handshake starts.
+- A refused TLS version is removed from the versions that are offered. If no version is left, the handshake fails.
+- When `SSL_CTX_set_client_cert_cb`'s callback gives a certificate that is refused, the handshake goes on without it. OpenSSL also leaves an error on the queue, so `SSL_get_error` reports a failure there. BlazeSSL does not.
+- The callback is not asked about the peer's certificates. OpenSSL 3.0 to 4.1 does not ask either. The key sizes of the peer's certificates are checked by libcrypto, as before.
+- The callback is asked about the certificates that the application loads, with `SSL_CTX_use_certificate`, `SSL_use_certificate`, the file and ASN.1 functions, and the `cert_and_key` functions. `SSL_CTX_add1_chain_cert`, `SSL_CTX_add0_chain_cert` and the `set_chain` functions are checked when they are called, as OpenSSL does. `SSL_CTX_add_extra_chain_cert` is not checked when it is called, as in OpenSSL. BlazeSSL checks every chain that it can send when the connection is made. The leaf gets the end-entity check, and the other certificates get the CA check. OpenSSL makes that check when it sends the Certificate message, so a refused chain fails BlazeSSL earlier, before the ServerHello. The chains are checked again after a certificate callback.
+- At the default level 2, a certificate with a key of 80 bits or less is refused when it is loaded. An RSA key of 1024 bits is refused. OpenSSL does the same.
+- `SSL_CTX_get_security_callback` and `SSL_get_security_callback` give the default callback when none was set. A NULL callback sets the default too. OpenSSL would call a NULL pointer.
+- `SSL_get_security_callback(NULL)` and `SSL_get0_security_ex_data(NULL)` give NULL. OpenSSL dereferences NULL.
+- The default callback for `SSL_SECOP_VERSION` with a NULL `SSL` gives 0. OpenSSL 3.0 and 3.1 crash. OpenSSL 3.2 and later give 0.
+- `SSL_get1_supported_ciphers` asks the callback for each suite, as OpenSSL does.
+- A client asks `SSL_SECOP_CIPHER_CHECK` about the suite that the server chose, and fails if it is refused. The check comes when the ServerHello is read, before the client sends anything else. `SSL_SECOP_TMP_DH` is not asked, because BlazeSSL has no Diffie-Hellman suites. `SSL_SECOP_SIGALG_MASK` is asked: a TLS 1.2 suite whose authentication has no allowed signature is not offered. `SSL_SECOP_CA_MD` is asked for OpenSSL 3.0 to 3.4, and not for 3.5 and later.
+
+## Sendfile and extensions
+
+- `SSL_sendfile` fails in every case, with -1 and the "uninitialized" error, as OpenSSL does for a connection without kernel TLS. BlazeSSL has no kernel TLS.
+- `SSL_extension_supported` gives OpenSSL's table for the version of libcrypto that is loaded. BlazeSSL does not handle all of these types. Examples are `encrypt_then_mac`, `next_proto_neg`, `srp`, `use_srtp` and `compress_certificate`.
+- `SSL_check_chain` is not supported. OpenSSL's answer depends on the state of the handshake, the peer's algorithms and curves, and the purpose of each certificate. BlazeSSL cannot give that answer yet.
+- BlazeSSL does not implement the FFDHE, SM2, X448 and secp521r1 groups. OpenSSL's default list has them, and BlazeSSL does not ask the callback about them.
+- The callback is asked about each group once. OpenSSL asks about some groups more than once.

@@ -154,8 +154,198 @@ fn info() {
 
 #[test]
 #[ignore]
+fn finished() {
+    compare("finished");
+}
+
+#[test]
+#[ignore]
+fn max_fragment_settings() {
+    compare_with("max_fragment", &["settings"]);
+}
+
+#[test]
+#[ignore]
+fn max_fragment_tickets() {
+    compare_with("max_fragment", &["tickets"]);
+}
+
+#[test]
+#[ignore]
+fn max_fragment_cache() {
+    compare_with("max_fragment", &["cache"]);
+}
+
+#[test]
+#[ignore]
+fn max_fragment_tls13() {
+    compare_with("max_fragment", &["tls13"]);
+}
+
+#[test]
+#[ignore]
+fn max_fragment_wrong() {
+    compare_with("max_fragment", &["wrong"]);
+}
+
+/// The output that BlazeSSL gives when the server does not resume. OpenSSL 3.0 fails here
+/// because of a bug in its write buffers (see docs/manual/compatibility.md), so this case is
+/// compared with this text and not with OpenSSL.
+#[test]
+#[ignore]
+fn max_fragment_fresh_server() {
+    blazessl_only("max_fragment", &["fresh"], "TLS 1.2 tickets, first 3, second none, fresh server\n  first: codes 3, 3\n  second: handshake ok, reused 0, 0, codes 0, 0\n  client wrote 10000 (1 records, first 10024, last 10024, largest 10024), read 10000, same 1\n  server wrote 3000 (1 records, first 3024, last 3024, largest 3024), read 3000, same 1\nTLS 1.2 tickets, first 1, second 1, fresh server\n  first: codes 1, 1\n  second: handshake ok, reused 0, 0, codes 1, 1\n  client wrote 10000 (20 records, first 536, last 296, largest 536), read 10000, same 1\n  server wrote 3000 (6 records, first 536, last 464, largest 536), read 3000, same 1\nTLS 1.3, first 3, second none, fresh server\n  first: codes 3, 3\n  second: handshake ok, reused 0, 0, codes 0, 0\n  client wrote 10000 (1 records, first 10017, last 10017, largest 10017), read 10000, same 1\n  server wrote 3000 (1 records, first 3017, last 3017, largest 3017), read 3000, same 1\n");
+}
+
+#[test]
+#[ignore]
 fn padding() {
     compare("padding");
+}
+
+/// The padding callback. Its arguments, the records it pads, and the callback is not called for
+/// TLS 1.2 or after the keys are set.
+#[test]
+#[ignore]
+fn padding_callback() {
+    compare("padding_callback");
+}
+
+/// The message callback, in four groups. Each group is one comparison, so that a difference is short.
+#[test]
+#[ignore]
+fn messages_tls13() {
+    compare_args("messages", "messages_tls13", &["tls13"]);
+}
+
+#[test]
+#[ignore]
+fn messages_tls12() {
+    compare_args("messages", "messages_tls12", &["tls12"]);
+}
+
+#[test]
+#[ignore]
+fn messages_callbacks() {
+    compare_args("messages", "messages_callbacks", &["callbacks"]);
+}
+
+#[test]
+#[ignore]
+fn messages_failures() {
+    compare_args("messages", "messages_failures", &["failures"]);
+}
+
+#[test]
+#[ignore]
+fn messages_retry() {
+    compare_args("messages", "messages_retry", &["retry"]);
+}
+
+#[test]
+#[ignore]
+fn messages_client_cert_tls13() {
+    compare_args("messages", "messages_client_cert_tls13", &["clientcert13"]);
+}
+
+#[test]
+#[ignore]
+fn messages_client_cert_tls12() {
+    compare_args("messages", "messages_client_cert_tls12", &["clientcert12"]);
+}
+
+#[test]
+#[ignore]
+fn messages_resumption() {
+    compare_args("messages", "messages_resumption", &["resumption"]);
+}
+
+#[test]
+#[ignore]
+fn messages_key_update_notify() {
+    compare_args(
+        "messages",
+        "messages_key_update_notify",
+        &["keyupdate_notify"],
+    );
+}
+
+#[test]
+#[ignore]
+fn messages_key_update_request() {
+    compare_args(
+        "messages",
+        "messages_key_update_request",
+        &["keyupdate_request"],
+    );
+}
+
+/// SSL_trace. Fixed messages of every kind, on fresh objects and on connected ones.
+#[test]
+#[ignore]
+fn trace_direct() {
+    compare_first_difference("trace", "trace_direct", &["direct"]);
+}
+
+/// SSL_trace with each message cut at every length.
+#[test]
+#[ignore]
+fn trace_cut() {
+    compare_first_difference("trace", "trace_cut", &["cut"]);
+}
+
+/// SSL_trace as the message callback of a live handshake, with the hex dumps masked.
+#[test]
+#[ignore]
+fn trace_live() {
+    compare_first_difference("trace", "trace_live", &["live"]);
+}
+
+#[test]
+#[ignore]
+fn resumption() {
+    compare("resumption");
+}
+
+#[test]
+#[ignore]
+fn resumption_cache() {
+    compare("resumption_cache");
+}
+
+/// A session for another name, or for another cipher suite, is not resumed here. So the session of
+/// the new connection, and the ticket it makes, must not carry the application data of the first
+/// session. OpenSSL resumes these, so they are not compared with it.
+#[test]
+#[ignore]
+fn resumption_other() {
+    let program = build("resumption_cache", "resumption_cache_other");
+    let out = output(&program, &["other"], &library_path());
+    assert_eq!(out.matches("third: done 1").count(), 4, "{out}");
+    assert_eq!(out.matches("leak: ").count(), 4, "{out}");
+    for line in out.lines() {
+        if line.starts_with("[2]  generate") || line.starts_with("[3]  decrypt") {
+            assert!(!line.contains("tenant A"), "{out}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn security() {
+    compare("security");
+}
+
+#[test]
+#[ignore]
+fn extensions() {
+    compare("extensions");
+}
+
+#[test]
+#[ignore]
+fn chains() {
+    compare("chains");
 }
 
 #[test]
@@ -243,11 +433,57 @@ fn build(name: &str, output_name: &str) -> String {
     program
 }
 
+/// Build `tests/{name}.c` as `output_name`, and compare its output for `args` with each library.
+fn compare_args(name: &str, output_name: &str, args: &[&str]) {
+    let program = build(name, output_name);
+    let ours = library_path();
+    assert_eq!(output(&program, args, ""), output(&program, args, &ours));
+}
+
+/// Like `compare_args`, but a difference prints the first lines that differ, with the lines before
+/// them, so that the log shows it. The outputs must be equal, as with `compare_args`.
+fn compare_first_difference(name: &str, output_name: &str, args: &[&str]) {
+    let program = build(name, output_name);
+    let ours = library_path();
+    let expected = output(&program, args, "");
+    let actual = output(&program, args, &ours);
+    if expected == actual {
+        return;
+    }
+    let mut line = 0;
+    let (mut e, mut a) = (expected.lines(), actual.lines());
+    loop {
+        match (e.next(), a.next()) {
+            (Some(x), Some(y)) if x == y => line += 1,
+            (x, y) => {
+                eprintln!("first difference at line {}", line + 1);
+                eprintln!("OpenSSL: {x:?}");
+                eprintln!("BlazeSSL: {y:?}");
+                break;
+            }
+        }
+    }
+    panic!("outputs differ");
+}
+
 /// Build `tests/{name}.c`, and run it with each library.
 fn compare(name: &str) {
     let program = build(name, name);
     let ours = library_path();
     assert_eq!(output(&program, &[], ""), output(&program, &[], &ours));
+}
+
+/// Like `compare`, with arguments for the program.
+fn compare_with(name: &str, args: &[&str]) {
+    let program = build(name, &format!("{name}_{}", args.join("_")));
+    let ours = library_path();
+    assert_eq!(output(&program, args, ""), output(&program, args, &ours));
+}
+
+/// Run the program with BlazeSSL only, and check its output against `expected`.
+fn blazessl_only(name: &str, args: &[&str], expected: &str) {
+    let program = build(name, &format!("{name}_{}", args.join("_")));
+    assert_eq!(output(&program, args, &library_path()), expected);
 }
 
 fn library_path() -> String {

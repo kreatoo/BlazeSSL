@@ -19,6 +19,8 @@ use crate::msgs::message::{
     Message, MessagePayload, OutboundChunks, OutboundOpaqueMessage, OutboundPlainMessage,
     PlainMessage,
 };
+use crate::msg_trace::outbound_event;
+use crate::msgs::ccs::ChangeCipherSpecPayload;
 use crate::record_layer::PreEncryptAction;
 use crate::suites::{PartiallyExtractedSecrets, SupportedCipherSuite};
 #[cfg(feature = "tls12")]
@@ -30,6 +32,15 @@ use crate::{quic, record_layer};
 /// Connection state common to both client and server connections.
 pub struct CommonState {
     pub(crate) negotiated_version: Option<ProtocolVersion>,
+    /// The events of the message callback, while tracing is on. See `msg_trace`.
+    pub(crate) message_trace: Option<Vec<crate::msg_trace::MessageEvent>>,
+    pub(crate) message_trace_version: u16,
+    /// A TLS 1.3 middlebox compatibility change_cipher_spec that goes out before the client's next
+    /// message. OpenSSL sends it there, after the server's flight.
+    pub(crate) pending_middlebox_ccs: bool,
+    /// Whether the message callback and the padding callback behave as OpenSSL before 3.5 does. See
+    /// `set_openssl_before_3_5`.
+    pub(crate) openssl_before_3_5: bool,
     pub(crate) handshake_kind: Option<HandshakeKind>,
     pub(crate) external_psk_used: bool,
     /// The identity of the TLS1.2 PSK that authenticated the handshake.
@@ -60,10 +71,20 @@ pub struct CommonState {
     pub(crate) received_plaintext: ChunkVecBuffer,
     pub(crate) sendable_tls: ChunkVecBuffer,
     queued_key_update_message: Option<Vec<u8>>,
+    /// The message callback's events of the queued answer, which are reported when it is written.
+    queued_key_update_events: Vec<crate::msg_trace::MessageEvent>,
     /// The randoms of the handshake. They are zero until they are made or received, as in OpenSSL,
     /// and they stay after rustls drops its own copies at the end of the handshake.
     pub(crate) client_random: [u8; 32],
     pub(crate) server_random: [u8; 32],
+    /// The `verify_data` of our last `Finished`, and of the peer's, as `SSL_get_finished` and
+    /// `SSL_get_peer_finished` give them. Each is empty until its message is made or checked.
+    sent_finished: Vec<u8>,
+    received_finished: Vec<u8>,
+    /// The maximum fragment length code in force, from RFC 6066. `None` means no limit.
+    max_fragment_length: Option<u8>,
+    /// The last fatal alert that we queued, until `take_fatal_alert` takes it.
+    fatal_alert: Option<AlertDescription>,
 
     /// Protocol whose key schedule should be used. Unused for TLS < 1.3.
     pub(crate) protocol: Protocol,
@@ -79,6 +100,10 @@ impl CommonState {
     pub(crate) fn new(side: Side) -> Self {
         Self {
             negotiated_version: None,
+            message_trace: None,
+            message_trace_version: crate::msg_trace::default_version(side),
+            pending_middlebox_ccs: false,
+            openssl_before_3_5: false,
             handshake_kind: None,
             external_psk_used: false,
             psk_identity: None,
@@ -103,8 +128,13 @@ impl CommonState {
             received_plaintext: ChunkVecBuffer::new(Some(DEFAULT_RECEIVED_PLAINTEXT_LIMIT)),
             sendable_tls: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
             queued_key_update_message: None,
+            queued_key_update_events: Vec::new(),
             client_random: [0; 32],
             server_random: [0; 32],
+            sent_finished: Vec::new(),
+            received_finished: Vec::new(),
+            max_fragment_length: None,
+            fatal_alert: None,
             protocol: Protocol::Tcp,
             quic: quic::Quic::default(),
             enable_secret_extraction: false,
@@ -123,6 +153,45 @@ impl CommonState {
     /// The server's random in this connection, which is zero until its ServerHello is made.
     pub fn server_random(&self) -> [u8; 32] {
         self.server_random
+    }
+
+    /// The maximum fragment length code in force, or `None` for no limit.
+    pub fn max_fragment_length(&self) -> Option<u8> {
+        self.max_fragment_length
+    }
+
+    /// Make `code` the maximum fragment length, for what we send and what we accept. It replaces
+    /// the size given by `set_max_fragment_size`, as OpenSSL does.
+    pub(crate) fn set_max_fragment_length(&mut self, code: u8) -> Result<(), Error> {
+        let Some(length) = crate::max_fragment::length_of(code) else {
+            return Err(Error::BadMaxFragmentSize);
+        };
+        self.max_fragment_length = Some(code);
+        // Records are as large as the smaller of this and the size that was set already, as in
+        // OpenSSL, where `SSL_set_max_send_fragment` also limits the split size. The fragment size
+        // includes the record header, as in `set_max_fragment_size`.
+        let size = length.min(self.message_fragmenter.max_fragment_len());
+        self.set_max_fragment_size(Some(size + crate::msgs::fragmenter::PACKET_OVERHEAD))?;
+        self.record_layer.set_max_inbound(length);
+        Ok(())
+    }
+
+    /// The `verify_data` of our last `Finished`, which is empty until it is made.
+    pub fn sent_finished(&self) -> &[u8] {
+        &self.sent_finished
+    }
+
+    /// The `verify_data` of the peer's last `Finished`, which is empty until it is checked.
+    pub fn received_finished(&self) -> &[u8] {
+        &self.received_finished
+    }
+
+    pub(crate) fn set_sent_finished(&mut self, verify_data: &[u8]) {
+        self.sent_finished = verify_data.to_vec();
+    }
+
+    pub(crate) fn set_received_finished(&mut self, verify_data: &[u8]) {
+        self.received_finished = verify_data.to_vec();
     }
 
     /// Whether a `KeyUpdate` that answers the peer's request is waiting to be written. The next
@@ -464,7 +533,7 @@ impl CommonState {
     fn send_single_fragment(&mut self, m: OutboundPlainMessage<'_>) {
         if m.typ == ContentType::Alert {
             // Alerts are always sendable -- never quashed by a PreEncryptAction.
-            let em = self.record_layer.encrypt_outgoing(m);
+            let em = self.encrypt_traced(m);
             self.queue_tls_message(em);
             return;
         }
@@ -473,7 +542,7 @@ impl CommonState {
             return;
         }
 
-        let em = self.record_layer.encrypt_outgoing(m);
+        let em = self.encrypt_traced(m);
         self.queue_tls_message(em);
     }
 
@@ -575,11 +644,26 @@ impl CommonState {
     pub(crate) fn perhaps_write_key_update(&mut self) {
         if let Some(message) = self.queued_key_update_message.take() {
             self.sendable_tls.append(message);
+            // OpenSSL reports the answer when it writes it, not when the peer's request is read.
+            let events = core::mem::take(&mut self.queued_key_update_events);
+            if let Some(trace) = self.message_trace.as_mut() {
+                trace.extend(events);
+            }
         }
     }
 
     /// Send a raw TLS message, fragmenting it if needed.
     pub(crate) fn send_msg(&mut self, m: Message<'_>, must_encrypt: bool) {
+        if self.pending_middlebox_ccs && !matches!(m.payload, MessagePayload::ChangeCipherSpec(_)) {
+            self.pending_middlebox_ccs = false;
+            let ccs = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::ChangeCipherSpec(ChangeCipherSpecPayload {}),
+            };
+            self.send_msg(ccs, false);
+        }
+        // Taken before the message is moved. OpenSSL reports a message after its records.
+        let event = self.is_message_tracing().then(|| outbound_event(&m)).flatten();
         {
             if let Protocol::Quic = self.protocol {
                 if let MessagePayload::Alert(alert) = m.payload {
@@ -607,10 +691,15 @@ impl CommonState {
                 .message_fragmenter
                 .fragment_message(msg);
             for m in iter {
-                self.queue_tls_message(m.to_unencrypted_opaque());
+                let record = m.to_unencrypted_opaque();
+                self.trace_record_out(&record, None);
+                self.queue_tls_message(record);
             }
         } else {
             self.send_msg_encrypt(m.into());
+        }
+        if let Some((content_type, bytes)) = event {
+            self.trace_message_out(content_type, bytes);
         }
     }
 
@@ -703,7 +792,14 @@ impl CommonState {
         let m = Message::build_alert(AlertLevel::Fatal, desc);
         self.send_msg(m, self.record_layer.is_encrypting());
         self.sent_fatal_alert = true;
+        self.fatal_alert = Some(desc);
         err.into()
+    }
+
+    /// The fatal alert that was queued since the last call, if any. The caller reports it to the
+    /// application once it has been written.
+    pub fn take_fatal_alert(&mut self) -> Option<AlertDescription> {
+        self.fatal_alert.take()
     }
 
     /// Queues a fatal alert, for an error that the application found.
@@ -782,10 +878,7 @@ impl CommonState {
         }
 
         for m in fragments {
-            let em = self
-                .record_layer
-                .encrypt_outgoing(m)
-                .encode();
+            let em = self.encrypt_traced(m).encode();
 
             let len = em.len();
             outgoing_tls[written..written + len].copy_from_slice(&em);
@@ -806,6 +899,24 @@ impl CommonState {
     /// Pad the TLS 1.3 records that are written from now on to these block sizes, as OpenSSL does.
     pub(crate) fn set_block_padding(&mut self, block: usize, handshake: usize) {
         self.record_layer.set_padding(block, handshake);
+    }
+
+    /// Behave as OpenSSL before 3.5 does, where it differs. OpenSSL 3.0 does not report a TLS 1.3
+    /// middlebox change_cipher_spec that it reads to the message callback. It also calls the padding
+    /// callback for each record, whenever the callback is set, and not only for the keys that were
+    /// installed while it was set.
+    pub fn set_openssl_before_3_5(&mut self, on: bool) {
+        self.openssl_before_3_5 = on;
+        self.record_layer.set_padding_at_record(on);
+    }
+
+    /// Give the padding of each TLS 1.3 record from a callback, or remove the callback. The
+    /// callback replaces the block padding. See `RecordLayer::set_padding_callback`.
+    pub fn set_record_padding_callback(
+        &mut self,
+        callback: Option<record_layer::PaddingCallback>,
+    ) {
+        self.record_layer.set_padding_callback(callback);
     }
 
     pub(crate) fn get_alpn_protocol(&self) -> Option<&[u8]> {
@@ -866,11 +977,18 @@ impl CommonState {
 
     pub(crate) fn enqueue_key_update_notification(&mut self) {
         let message = PlainMessage::from(Message::build_key_update_notify());
+        let bytes = self.is_message_tracing().then(|| message.payload.bytes().to_vec());
+        let mark = self.message_trace.as_ref().map(Vec::len);
         self.queued_key_update_message = Some(
-            self.record_layer
-                .encrypt_outgoing(message.borrow_outbound())
-                .encode(),
+            self.encrypt_traced(message.borrow_outbound()).encode(),
         );
+        if let Some(bytes) = bytes {
+            self.trace_message_out(ContentType::Handshake, bytes);
+        }
+        // The events of the answer are held back until it is written.
+        if let (Some(mark), Some(trace)) = (mark, self.message_trace.as_mut()) {
+            self.queued_key_update_events = trace.split_off(mark);
+        }
     }
 
     pub(crate) fn received_tls13_change_cipher_spec(&mut self) -> Result<(), Error> {
@@ -1200,16 +1318,74 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
     }
 
     pub(crate) fn finish(self, common: &mut CommonState) {
-        common.send_msg(
-            Message {
-                version: match TLS13 {
-                    true => ProtocolVersion::TLSv1_3,
-                    false => ProtocolVersion::TLSv1_2,
-                },
-                payload: MessagePayload::HandshakeFlight(Payload::new(self.body)),
-            },
-            TLS13,
-        );
+        send_flight::<TLS13>(common, self.body);
+    }
+}
+
+/// Send the body of a flight. A connection with a message callback sends each message in its own
+/// records, as OpenSSL does, so that the callback sees each record. Otherwise the flight is one
+/// message, as it always was.
+fn send_flight<const TLS13: bool>(common: &mut CommonState, body: Vec<u8>) {
+    let version = match TLS13 {
+        true => ProtocolVersion::TLSv1_3,
+        false => ProtocolVersion::TLSv1_2,
+    };
+    if common.is_message_tracing() {
+        // A message that is not whole is sent as it is, so that nothing is lost.
+        let messages: Vec<Vec<u8>> = crate::msg_trace::split_handshake_messages(&body)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+        if !messages.is_empty() {
+            for message in messages {
+                common.send_msg(
+                    Message {
+                        version,
+                        payload: MessagePayload::HandshakeFlight(Payload::new(message)),
+                    },
+                    TLS13,
+                );
+            }
+            return;
+        }
+    }
+    common.send_msg(
+        Message {
+            version,
+            payload: MessagePayload::HandshakeFlight(Payload::new(body)),
+        },
+        TLS13,
+    );
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+
+    /// The records that a flight of two messages makes, with or without a message callback.
+    fn records_for(tracing: bool) -> usize {
+        let mut common = CommonState::new(Side::Server);
+        common.set_message_trace(tracing);
+        // a ServerHelloDone, and a Finished with a 12 byte body
+        let mut body = vec![14, 0, 0, 0];
+        body.extend([20, 0, 0, 12]);
+        body.extend([7; 12]);
+        send_flight::<true>(&mut common, body);
+        let mut records = 0;
+        while common.sendable_tls.pop().is_some() {
+            records += 1;
+        }
+        records
+    }
+
+    #[test]
+    fn a_flight_without_a_callback_is_one_record() {
+        assert_eq!(records_for(false), 1);
+    }
+
+    #[test]
+    fn a_flight_with_a_callback_has_a_record_per_message() {
+        assert_eq!(records_for(true), 2);
     }
 }
 

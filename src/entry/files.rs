@@ -42,10 +42,18 @@ entry! {
         file: *const c_char,
         file_type: c_int,
     ) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let file = try_cstr!(file);
         let password = object.get().password;
         let result = files::certificate(file, file_type, password)
+            .and_then(|cert| {
+                security::check_certs(
+                    security::LoadTarget::Ctx(raw.cast_const()),
+                    &[cert.as_ref()],
+                )
+                .map(|()| cert)
+            })
             .and_then(|cert| object.get_mut().stage_certificate_end_entity(cert));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -53,10 +61,16 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_use_certificate_chain_file(object: *mut SSL_CTX, file: *const c_char) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let file = try_cstr!(file);
         let password = object.get().password;
         let result = files::certificate_chain(file, password)
+            .and_then(|chain| {
+                let ders: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
+                security::check_certs(security::LoadTarget::Ctx(raw.cast_const()), &ders)
+                    .map(|()| chain)
+            })
             .and_then(|chain| object.get_mut().stage_certificate_full_chain(chain));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -107,10 +121,18 @@ entry! {
         file: *const c_char,
         file_type: c_int,
     ) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let file = try_cstr!(file);
         let password = object.get().password;
         let result = files::certificate(file, file_type, password)
+            .and_then(|cert| {
+                security::check_certs(
+                    security::LoadTarget::Ssl(raw.cast_const()),
+                    &[cert.as_ref()],
+                )
+                .map(|()| cert)
+            })
             .and_then(|cert| object.get_mut().stage_certificate_end_entity(cert));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -118,10 +140,16 @@ entry! {
 
 entry! {
     pub fn _SSL_use_certificate_chain_file(object: *mut SSL, file: *const c_char) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let file = try_cstr!(file);
         let password = object.get().password;
         let result = files::certificate_chain(file, password)
+            .and_then(|chain| {
+                let ders: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
+                security::check_certs(security::LoadTarget::Ssl(raw.cast_const()), &ders)
+                    .map(|()| chain)
+            })
             .and_then(|chain| object.get_mut().stage_certificate_full_chain(chain));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -178,8 +206,16 @@ entry! {
         len: c_int,
         der: *const c_uchar,
     ) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let result = files::certificate_asn1(der, c_long::from(len))
+            .and_then(|cert| {
+                security::check_certs(
+                    security::LoadTarget::Ctx(raw.cast_const()),
+                    &[cert.as_ref()],
+                )
+                .map(|()| cert)
+            })
             .and_then(|cert| object.get_mut().stage_certificate_end_entity(cert));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -187,8 +223,16 @@ entry! {
 
 entry! {
     pub fn _SSL_use_certificate_ASN1(object: *mut SSL, der: *const c_uchar, len: c_int) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let result = files::certificate_asn1(der, c_long::from(len))
+            .and_then(|cert| {
+                security::check_certs(
+                    security::LoadTarget::Ssl(raw.cast_const()),
+                    &[cert.as_ref()],
+                )
+                .map(|()| cert)
+            })
             .and_then(|cert| object.get_mut().stage_certificate_end_entity(cert));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -276,8 +320,15 @@ entry! {
         chain: *mut stack_st_X509,
         override_: c_int,
     ) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let result = files::cert_and_key_args(x509, pkey, chain).and_then(|(cert, key, chain)| {
+            {
+                let cert_der = cert.der_bytes();
+                let mut ders: Vec<&[u8]> = vec![&cert_der];
+                ders.extend(chain.iter().flatten().map(|c| c.as_ref()));
+                security::check_certs(security::LoadTarget::Ctx(raw.cast_const()), &ders)?;
+            }
             object
                 .get_mut()
                 .auth_keys
@@ -295,8 +346,15 @@ entry! {
         chain: *mut stack_st_X509,
         override_: c_int,
     ) -> c_int {
+        let raw = object;
         let object = try_clone_arc!(object);
         let result = files::cert_and_key_args(x509, pkey, chain).and_then(|(cert, key, chain)| {
+            {
+                let cert_der = cert.der_bytes();
+                let mut ders: Vec<&[u8]> = vec![&cert_der];
+                ders.extend(chain.iter().flatten().map(|c| c.as_ref()));
+                security::check_certs(security::LoadTarget::Ssl(raw.cast_const()), &ders)?;
+            }
             object
                 .get_mut()
                 .auth_keys

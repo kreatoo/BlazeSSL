@@ -72,6 +72,7 @@ use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr};
 use core::{fmt, mem, ptr};
 use std::ffi::CString;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
 
@@ -121,9 +122,11 @@ mod key_log;
 #[cfg(miri)]
 #[allow(non_camel_case_types, dead_code)]
 mod miri;
+mod msg_callback;
 mod not_thread_safe;
 mod psk;
 mod quic;
+mod resumption;
 mod session;
 mod sign;
 mod ticket;
@@ -612,6 +615,9 @@ impl SslSession {
         ret.extend_from_slice(&self.extra.ticket_lifetime_hint.to_le_bytes());
         ret.extend_from_slice(&self.extra.ticket.len().to_le_bytes());
         ret.extend_from_slice(&self.extra.ticket);
+        let appdata = self.extra.ticket_appdata.as_deref().unwrap_or_default();
+        ret.extend_from_slice(&appdata.len().to_le_bytes());
+        ret.extend_from_slice(appdata);
         ret
     }
 
@@ -701,6 +707,8 @@ impl SslSession {
         session.extra.ticket_lifetime_hint = c_ulong::from_le_bytes(lifetime_hint.try_into().ok()?);
         let (ticket, slice) = blob(slice)?;
         session.extra.ticket = ticket.to_vec();
+        let (appdata, slice) = blob(slice)?;
+        session.extra.ticket_appdata = (!appdata.is_empty()).then(|| appdata.to_vec());
         Some((session, slice))
     }
 
@@ -769,14 +777,19 @@ pub struct SslContext {
     caches: cache::SessionCaches,
     /// Whether connections may issue session tickets.
     tickets: bool,
-    ticket_state: Arc<std::sync::Mutex<ticket::TicketKeyState>>,
+    ticket_state: Arc<Mutex<ticket::TicketKeyState>>,
     num_tickets: usize,
+    /// From `SSL_CTX_set_not_resumable_session_callback`, and `SSL_CTX_set_generate_session_id`.
+    not_resumable_cb: resumption::NotResumableCb,
+    generate_session_id_cb: resumption::GenerateSessionIdCb,
     raw_options: u64,
     modes: c_long,
     read_ahead: c_long,
     max_cert_list: c_long,
     max_send_fragment: usize,
     split_send_fragment: usize,
+    /// From `SSL_set_tlsext_max_fragment_length`: 0 for none, or a code from 1 to 4.
+    max_fragment_mode: u8,
     /// The block sizes for TLS 1.3 records, from `SSL_set_block_padding_ex`.
     block_padding: usize,
     handshake_padding: usize,
@@ -799,6 +812,8 @@ pub struct SslContext {
     /// The client CA list, sent when requesting a client certificate.
     client_ca_names: Option<OwnedX509NameStack>,
     security_level: c_int,
+    sec_cb: Option<entry::security::SecCallback>,
+    sec_ex: *mut c_void,
     alpn: Vec<Vec<u8>>,
     /// The same list as the application gave it.
     alpn_wire: Vec<u8>,
@@ -823,7 +838,9 @@ pub struct SslContext {
     status_type: c_int,
     status_cb: ctrl_support::StatusCb,
     status_arg: *mut c_void,
+    msg_callback: entry::SSL_CTX_msg_cb_func,
     msg_callback_arg: *mut c_void,
+    record_padding_cb: entry::SSL_CTX_record_padding_cb_func,
     max_early_data: u32,
     refused_settings: RefusedSettings,
     ciphers: cipher_list::CipherConfig,
@@ -837,7 +854,7 @@ impl SslContext {
         // Only a method that can be a server issues tickets. Creating the keys calls
         // libcrypto's `RAND_bytes`, which miri cannot.
         let tickets = !method.server_versions.is_empty() && cfg!(not(miri));
-        let ticket_state = Arc::new(std::sync::Mutex::new(ticket::TicketKeyState::new()));
+        let ticket_state = Arc::new(Mutex::new(ticket::TicketKeyState::new()));
         let parsed_groups = ctrl_support::default_parsed_groups();
         Self {
             method,
@@ -847,12 +864,15 @@ impl SslContext {
             tickets,
             ticket_state,
             num_tickets: 2, // match OpenSSL default: see `man SSL_CTX_set_num_tickets`
+            not_resumable_cb: None,
+            generate_session_id_cb: None,
             raw_options: DEFAULT_OPTIONS,
             modes: SSL_MODE_AUTO_RETRY,
             read_ahead: 0,
             max_cert_list: 100 * 1024,
             max_send_fragment: 16384,
             split_send_fragment: 16384,
+            max_fragment_mode: 0,
             block_padding: 0,
             handshake_padding: 0,
             record_padding_arg: ptr::null_mut(),
@@ -869,6 +889,8 @@ impl SslContext {
             ca_names: Some(OwnedX509NameStack::empty()),
             client_ca_names: Some(OwnedX509NameStack::empty()),
             security_level: DEFAULT_SECURITY_LEVEL,
+            sec_cb: None,
+            sec_ex: ptr::null_mut(),
             alpn: vec![],
             alpn_wire: vec![],
             alpn_callback: callbacks::AlpnCallbackConfig::default(),
@@ -890,7 +912,9 @@ impl SslContext {
             status_type: -1,
             status_cb: None,
             status_arg: ptr::null_mut(),
+            msg_callback: None,
             msg_callback_arg: ptr::null_mut(),
+            record_padding_cb: None,
             max_early_data: 0,
             refused_settings: RefusedSettings::default(),
             ciphers: cipher_list::CipherConfig::default_config(),
@@ -1047,8 +1071,6 @@ impl SslContext {
 
     fn set_security_level(&mut self, level: c_int) {
         self.security_level = level;
-        self.refused_settings
-            .set(TOO_HIGH_SECURITY_LEVEL, level > MAX_SECURITY_LEVEL);
     }
 
     fn get_x509_store(&self) -> *mut X509_STORE {
@@ -1298,6 +1320,8 @@ struct Ssl {
     max_cert_list: c_long,
     max_send_fragment: usize,
     split_send_fragment: usize,
+    /// From `SSL_set_tlsext_max_fragment_length`: 0 for none, or a code from 1 to 4.
+    max_fragment_mode: u8,
     /// The block sizes for TLS 1.3 records, from `SSL_set_block_padding_ex`.
     block_padding: usize,
     handshake_padding: usize,
@@ -1306,6 +1330,9 @@ struct Ssl {
     max_pipelines: c_long,
     cert_flags: u32,
     num_tickets: usize,
+    /// Copied from the `SSL_CTX` by `SSL_new`, and set by `SSL_set_*`, as in OpenSSL.
+    not_resumable_cb: resumption::NotResumableCb,
+    generate_session_id_cb: resumption::GenerateSessionIdCb,
     mode: ConnMode,
     /// The pointer the application has for this object.
     pointer: *mut Self,
@@ -1321,6 +1348,11 @@ struct Ssl {
     verify_store: Option<OwnedX509Store>,
     chain_store: Option<OwnedX509Store>,
     security_level: c_int,
+    refusals: entry::security::Refusals,
+    /// The reason when a certificate chain that the callback refused was chosen.
+    chain_failure: Arc<Mutex<Option<c_int>>>,
+    sec_cb: Option<entry::security::SecCallback>,
+    sec_ex: *mut c_void,
     alpn: Vec<Vec<u8>>,
     /// The same list as the application gave it.
     alpn_wire: Vec<u8>,
@@ -1357,7 +1389,9 @@ struct Ssl {
     client_sigalgs: Option<Vec<SignatureScheme>>,
     client_cert_types: Option<Vec<u8>>,
     status_type: c_int,
+    msg_callback: entry::SSL_CTX_msg_cb_func,
     msg_callback_arg: *mut c_void,
+    record_padding_cb: entry::SSL_CTX_record_padding_cb_func,
     status_exts: *mut c_void,
     status_ids: *mut c_void,
     debug_arg: *mut c_void,
@@ -1390,6 +1424,12 @@ struct Ssl {
     /// Whether rustls has a `KeyUpdate` that answers the peer, and has not written it.
     peer_key_update: bool,
     randoms: connection::Randoms,
+    /// The negotiated cipher suite, kept for the callbacks that run while the connection is busy.
+    suite_snapshot: Option<CipherSuite>,
+    /// The message callback's events that have not been called yet, in order.
+    msg_events: std::collections::VecDeque<rustls::MessageEvent>,
+    /// Whether a call is already passing `msg_events` to the callback.
+    msg_draining: bool,
 }
 
 /// The connection of an `SSL`, in the state that the next call needs.
@@ -1411,6 +1451,10 @@ impl Ssl {
     fn new(ctx: ContextRef) -> Self {
         let inner = ctx.get();
         Self {
+            refusals: entry::security::Refusals::default(),
+            chain_failure: Default::default(),
+            sec_cb: None,
+            sec_ex: ptr::null_mut(),
             ctx: ctx.clone(),
             method: inner.method,
             session_ctx: ctx.clone(),
@@ -1422,12 +1466,15 @@ impl Ssl {
             max_cert_list: inner.max_cert_list,
             max_send_fragment: inner.max_send_fragment,
             split_send_fragment: inner.split_send_fragment,
+            max_fragment_mode: inner.max_fragment_mode,
             block_padding: inner.block_padding,
             handshake_padding: inner.handshake_padding,
             record_padding_arg: inner.record_padding_arg,
             max_pipelines: inner.max_pipelines,
             cert_flags: inner.cert_flags,
             num_tickets: inner.num_tickets,
+            not_resumable_cb: inner.not_resumable_cb,
+            generate_session_id_cb: inner.generate_session_id_cb,
             mode: inner.method.mode(),
             pointer: ptr::null_mut(),
             verify_mode: inner.verify_mode,
@@ -1472,11 +1519,13 @@ impl Ssl {
             client_sigalgs: inner.client_sigalgs.clone(),
             client_cert_types: inner.client_cert_types.clone(),
             status_type: inner.status_type,
+            msg_callback: inner.msg_callback,
             msg_callback_arg: inner.msg_callback_arg,
+            record_padding_cb: inner.record_padding_cb,
             status_exts: ptr::null_mut(),
             status_ids: ptr::null_mut(),
             debug_arg: ptr::null_mut(),
-            local_sig: Arc::new(std::sync::Mutex::new(None)),
+            local_sig: Arc::new(Mutex::new(None)),
             ocsp_resp: ctrl_support::OwnedOsslBuf::default(),
             peer_groups: Vec::new(),
             hello_bytes: Vec::new(),
@@ -1498,6 +1547,9 @@ impl Ssl {
             key_update: connection::SSL_KEY_UPDATE_NONE,
             peer_key_update: false,
             randoms: connection::Randoms::default(),
+            suite_snapshot: None,
+            msg_events: std::collections::VecDeque::new(),
+            msg_draining: false,
         }
     }
 
@@ -1531,6 +1583,10 @@ impl Ssl {
         {
             // these are part of the certificate settings, in OpenSSL's terms
             let ctx = ctx.get();
+            // As ssl_cert_dup does: the callback and the level come with the context.
+            self.security_level = ctx.security_level;
+            self.sec_cb = ctx.sec_cb;
+            self.sec_ex = ctx.sec_ex;
             self.sigalgs.clone_from(&ctx.sigalgs);
             self.client_sigalgs.clone_from(&ctx.client_sigalgs);
             self.client_cert_types.clone_from(&ctx.client_cert_types);
@@ -1552,7 +1608,7 @@ impl Ssl {
     }
 
     fn get_groups(&self) -> Vec<&'static dyn SupportedKxGroup> {
-        self.groups.clone()
+        self.filter_groups(self.groups.clone())
     }
 
     /// `SSL_set_max_send_fragment`, as rustls wants it: including the record header, and
@@ -1561,16 +1617,23 @@ impl Ssl {
         (self.max_send_fragment < 16384).then_some(self.max_send_fragment + 5)
     }
 
+    /// The maximum fragment length code that the client offers, if it offers one.
+    fn max_fragment_length(&self) -> Option<u8> {
+        (self.max_fragment_mode != 0).then_some(self.max_fragment_mode)
+    }
+
     /// Cipher suites in the order the connection should prefer them.
     fn cipher_suites(&self) -> Vec<rustls::SupportedCipherSuite> {
         self.cipher_suites_for(self.psk_suites_allowed())
     }
 
     fn cipher_suites_for(&self, psk: bool) -> Vec<rustls::SupportedCipherSuite> {
-        match &self.cipher_override {
+        let mut suites = match &self.cipher_override {
             Some(ciphers) => ciphers.rustls_suites(psk),
             None => self.ctx.get().ciphers.rustls_suites(psk),
-        }
+        };
+        suites.retain(|suite| !self.cipher_refused(u16::from(suite.suite())));
+        suites
     }
 
     /// Whether this connection may use the PSK suites. As in OpenSSL, a client needs a client
@@ -1583,15 +1646,6 @@ impl Ssl {
                 self.psk_client.client.is_some() || self.psk_server.server.is_some()
             }
         }
-    }
-
-    /// Whether the cipher list has nothing but PSK suites, which this connection may not use.
-    pub(crate) fn only_psk_suites(&self) -> bool {
-        let all = self.cipher_suites_for(true);
-        !all.is_empty()
-            && all.iter().all(|suite| {
-                SslCipher::find_by_id(suite.suite()).is_some_and(|cipher| cipher.is_psk())
-            })
     }
 
     /// The application made a client with a method for servers, or the other way around.
@@ -1723,7 +1777,7 @@ impl Ssl {
         self.peer_group_ids = client_group_ids;
         self.raw_client_ciphers = client_ciphers;
         let groups = groups_for_client(
-            &self.groups,
+            &self.server_groups(self.server_version() == ProtocolVersion::TLSv1_3),
             &self.group_tuples,
             &self.peer_groups,
             &self.hello.key_shares,
@@ -1914,8 +1968,6 @@ impl Ssl {
 
     fn set_security_level(&mut self, level: c_int) {
         self.security_level = level;
-        self.refused_settings
-            .set(TOO_HIGH_SECURITY_LEVEL, level > MAX_SECURITY_LEVEL);
     }
 
     fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<verifier::Verifier> {
@@ -1942,6 +1994,8 @@ impl Ssl {
             chain_callback: ctx.chain_callback,
             sigalgs: self.sigalgs.clone(),
             client_sigalgs: self.client_sigalgs.clone(),
+            refused_schemes: self.refused_schemes(),
+            refused_offers: self.signing_refused_schemes(),
             max_cert_list: self.max_cert_list,
             root_hint_subjects,
             status: (!self.is_server() && self.status_type == TLSEXT_STATUSTYPE_OCSP).then_some(
@@ -2014,7 +2068,7 @@ impl Ssl {
 
         let (config, server_name, schemes) = client_session::client_config(self)?;
         let params = self.quic.as_mut().map(quic::Quic::send_params);
-        let transport = client_session::offering(schemes, || match params {
+        let mut transport = client_session::offering(schemes, || match params {
             None => {
                 ClientConnection::new(config, server_name).map(|conn| Connection::from(conn).into())
             }
@@ -2028,8 +2082,22 @@ impl Ssl {
         })
         .map_err(error::Error::from_rustls)?;
 
+        if let quic::Transport::Tls(conn) = &mut transport {
+            conn.set_message_trace_version(self.highest_client_version());
+        }
         self.conn = ConnState::Client(transport);
         Ok(())
+    }
+
+    /// The highest version that the client offers. OpenSSL reports it before a version is negotiated.
+    fn highest_client_version(&self) -> u16 {
+        let versions = self
+            .versions
+            .reduce_versions(self.method.client_versions, self.raw_options);
+        versions
+            .ok()
+            .and_then(|versions| versions.iter().map(|v| u16::from(v.version)).max())
+            .unwrap_or(0x0303)
     }
 
     /// Take out the accepted client hello, with what is needed to answer it.
@@ -2039,6 +2107,12 @@ impl Ssl {
         self.refused_settings.check()?;
 
         let provider = self.server_crypto_provider();
+        if provider.kx_groups.is_empty() {
+            return Err(error::Error::ssl(match self.server_version() {
+                ProtocolVersion::TLSv1_3 => error::NO_SUITABLE_KEY_SHARE,
+                _ => error::NO_SHARED_CIPHER,
+            }));
+        }
         let verifier = self.verifier(provider.clone());
 
         let extra_chain: Vec<CertificateDer<'static>> = self
@@ -2054,6 +2128,9 @@ impl Ssl {
             self.local_sig.clone(),
         );
         policy.version = Some(self.server_version());
+        policy.refused = self.signing_refused_schemes();
+        policy.refused_leaves = self.refusals.leaves.clone();
+        policy.failure = self.chain_failure.clone();
         if policy.prefer_server {
             policy.suites = self
                 .cipher_suites()
@@ -2074,9 +2151,10 @@ impl Ssl {
             .server_resolver_with(&extra_chain, policy, status)
             .ok_or_else(|| error::Error::ssl(error::NO_SHARED_CIPHER))?;
 
-        let versions = self
+        let mut versions = self
             .versions
             .reduce_versions(self.method.server_versions, self.raw_options)?;
+        versions.retain(|v| !self.version_refused(u16::from(v.version)));
         // Such as a list of PSK suites without a callback for them.
         let has_suite = provider.cipher_suites.iter().any(|suite| {
             versions
@@ -2113,8 +2191,8 @@ impl Ssl {
                 has_servername_callback: self.ctx.get().servername_callback.cb.is_some(),
             });
 
-        // "Session tickets are disabled" from level 3, see `SSL_CTX_set_security_level`.
-        if self.raw_options & SSL_OP_NO_TICKET == 0 && self.security_level < 3 {
+        // The security callback decides about tickets. The default refuses them from level 3.
+        if self.raw_options & SSL_OP_NO_TICKET == 0 && !self.ticket_refused() {
             // As in OpenSSL, the keys and the timeout are not changed by `SSL_set_SSL_CTX`.
             let ctx = self.session_ctx.get();
             if ctx.tickets {
@@ -2129,6 +2207,15 @@ impl Ssl {
         config.send_tls13_tickets = self.num_tickets;
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
         config.session_storage = cache.clone();
+        // As in OpenSSL, the callback of the `SSL` is used if it has one, else that of the `SSL_CTX`.
+        let generate = self
+            .generate_session_id_cb
+            .or(self.session_ctx.get().generate_session_id_cb);
+        config.resumption = Some(Arc::new(resumption::ServerHooks::new(
+            cache.clone(),
+            self.not_resumable_cb,
+            generate,
+        )));
         // Without a certificate, a PSK is the only way to authenticate. See `psk::ServerCallbacks`.
         let hint = self.psk_hint.as_ref().map(|hint| hint.to_bytes().to_vec());
         config.external_psk = self
@@ -2322,6 +2409,10 @@ impl Ssl {
     }
 
     fn get_negotiated_cipher_suite_id(&self) -> Option<CipherSuite> {
+        // While the connection is busy, a callback sees the suite from the last snapshot.
+        if let ConnState::Busy = self.conn {
+            return self.suite_snapshot;
+        }
         self.conn()
             .and_then(|conn| conn.negotiated_cipher_suite())
             .map(|suite| suite.suite())
@@ -2562,11 +2653,6 @@ const DEFAULT_SECURITY_LEVEL: c_int = 2;
 const TLSEXT_STATUSTYPE_OCSP: c_int = 1;
 const SSL_MODE_NO_AUTO_CHAIN: c_long = 0x8;
 
-/// Everything rustls has is good for 128 bits of security, which is level 3. Higher levels would
-/// have to exclude some cipher suites and groups, which we cannot do yet.
-const MAX_SECURITY_LEVEL: c_int = 3;
-const TOO_HIGH_SECURITY_LEVEL: &str = "security level above 3";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2578,15 +2664,28 @@ mod tests {
     #[test]
     fn default_groups_follow_openssl_order() {
         #[cfg(not(ossl_abi = "4"))]
-        assert_eq!(
-            names(&ctrl_support::default_parsed_groups().groups),
-            [
-                NamedGroup::X25519MLKEM768,
-                NamedGroup::X25519,
-                NamedGroup::secp256r1,
-                NamedGroup::secp384r1,
-            ]
-        );
+        {
+            // The hybrid group is in the default list from OpenSSL 3.5, see `default_group_list`.
+            let pq = unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000;
+            let expected: &[NamedGroup] = if pq {
+                &[
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                    NamedGroup::secp384r1,
+                ]
+            } else {
+                &[
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                    NamedGroup::secp384r1,
+                ]
+            };
+            assert_eq!(
+                names(&ctrl_support::default_parsed_groups().groups),
+                expected
+            );
+        }
         #[cfg(ossl_abi = "4")]
         assert_eq!(
             names(&ctrl_support::default_parsed_groups().groups),
@@ -2660,7 +2759,12 @@ mod tests {
     fn server_chooses_for_the_version() {
         let theirs = [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1];
         let chosen = choose_for(&theirs, false, ProtocolVersion::TLSv1_3);
-        assert_eq!(names(&chosen), [NamedGroup::X25519MLKEM768]);
+        let pq = unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000;
+        let expected = match pq {
+            true => [NamedGroup::X25519MLKEM768],
+            false => [NamedGroup::secp384r1],
+        };
+        assert_eq!(names(&chosen), expected);
         let chosen = choose_for(&theirs, false, ProtocolVersion::TLSv1_2);
         assert_eq!(names(&chosen), [NamedGroup::secp384r1]);
     }

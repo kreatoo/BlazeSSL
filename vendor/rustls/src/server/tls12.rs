@@ -124,6 +124,14 @@ mod client_hello {
             // which is passed to start_resumption and concludes
             // our handling of the ClientHello.
             //
+            // As in OpenSSL, an empty ticket extension is shown to the ticketer, whose callback sees
+            // `SSL_TICKET_EMPTY`. The answer is not used: the session ID is looked up below.
+            if matches!(client_hello.session_ticket, Some(ClientSessionTicket::Request))
+                && self.config.ticketer.enabled()
+            {
+                let _ = self.config.ticketer.decrypt(&[]);
+            }
+
             let mut ticket_received = false;
             let resume_data = client_hello
                 .session_ticket
@@ -186,11 +194,44 @@ mod client_hello {
                     .and_then(|key| key.get_ocsp()),
             };
 
-            // A PSK session is not stored, so it gets no session ID. Other sessions get one as before.
-            if psk_suite || !self.config.session_storage.can_cache() {
+            // As in OpenSSL, the application is asked before a session ID is made and before
+            // ServerHello. A PSK session is never stored, so it is not asked about.
+            let forward_secure = matches!(
+                self.suite.kx,
+                KeyExchangeAlgorithm::DHE
+                    | KeyExchangeAlgorithm::ECDHE
+            );
+            let refuse_ticket = match &self.config.resumption {
+                Some(resumption) if !psk_suite => resumption.not_resumable(forward_secure),
+                _ => false,
+            };
+
+            // A PSK session is not stored, so it gets no session ID. The others are asked for one, as
+            // OpenSSL asks its callback, which refuses one when a ticket is expected.
+            if psk_suite {
                 self.session_id = SessionId::empty();
-            } else if self.session_id.is_empty() && !ticket_received {
-                self.session_id = SessionId::random(self.config.provider.secure_random)?;
+            } else if self.session_id.is_empty() {
+                self.session_id = match &self.config.resumption {
+                    Some(resumption) => match resumption.session_id()? {
+                        Some(id) => SessionId::from_bytes(&id).ok_or_else(|| {
+                            Error::General("session ID has a bad length".to_owned())
+                        })?,
+                        None => SessionId::empty(),
+                    },
+                    None => {
+                        let ticket_expected = client_hello.session_ticket.is_some()
+                            && self.config.ticketer.enabled();
+                        if ticket_expected || !self.config.session_storage.can_cache() {
+                            SessionId::empty()
+                        } else {
+                            SessionId::random(self.config.provider.secure_random)?
+                        }
+                    }
+                };
+            }
+            // As OpenSSL, the application makes the ID, but ServerHello has none while the cache is off.
+            if !self.config.session_storage.can_cache() {
+                self.session_id = SessionId::empty();
             }
 
             // As in OpenSSL, an empty hint is no hint, and a hint longer than a PSK identity is refused.
@@ -232,6 +273,7 @@ mod client_hello {
                 None,
                 &self.randoms,
                 self.extra_exts,
+                refuse_ticket,
             )?;
 
             // A PSK suite has no certificate, and it sends its own ServerKeyExchange, which may be
@@ -322,6 +364,7 @@ mod client_hello {
                 Some(&resumedata),
                 &self.randoms,
                 self.extra_exts,
+                false,
             )?;
             flight.finish(cx.common);
 
@@ -382,12 +425,14 @@ mod client_hello {
         resumedata: Option<&persist::ServerSessionValue>,
         randoms: &ConnectionRandoms,
         extra_exts: ServerExtensionsInput<'static>,
+        refuse_ticket: bool,
     ) -> Result<bool, Error> {
         let mut ep = hs::ExtensionProcessing::new(extra_exts);
         ep.process_common(config, cx, ocsp_response, hello, resumedata)?;
         ep.process_tls12(config, hello, using_ems);
-        // A PSK session is not stored, so no ticket is issued for it, and none is acknowledged.
-        if suite.is_psk() {
+        // A PSK session is not stored, so no ticket is issued for it, and none is acknowledged. The
+        // application may also refuse a ticket, see `ServerResumption::not_resumable`.
+        if suite.is_psk() || refuse_ticket {
             ep.send_ticket = false;
             ep.extensions.session_ticket_ack = None;
         }
@@ -965,6 +1010,7 @@ fn get_server_connection_value_tls12(
         0,
     );
 
+    v.max_fragment_length = cx.common.max_fragment_length();
     if using_ems {
         v.set_extended_ms_used();
     }
@@ -1020,6 +1066,7 @@ fn emit_finished(
 ) {
     let vh = transcript.current_hash();
     let verify_data = secrets.server_verify_data(&vh);
+    common.set_sent_finished(&verify_data);
     let verify_data_payload = Payload::new(verify_data);
 
     let f = Message {
@@ -1059,6 +1106,7 @@ impl State<ServerConnectionData> for ExpectFinished {
 
         let vh = self.transcript.current_hash();
         let expect_verify_data = self.secrets.client_verify_data(&vh);
+        cx.common.set_received_finished(&expect_verify_data);
 
         let _fin_verified =
             match ConstantTimeEq::ct_eq(&expect_verify_data[..], finished.bytes()).into() {
