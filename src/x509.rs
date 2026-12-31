@@ -114,7 +114,7 @@ impl OwnedX509Stack {
     }
 
     /// Owned reference of item at `index`.
-    fn item(&self, index: usize) -> OwnedX509 {
+    pub fn item(&self, index: usize) -> OwnedX509 {
         let donate = self.borrowed_item(index);
         unsafe { X509_up_ref(donate) };
         OwnedX509::new(donate)

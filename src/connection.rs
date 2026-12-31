@@ -245,6 +245,8 @@ struct Io<'a> {
     _callbacks: SslCallbackContext,
     /// The message callback's events for alerts that were sent without a rustls connection.
     early_events: Vec<MessageEvent>,
+    /// The connection keeps no events for the message callback, so there are none to take.
+    quiet: bool,
 }
 
 impl<'a> Io<'a> {
@@ -261,14 +263,22 @@ impl<'a> Io<'a> {
         let padding = inner
             .record_padding_cb
             .map(|callback| PaddingHook::new(inner.pointer, callback, inner.record_padding_arg));
+        // After the handshake nothing changes while neither callback is set, or was set before. This
+        // runs for each read and write.
+        let hooked = tracing || padding.is_some();
+        let settled = inner.snapshot_is_final && !hooked && !inner.hooks_installed;
+        inner.hooks_installed = hooked;
         let mut io = Self {
             ssl,
             conn: mem::replace(&mut inner.conn, ConnState::Busy),
             bio: inner.bio.take(),
             _callbacks: SslCallbackContext::new(inner.pointer),
             early_events: Vec::new(),
+            quiet: settled,
         };
-        io.install_callbacks(tracing, padding);
+        if !settled {
+            io.install_callbacks(tracing, padding);
+        }
         Ok(io)
     }
 
@@ -290,6 +300,9 @@ impl<'a> Io<'a> {
     /// Take the events of the message callback: those of the connection, then those of the alerts
     /// that were sent without one.
     fn take_message_events(&mut self) -> Vec<MessageEvent> {
+        if self.quiet {
+            return mem::take(&mut self.early_events);
+        }
         let mut events = match &mut self.conn {
             ConnState::Client(Transport::Tls(conn))
             | ConnState::Server(Transport::Tls(conn), _) => conn.take_message_events(),
@@ -404,7 +417,44 @@ impl<'a> Io<'a> {
             return Ok(());
         }
 
+        let handshaking = conn.is_handshaking();
         let processed = conn.process_new_packets();
+        if handshaking {
+            self.check_handshake()?;
+        }
+        let Some(conn) = self.established() else {
+            return Ok(());
+        };
+        match processed {
+            Ok(state) => {
+                if state.peer_has_closed() {
+                    let is_tls13 = conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
+                    let mut ssl = self.ssl.get_mut();
+                    ssl.shutdown_flags.set_received();
+                    ssl.status.close_record_kept = is_tls13;
+                }
+                Ok(())
+            }
+            Err(rustls::Error::AlertReceived(alert)) => {
+                self.tell_application(Info::AlertReceived(alert));
+                Err(Stop::Alert(alert))
+            }
+            Err(err) => {
+                // rustls has an alert for the peer. The first error is the one to report. It is
+                // reported to the application once it is written, as OpenSSL does.
+                let flushed = self.send_and_flush();
+                let alert = self.established().and_then(|conn| conn.take_fatal_alert());
+                if let (Ok(()), Some(alert)) = (flushed, alert) {
+                    self.tell_application(Info::AlertSent(alert));
+                }
+                Err(Stop::from_rustls(err))
+            }
+        }
+    }
+
+    /// What the handshake decided while rustls processed messages, and rustls cannot be told.
+    fn check_handshake(&mut self) -> Result<(), Stop> {
+        let (conn, _) = self.both()?;
         let kind = conn.handshake_kind();
         // The client's check of the suite that the server chose, as OpenSSL does it.
         let chosen = conn
@@ -437,34 +487,7 @@ impl<'a> Io<'a> {
         if mem::take(&mut self.ssl.get_mut().status.client_cert_failed) {
             return Err(self.abort(error::CALLBACK_FAILED));
         }
-        let Some(conn) = self.established() else {
-            return Ok(());
-        };
-        match processed {
-            Ok(state) => {
-                if state.peer_has_closed() {
-                    let is_tls13 = conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
-                    let mut ssl = self.ssl.get_mut();
-                    ssl.shutdown_flags.set_received();
-                    ssl.status.close_record_kept = is_tls13;
-                }
-                Ok(())
-            }
-            Err(rustls::Error::AlertReceived(alert)) => {
-                self.tell_application(Info::AlertReceived(alert));
-                Err(Stop::Alert(alert))
-            }
-            Err(err) => {
-                // rustls has an alert for the peer. The first error is the one to report. It is
-                // reported to the application once it is written, as OpenSSL does.
-                let flushed = self.send_and_flush();
-                let alert = self.established().and_then(|conn| conn.take_fatal_alert());
-                if let (Ok(()), Some(alert)) = (flushed, alert) {
-                    self.tell_application(Info::AlertSent(alert));
-                }
-                Err(Stop::from_rustls(err))
-            }
-        }
+        Ok(())
     }
 
     /// End a handshake because of what resumption found. rustls has no way to be told.
@@ -592,6 +615,9 @@ impl<'a> Io<'a> {
     /// after each round, so the callback sees the events during the call, and the queue stays short.
     /// Without events, which is always so without a callback, this does nothing.
     fn restart(mut self) -> Result<Self, Stop> {
+        if self.quiet && self.early_events.is_empty() {
+            return Ok(self);
+        }
         let events = self.take_message_events();
         if events.is_empty() {
             return Ok(self);
@@ -609,11 +635,22 @@ impl Io<'_> {
     fn put_back(&mut self) {
         let mut inner = self.ssl.get_mut();
         inner.conn = mem::replace(&mut self.conn, ConnState::Nothing);
-        let snapshot = snapshot_of(&inner.conn);
-        if let Some((randoms, answer, suite)) = snapshot {
+        // Only a `KeyUpdate` can change after the handshake. This runs for each read and write.
+        if inner.snapshot_is_final {
+            if let ConnState::Client(Transport::Tls(tls))
+            | ConnState::Server(Transport::Tls(tls), _) = &inner.conn
+            {
+                inner.peer_key_update = tls.key_update_answer_pending();
+            }
+        } else if let Some((randoms, answer, suite)) = snapshot_of(&inner.conn) {
             inner.randoms = randoms;
             inner.peer_key_update = answer;
             inner.suite_snapshot = suite;
+            inner.snapshot_is_final = match &inner.conn {
+                ConnState::Client(Transport::Tls(tls))
+                | ConnState::Server(Transport::Tls(tls), _) => !tls.is_handshaking(),
+                _ => false,
+            };
         }
         // keep a `BIO` that a callback has set in the meantime
         match (&mut inner.bio, &mut self.bio) {
@@ -826,7 +863,9 @@ impl NotThreadSafe<Ssl> {
                 let _ = io.send();
             }
             io.receive_data()?;
-            io = io.restart()?;
+            if !io.quiet {
+                io = io.restart()?;
+            }
         }
     }
 
@@ -1120,6 +1159,7 @@ impl NotThreadSafe<Ssl> {
             ssl.shutdown_flags.set(0);
             ssl.key_update = SSL_KEY_UPDATE_NONE;
             ssl.randoms = Randoms::default();
+            ssl.snapshot_is_final = false;
             ssl.peer_key_update = false;
             ssl.forget_peer();
             ssl.session_state.reset(unclosed.is_some());
@@ -1536,11 +1576,17 @@ impl NotThreadSafe<Ssl> {
             self.get_mut().status.callbacks_done = 2;
         }
 
+        // A failure of an earlier handshake on this `SSL` is out of date.
+        if let Ok(mut failure) = self.get().chain_failure.lock() {
+            *failure = None;
+        }
         let cert = self.get().cert_callback.clone();
-        self.check_answer(cert.invoke())?;
-        // The certificate callback may have set certificates, an extra chain or the security
-        // callback, so everything is asked again, now that nothing is borrowed.
-        self.plan_server_security();
+        if cert.cb.is_some() {
+            self.check_answer(cert.invoke())?;
+            // The callback may have set the security callback, the level or the lists, so everything is
+            // asked again, now that nothing is borrowed.
+            self.plan_server_security();
+        }
         Ok(())
     }
 

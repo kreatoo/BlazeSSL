@@ -17,9 +17,11 @@ use rustls::sign;
 use rustls::{NamedGroup, ProtocolVersion};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
+use crate::callbacks::SslCallbackContext;
 use crate::ctrl_support::{
     is_rsa_pss_pss, StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
 };
+use crate::entry::security::{refusal_of_chain, CheckedCert};
 use crate::error;
 use crate::evp_pkey::{
     ecdsa_sha256, ecdsa_sha384, ecdsa_sha512, ed25519, rsa_pkcs1_sha256, rsa_pkcs1_sha384,
@@ -48,8 +50,6 @@ pub struct SigningPolicy {
     pub suites: Vec<u16>,
     /// Schemes that the security callback refused, which we do not sign with.
     pub refused: Vec<SignatureScheme>,
-    /// Certificate chains that the callback refused, by leaf, with OpenSSL's reason.
-    pub refused_leaves: Vec<(Vec<u8>, c_int)>,
     /// Set when the chosen chain was refused, so that the connection fails with the reason.
     pub failure: Arc<Mutex<Option<c_int>>>,
 }
@@ -68,7 +68,6 @@ impl SigningPolicy {
             chain_store: None,
             suites: Vec::new(),
             refused: Vec::new(),
-            refused_leaves: Vec::new(),
             failure: Default::default(),
         }
     }
@@ -438,31 +437,6 @@ impl CertifiedKeySet {
             .any(|item| item.constructed.is_some())
     }
 
-    /// The chains that a handshake may send, one for each key, as `ResolverByAlgorithm` builds
-    /// them: a configured chain with the extra chain, or one built from the store.
-    pub fn candidate_chains(
-        &self,
-        extra_chain: &[CertificateDer<'static>],
-        store: Option<&OwnedX509Store>,
-    ) -> Vec<Vec<CertificateDer<'static>>> {
-        self.by_algorithm
-            .values()
-            .filter_map(|item| item.constructed.as_ref())
-            .map(|constructed| {
-                let mut chain = constructed.rustls_chain.clone();
-                if chain.len() == 1 {
-                    chain.extend(extra_chain.iter().cloned());
-                }
-                if let (1, Some(store)) = (chain.len(), store) {
-                    if let Some(built) = build_chain(store, &chain[0]) {
-                        chain = built;
-                    }
-                }
-                chain
-            })
-            .collect()
-    }
-
     pub fn server_resolver_with(
         &self,
         extra_chain: &[CertificateDer<'static>],
@@ -658,6 +632,8 @@ pub(super) struct OpenSslCertifiedKey {
     key: EvpPkey,
     openssl_chain: OwnedX509Stack,
     rustls_chain: Vec<CertificateDer<'static>>,
+    /// The same certificates, as the security callback is asked about them.
+    checked: Arc<Vec<(CertificateDer<'static>, CheckedCert)>>,
 }
 
 impl OpenSslCertifiedKey {
@@ -665,9 +641,16 @@ impl OpenSslCertifiedKey {
         chain: Vec<CertificateDer<'static>>,
         key: EvpPkey,
     ) -> Result<Self, error::Error> {
+        let openssl_chain = OwnedX509Stack::from_rustls(&chain)?;
+        let checked = chain
+            .iter()
+            .enumerate()
+            .map(|(index, der)| (der.clone(), CheckedCert::new(openssl_chain.item(index))))
+            .collect();
         Ok(Self {
             key,
-            openssl_chain: OwnedX509Stack::from_rustls(&chain)?,
+            openssl_chain,
+            checked: Arc::new(checked),
             rustls_chain: chain,
         })
     }
@@ -682,6 +665,7 @@ impl OpenSslCertifiedKey {
 struct Candidate {
     key: EvpPkey,
     chain: Vec<CertificateDer<'static>>,
+    checked: Arc<Vec<(CertificateDer<'static>, CheckedCert)>>,
     precompressed: Vec<Arc<rustls::compress::PrecompressedCertificate>>,
 }
 
@@ -713,6 +697,7 @@ impl ResolverByAlgorithm {
                 Candidate {
                     key: constructed.key.clone(),
                     chain,
+                    checked: constructed.checked.clone(),
                     precompressed: item.precompressed.clone(),
                 },
             );
@@ -743,35 +728,29 @@ impl ResolverByAlgorithm {
         })
     }
 
-    /// Whether the callback refused the chain that `candidate` would send. If so, the connection
-    /// fails with that reason, as OpenSSL fails at the Certificate message.
-    fn refuse_chain(&self, candidate: &Candidate) -> bool {
-        let leaf = candidate.chain.first().map(|cert| cert.as_ref());
-        let reason = leaf.and_then(|leaf| {
-            self.policy
-                .refused_leaves
-                .iter()
-                .find(|(der, _)| der.as_slice() == leaf)
-                .map(|(_, reason)| *reason)
-        });
-        match reason {
-            Some(reason) => {
-                if let Ok(mut failure) = self.policy.failure.lock() {
-                    *failure = Some(reason);
-                }
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn certified_key(&self, candidate: &Candidate, scheme: SignatureScheme) -> sign::CertifiedKey {
+    /// What is sent for `candidate`. None if the security callback refuses the chain. Then the
+    /// connection fails with that reason, as OpenSSL fails at the Certificate message. The callback is
+    /// asked here, where the chain is complete. rustls also comes here for a handshake that it then
+    /// resumes, so this must be cheap.
+    fn certified_key(
+        &self,
+        candidate: &Candidate,
+        scheme: SignatureScheme,
+    ) -> Option<sign::CertifiedKey> {
         let mut chain = candidate.chain.clone();
         // A certificate without any configured chain gets one from the store.
         if let (1, Some(store)) = (chain.len(), &self.policy.chain_store) {
             if let Some(built) = build_chain(store, &chain[0]) {
                 chain = built;
             }
+        }
+        if let Some(reason) =
+            refusal_of_chain(SslCallbackContext::ssl_ptr(), &chain, &candidate.checked)
+        {
+            if let Ok(mut failure) = self.policy.failure.lock() {
+                *failure = Some(reason);
+            }
+            return None;
         }
         let mut key = sign::CertifiedKey::new(
             chain,
@@ -782,7 +761,7 @@ impl ResolverByAlgorithm {
             }),
         );
         key.precompressed = candidate.precompressed.clone();
-        key
+        Some(key)
     }
 }
 
@@ -818,9 +797,8 @@ impl ResolvesClientCert for ResolverByAlgorithm {
                 !ecdsa(candidate) || candidate.key.curve().is_some()
             }),
         });
-        chosen
-            .filter(|(candidate, _)| !self.refuse_chain(candidate))
-            .map(|(candidate, scheme)| Arc::new(self.certified_key(candidate, scheme)))
+        let (candidate, scheme) = chosen?;
+        self.certified_key(candidate, scheme).map(Arc::new)
     }
 }
 
@@ -865,10 +843,7 @@ impl ResolvesServerCert for ResolverByAlgorithm {
                 })?
         };
 
-        if self.refuse_chain(candidate) {
-            return None;
-        }
-        let mut certified = self.certified_key(candidate, scheme);
+        let mut certified = self.certified_key(candidate, scheme)?;
         if let Some(status) = self.status.filter(|status| status.cb.is_some()) {
             let end_entity = certified.cert.first()?.clone();
             // rustls asks again after a hello retry request, and OpenSSL calls the callback

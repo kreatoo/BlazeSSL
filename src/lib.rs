@@ -1457,6 +1457,10 @@ struct Ssl {
     randoms: connection::Randoms,
     /// The negotiated cipher suite, kept for the callbacks that run while the connection is busy.
     suite_snapshot: Option<CipherSuite>,
+    /// The handshake is over, so `randoms` and `suite_snapshot` do not change any more.
+    snapshot_is_final: bool,
+    /// The message or the record padding callback was set when rustls last ran.
+    hooks_installed: bool,
     /// The message callback's events that have not been called yet, in order.
     msg_events: std::collections::VecDeque<rustls::MessageEvent>,
     /// Whether a call is already passing `msg_events` to the callback.
@@ -1588,6 +1592,8 @@ impl Ssl {
             peer_key_update: false,
             randoms: connection::Randoms::default(),
             suite_snapshot: None,
+            snapshot_is_final: false,
+            hooks_installed: false,
             msg_events: std::collections::VecDeque::new(),
             msg_draining: false,
         }
@@ -2196,7 +2202,6 @@ impl Ssl {
         );
         policy.version = Some(self.server_version());
         policy.refused = self.signing_refused_schemes();
-        policy.refused_leaves = self.refusals.leaves.clone();
         policy.failure = self.chain_failure.clone();
         if policy.prefer_server {
             policy.suites = self

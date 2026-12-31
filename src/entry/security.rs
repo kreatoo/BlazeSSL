@@ -23,16 +23,6 @@ use crate::not_thread_safe::NotThreadSafe;
 use crate::{ConnState, Ssl, SslCipher};
 use openssl_sys::{OpenSSL_version_num, X509};
 
-/// Whether the callback refuses one of the chains of `leaf`, for `Refusals::leaves`.
-impl Refusals {
-    pub(crate) fn leaf_refusal(&self, leaf: &[u8]) -> Option<c_int> {
-        self.leaves
-            .iter()
-            .find(|(der, _)| der == leaf)
-            .map(|(_, reason)| *reason)
-    }
-}
-
 extern "C" {
     fn X509_get_extension_flags(x: *const X509) -> u32;
     fn X509_get_signature_info(
@@ -272,8 +262,6 @@ entry! {
 #[derive(Clone, Default)]
 pub(crate) struct Refusals {
     items: Vec<(c_int, u16)>,
-    /// Certificate chains that the callback refused, by their leaf, with OpenSSL's reason.
-    pub(crate) leaves: Vec<(Vec<u8>, c_int)>,
 }
 
 impl Refusals {
@@ -289,7 +277,6 @@ impl Refusals {
 
     pub(crate) fn clear(&mut self) {
         self.items.clear();
-        self.leaves.clear();
     }
 }
 
@@ -553,12 +540,14 @@ impl Ssl {
 impl NotThreadSafe<Ssl> {
     /// Ask the questions for a client, before its first message is made.
     pub(crate) fn plan_client_security(&self) {
+        if let Ok(mut failure) = self.get().chain_failure.lock() {
+            *failure = None;
+        }
         self.get_mut().refusals.clear();
         let queries = client_queries(&self.get());
         let unknown = unknown_suites(&self.get());
         self.ask_and_keep(queries);
         self.refuse_all(CIPHER_SUPPORTED, unknown);
-        self.ask_chains();
     }
 
     /// Ask about the versions of a server's method before its first message, as OpenSSL checks the
@@ -599,7 +588,6 @@ impl NotThreadSafe<Ssl> {
         let unknown = unknown_suites(&self.get());
         self.ask_and_keep(queries);
         self.refuse_all(CIPHER_SUPPORTED, unknown);
-        self.ask_chains();
     }
 
     /// Refuse each of `ids` for `op`.
@@ -610,47 +598,11 @@ impl NotThreadSafe<Ssl> {
         }
     }
 
-    /// Ask the callback about each certificate chain that we may send, with no borrow held. A
-    /// refused leaf keeps its reason, and fails a handshake that chooses it.
-    pub(crate) fn ask_chains(&self) {
-        if let Ok(mut failure) = self.get().chain_failure.lock() {
-            *failure = None;
-        }
-        let (chains, hook, ssl) = {
-            let ssl = self.get();
-            let extra: Vec<CertificateDer<'static>> = ssl
-                .ctx
-                .get()
-                .extra_chain_certs
-                .as_ref()
-                .map(|certs| certs.to_rustls())
-                .unwrap_or_default();
-            let store = ssl.auto_chain_store();
-            (
-                ssl.auth_keys.candidate_chains(&extra, store.as_ref()),
-                (ssl.sec_cb, ssl.sec_ex),
-                ssl.pointer,
-            )
-        };
-        let mut refused = Vec::new();
-        for chain in chains {
-            let ders: Vec<&[u8]> = chain.iter().map(|cert| cert.as_ref()).collect();
-            let leaf = chain[0].as_ref().to_vec();
-            match first_refusal(hook, (ssl.cast_const(), ptr::null()), &ders, true) {
-                Ok(None) => {}
-                Ok(Some(reason)) => refused.push((leaf, reason)),
-                // A chain that cannot be checked is refused, not let through.
-                Err(_) => refused.push((leaf, error::from_lib(error::LIB_ASN1))),
-            }
-        }
-        self.get_mut().refusals.leaves = refused;
-    }
-
     /// Ask each question with no borrow held, then keep the refused answers.
     fn ask_and_keep(&self, queries: Vec<(c_int, Item)>) {
-        let (cb, ex, ssl) = {
+        let (cb, ex, ssl, level) = {
             let ssl = self.get();
-            (ssl.sec_cb, ssl.sec_ex, ssl.pointer)
+            (ssl.sec_cb, ssl.sec_ex, ssl.pointer, ssl.security_level)
         };
         let mask_ids: Vec<u16> = queries
             .iter()
@@ -667,7 +619,11 @@ impl NotThreadSafe<Ssl> {
                 nid,
                 other,
             };
-            if !call((cb, ex), (ssl.cast_const(), ptr::null()), query) {
+            let allowed = match cb {
+                Some(_) => call((cb, ex), (ssl.cast_const(), ptr::null()), query),
+                None => default_allows(level, true, op, bits, nid, other),
+            };
+            if !allowed {
                 refused.push((op, item.id()));
             }
         }
@@ -738,54 +694,112 @@ pub(crate) enum LoadTarget {
     Ssl(*const SSL),
 }
 
+/// A parsed certificate, with the security bits of its key. A key and its chain keep these, because
+/// parsing takes longer than the rest of a resumed handshake.
+#[derive(Debug)]
+pub(crate) struct CheckedCert {
+    x509: OwnedX509,
+    bits: c_int,
+}
+
+// SAFETY: we only read the certificate, and libcrypto's reference counts and caches are thread safe.
+// The application's callback gets it too. As in OpenSSL, that is one object for all connections.
+unsafe impl Send for CheckedCert {}
+unsafe impl Sync for CheckedCert {}
+
+impl CheckedCert {
+    pub(crate) fn new(x509: OwnedX509) -> Self {
+        let bits = match x509.public_key() {
+            // SAFETY: the key is ours.
+            Some(key) => unsafe { openssl_sys::EVP_PKEY_get_security_bits(key.borrow_ref()) },
+            None => -1,
+        };
+        Self { x509, bits }
+    }
+
+    /// None if it does not parse.
+    pub(crate) fn parse(der: &[u8]) -> Option<Self> {
+        OwnedX509::parse_der(der).map(Self::new)
+    }
+}
+
+/// The reason for which the callback refuses `cert`, if it does.
+fn refusal_of(hook: Hook, targets: Targets, cert: &CheckedCert, is_ee: bool) -> Option<c_int> {
+    let (op, reason) = match is_ee {
+        true => (EE_KEY, EE_KEY_TOO_SMALL),
+        false => (CA_KEY, CA_KEY_TOO_SMALL),
+    };
+    let x509 = cert.x509.borrow_ref().cast();
+    let query = Query {
+        op,
+        bits: cert.bits,
+        nid: 0,
+        other: x509,
+    };
+    if !call(hook, targets, query) {
+        return Some(reason);
+    }
+    // SAFETY: no arguments.
+    if unsafe { OpenSSL_version_num() } < 0x3050_0000 {
+        return check_digest(hook.0, hook.1, targets, x509);
+    }
+    None
+}
+
 /// The first certificate of `ders` that the callback refuses, with OpenSSL's reason. The first
 /// is the end entity when `ee_first` is set, and every other one is a CA certificate. A certificate
 /// that does not parse is an error.
 fn first_refusal(
-    hook: (Option<SecCallback>, *mut c_void),
-    targets: (*const SSL, *const SSL_CTX),
+    hook: Hook,
+    targets: Targets,
     ders: &[&[u8]],
     ee_first: bool,
 ) -> Result<Option<c_int>, Error> {
-    // SAFETY: no arguments.
-    let ask_digest = unsafe { OpenSSL_version_num() } < 0x3050_0000;
     for (index, der) in ders.iter().enumerate() {
-        let mut p = der.as_ptr();
-        let x509 = unsafe { openssl_sys::d2i_X509(ptr::null_mut(), &mut p, der.len() as _) };
-        if x509.is_null() {
-            return Err(Error::ssl(error::from_lib(error::LIB_ASN1)));
-        }
-        // The wrapper takes its own reference, then the one from `d2i_X509` is given up.
-        let owned = OwnedX509::new_incref(x509);
-        unsafe { openssl_sys::X509_free(x509) };
-        let bits = match owned.public_key() {
-            Some(key) => unsafe { openssl_sys::EVP_PKEY_get_security_bits(key.borrow_ref()) },
-            None => -1,
-        };
-        let (op, reason) = match index == 0 && ee_first {
-            true => (EE_KEY, EE_KEY_TOO_SMALL),
-            false => (CA_KEY, CA_KEY_TOO_SMALL),
-        };
-        let cert = owned.borrow_ref().cast();
-        let query = Query {
-            op,
-            bits,
-            nid: 0,
-            other: cert,
-        };
-        if !call(hook, targets, query) {
+        let cert =
+            CheckedCert::parse(der).ok_or_else(|| Error::ssl(error::from_lib(error::LIB_ASN1)))?;
+        if let Some(reason) = refusal_of(hook, targets, &cert, index == 0 && ee_first) {
             return Ok(Some(reason));
-        }
-        if ask_digest {
-            if let Some(reason) = check_digest(hook.0, hook.1, targets, cert) {
-                return Ok(Some(reason));
-            }
         }
     }
     Ok(None)
 }
 
-/// The target of the certificate checks, and its callback.
+/// `ssl_security_cert_chain`, for a chain that `ssl` is about to send: OpenSSL's reason if the
+/// callback refuses it. The callback, or the level, is the one of this moment. The caller must hold
+/// no borrow of the `SSL`.
+///
+/// `known` has the certificates that are parsed already, with their encodings. Others, such as those
+/// of an extra chain, are parsed here.
+pub(crate) fn refusal_of_chain(
+    ssl: *const SSL,
+    chain: &[CertificateDer<'_>],
+    known: &[(CertificateDer<'static>, CheckedCert)],
+) -> Option<c_int> {
+    // Without the object nothing can be asked, so nothing is allowed.
+    let Ok((hook, targets)) = targets_of(LoadTarget::Ssl(ssl)) else {
+        return Some(EE_KEY_TOO_SMALL);
+    };
+    for (index, der) in chain.iter().enumerate() {
+        let parsed;
+        let cert = match known.iter().find(|(known, _)| known == der) {
+            Some((_, cert)) => cert,
+            None => match CheckedCert::parse(der.as_ref()) {
+                Some(cert) => {
+                    parsed = cert;
+                    &parsed
+                }
+                // A chain that cannot be checked is refused, not let through.
+                None => return Some(error::from_lib(error::LIB_ASN1)),
+            },
+        };
+        if let Some(reason) = refusal_of(hook, targets, cert, index == 0) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 /// The callback and its extra data, and the `SSL` and context that are given to it.
 type Hook = (Option<SecCallback>, *mut c_void);
 type Targets = (*const SSL, *const SSL_CTX);

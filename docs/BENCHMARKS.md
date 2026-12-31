@@ -92,6 +92,39 @@ rustls on its own needs about 530 ns for 1 KiB with AES-256. It gets a header an
 With large records, rustls alone is about 10% slower than OpenSSL. It copies the data one more time. Its unbuffered
 API does not copy. It is as fast as OpenSSL there.
 
+## After the new features, December 2026
+
+Many features were added: pre-shared keys, security rules, message callbacks, DANE, certificate compression and
+Certificate Transparency. This made handshakes and small reads slower. Two changes repaired most of it. The table shows
+the speed relative to OpenSSL 3.5, on the same machine. Each value is the median of five rounds. The column "With
+features" comes from an earlier run on the same day.
+
+| | Before the features | With features | Repaired |
+|---|---:|---:|---:|
+| Send, TLS 1.3 AES-256-GCM | 1.02 | 1.04 | 1.02 |
+| Receive, TLS 1.3 AES-256-GCM | 0.92 | 0.91 | 0.91 |
+| Receive, TLS 1.3 AES-128-GCM | 0.90 | 0.88 | 0.90 |
+| Receive, 1 KiB at a time | 0.88 | 0.87 | 0.89 |
+| Full handshake, TLS 1.3, ECDSA, server | 1.84 | 0.90 | 1.75 |
+| Full handshake, TLS 1.3, ECDSA, client | 1.11 | 1.10 | 1.08 |
+| Resumed with a ticket, TLS 1.3, server | 1.92 | 0.84 | 1.93 |
+| Resumed with a ticket, TLS 1.3, client | 2.29 | 2.14 | 2.20 |
+| Resumed with a ticket, TLS 1.2, server | 1.55 | 0.33 | 1.32 |
+| Resumed with a ticket, TLS 1.2, client | 1.42 | 1.10 | 1.24 |
+| Resumed with a session id, TLS 1.2, server | 1.61 | 0.29 | 1.34 |
+| Resumed with a session id, TLS 1.2, client | 1.70 | 1.25 | 1.45 |
+
+A process with 1000 connections peaks at 59 MB. Before the features, it peaked at 57 MB. OpenSSL peaks at 90 MB.
+
+These were the causes:
+
+- **The security rules.** For each handshake, the server parsed its certificates again to ask the security callback
+  about them. This also happened for resumed handshakes. Now the parsed certificates are kept with the key.
+- **Reads and writes.** Each call prepared the message and padding callbacks, and copied data of the handshake. Now a
+  call does this only during the handshake, or when a callback is set.
+
+Resumption with TLS 1.2 is still 13% to 17% slower than before the features. It is faster than OpenSSL.
+
 ## New processes
 
 A program that makes one short connection, such as `curl` or `psql`, also pays for one-time work of the process. The

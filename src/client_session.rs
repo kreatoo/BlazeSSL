@@ -354,7 +354,6 @@ impl CurrentResolver {
                     _ => None,
                 });
             policy.chain_store = inner.auto_chain_store();
-            policy.refused_leaves = inner.refusals.leaves.clone();
             policy.refused = inner.signing_refused_schemes();
             policy.failure = inner.chain_failure.clone();
             inner.auth_keys.client_resolver_with(&extra_chain, policy)?
