@@ -385,6 +385,7 @@ mod tests {
             .with_single_cert(server_cert(), server_key())
             .unwrap();
         config.max_early_data_size = 1024;
+        config.early_data_read = true;
 
         let SupportedCipherSuite::Tls13(suite) =
             super::provider::cipher_suite::TLS13_AES_128_GCM_SHA256

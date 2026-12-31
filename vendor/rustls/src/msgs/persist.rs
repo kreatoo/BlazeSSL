@@ -39,12 +39,15 @@ impl<T> Retrieved<T> {
     }
 }
 
+/// The age of a ticket in whole seconds, as OpenSSL's `tls_construct_ctos_psk` takes it: one
+/// second less than the difference, so that the server never sees a larger age than its own.
+fn ticket_age_secs(epoch: u64, now: u64) -> u64 {
+    now.saturating_sub(epoch).saturating_sub(1)
+}
+
 impl Retrieved<&Tls13ClientSessionValue> {
     pub(crate) fn obfuscated_ticket_age(&self) -> u32 {
-        let age_secs = self
-            .retrieved_at
-            .as_secs()
-            .saturating_sub(self.value.common.epoch);
+        let age_secs = ticket_age_secs(self.value.common.epoch, self.retrieved_at.as_secs());
         // nb. tickets have an upper age limit of ~7 days, well short of the 49 days here
         let age_millis = u32::try_from(age_secs)
             .unwrap_or(u32::MAX)
@@ -72,6 +75,7 @@ impl<T> core::ops::Deref for Retrieved<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct Tls13ClientSessionValue {
     suite: &'static Tls13CipherSuite,
     age_add: u32,
@@ -80,6 +84,8 @@ pub struct Tls13ClientSessionValue {
     quic_params: PayloadU16,
     /// The maximum fragment length code of the connection that made the session.
     pub(crate) max_fragment_length: Option<u8>,
+    /// The ALPN protocol of the connection that made the session, if it had one.
+    pub(crate) alpn: Option<PayloadU8>,
 }
 
 impl Tls13ClientSessionValue {
@@ -110,6 +116,7 @@ impl Tls13ClientSessionValue {
             ),
             quic_params: PayloadU16::new(Vec::new()),
             max_fragment_length: None,
+            alpn: None,
         }
     }
 
@@ -147,6 +154,21 @@ impl Tls13ClientSessionValue {
     }
 }
 
+impl Tls13ClientSessionValue {
+    /// Sets the time the session was made, in seconds since the epoch, which the age of the ticket
+    /// is measured from. The client sets it from the session's time, as OpenSSL does.
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.common.epoch = epoch;
+    }
+
+    /// Whether the ticket is too old to offer at `now`: its age is more than its lifetime hint, as
+    /// OpenSSL's `tls_construct_ctos_psk` checks it (a hint of 0 allows no age).
+    pub(crate) fn is_too_old(&self, now: UnixTime) -> bool {
+        let age = ticket_age_secs(self.common.epoch, now.as_secs());
+        age > u64::from(self.common.lifetime_secs)
+    }
+}
+
 impl core::ops::Deref for Tls13ClientSessionValue {
     type Target = ClientSessionCommon;
 
@@ -164,6 +186,7 @@ impl fmt::Debug for Tls13ClientSessionValue {
             common,
             quic_params,
             max_fragment_length: _,
+            alpn: _,
         } = self;
 
         f.debug_struct("Tls13ClientSessionValue")
@@ -355,7 +378,8 @@ static MAX_TICKET_LIFETIME: u32 = 7 * 24 * 60 * 60;
 /// the maximum ticket lifetime period.  This encompasses TCP retransmission
 /// times in case packet loss occurs when the client sends the ClientHello
 /// or receives the NewSessionTicket, _and_ actual clock skew over this period.
-static MAX_FRESHNESS_SKEW_MS: u32 = 60 * 1000;
+/// OpenSSL's `TICKET_AGE_ALLOWANCE`, in milliseconds.
+static TICKET_AGE_ALLOWANCE_MS: u32 = 10 * 1000;
 
 // --- Server types ---
 pub struct ServerSessionValue {
@@ -371,6 +395,9 @@ pub struct ServerSessionValue {
     pub(crate) age_obfuscation_offset: u32,
     /// The maximum fragment length code that the session was made with.
     pub(crate) max_fragment_length: Option<u8>,
+    /// The most early data that a ticket of this session allows, as the server's
+    /// `max_early_data_size` was when the ticket was made. 0 means none.
+    pub(crate) early_data_size: u32,
     freshness: Option<bool>,
 }
 
@@ -388,6 +415,7 @@ impl fmt::Debug for ServerSessionValue {
             creation_time_sec,
             age_obfuscation_offset,
             max_fragment_length: _,
+            early_data_size: _,
             freshness,
         } = self;
         f.debug_struct("ServerSessionValue")
@@ -438,6 +466,7 @@ impl Codec<'_> for ServerSessionValue {
         self.max_fragment_length
             .unwrap_or(0)
             .encode(bytes);
+        self.early_data_size.encode(bytes);
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
@@ -475,6 +504,7 @@ impl Codec<'_> for ServerSessionValue {
         let age_obfuscation_offset = u32::read(r)?;
         let code = u8::read(r)?;
         let max_fragment_length = crate::max_fragment::length_of(code).map(|_| code);
+        let early_data_size = u32::read(r)?;
 
         Ok(Self {
             sni,
@@ -488,6 +518,7 @@ impl Codec<'_> for ServerSessionValue {
             creation_time_sec,
             age_obfuscation_offset,
             max_fragment_length,
+            early_data_size,
             freshness: None,
         })
     }
@@ -517,8 +548,14 @@ impl ServerSessionValue {
             creation_time_sec: creation_time.as_secs(),
             age_obfuscation_offset,
             max_fragment_length: None,
+            early_data_size: 0,
             freshness: None,
         }
+    }
+
+    /// The most early data that a ticket of this session allows.
+    pub(crate) fn early_data_size(&self) -> u32 {
+        self.early_data_size
     }
 
     /// The maximum fragment length code that the session was made with, if any.
@@ -542,9 +579,13 @@ impl ServerSessionValue {
             .saturating_sub(self.creation_time_sec) as u32)
             .saturating_mul(1000);
 
-        let age_difference = server_age_ms.abs_diff(client_age_ms);
-
-        self.freshness = Some(age_difference <= MAX_FRESHNESS_SKEW_MS);
+        // As OpenSSL's `tls_parse_ctos_psk`: the age may be at most a second more than ours, and
+        // at least `TICKET_AGE_ALLOWANCE_MS` less than that.
+        let expire = server_age_ms.saturating_add(1000);
+        self.freshness = Some(
+            client_age_ms <= expire
+                && client_age_ms.saturating_add(TICKET_AGE_ALLOWANCE_MS) >= expire,
+        );
         self
     }
 

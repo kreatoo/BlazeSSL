@@ -17,8 +17,8 @@ use std::sync::Arc;
 use openssl_sys::{
     ERR_clear_error, SSL_ERROR_NONE, SSL_ERROR_SSL, SSL_ERROR_SYSCALL, SSL_ERROR_WANT_ACCEPT,
     SSL_ERROR_WANT_CLIENT_HELLO_CB, SSL_ERROR_WANT_CONNECT, SSL_ERROR_WANT_READ,
-    SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN, SSL_MODE_AUTO_RETRY,
-    SSL_MODE_ENABLE_PARTIAL_WRITE,
+    SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN,
+    SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, SSL_MODE_AUTO_RETRY, SSL_MODE_ENABLE_PARTIAL_WRITE,
 };
 use rustls::quic::Space;
 use rustls::server::AcceptedAlert;
@@ -31,7 +31,9 @@ use crate::cache::SingleServerCache;
 use crate::callbacks::{Info, Refusal, SslCallbackContext};
 use crate::client_session;
 use crate::ctrl_support;
+use crate::early_data::{self, EarlyStep, ReadState, WriteState};
 use crate::error::{self, Error};
+use crate::key_log;
 use crate::msg_callback::{PaddingHook, OPENSSL_BEFORE_3_5};
 use crate::not_thread_safe::NotThreadSafe;
 use crate::quic::{self, Event, Quic, Transport};
@@ -869,6 +871,266 @@ impl NotThreadSafe<Ssl> {
         }
     }
 
+    /// `SSL_read_early_data`. Early data is read here, and not by `read`, so it never comes out as
+    /// normal data. See `early_data.rs` for the rules.
+    pub fn read_early(&self, buffer: &mut [u8]) -> Result<EarlyStep, c_int> {
+        self.operation(|| self.read_early_step(buffer))
+    }
+
+    fn read_early_step(&self, buffer: &mut [u8]) -> Result<EarlyStep, Stop> {
+        self.check_read_early()?;
+        if let Err(stop) = self.prepare_handshake().and_then(|()| self.answer_hello()) {
+            let mut ssl = self.get_mut();
+            if matches!(
+                ssl.conn,
+                ConnState::Nothing | ConnState::Accepting(_) | ConnState::Accepted(_)
+            ) {
+                ssl.early.read = ReadState::AcceptRetry;
+            }
+            return Err(stop);
+        }
+        loop {
+            let mut io = Io::begin(self)?;
+            io.send_and_flush()?;
+            let (accepted, read, pending) = {
+                let (conn, _) = io.both()?;
+                let Connection::Server(server) = conn else {
+                    return Err(Stop::Refused(Error::ssl(
+                        error::SHOULD_NOT_HAVE_BEEN_CALLED,
+                    )));
+                };
+                if !server.is_early_data_accepted() {
+                    (false, 0, false)
+                } else if buffer.is_empty() {
+                    (true, 0, true)
+                } else {
+                    let read = match server.early_data() {
+                        Some(mut early) => early.read(buffer).map_err(Stop::from_read)?,
+                        None => 0,
+                    };
+                    (true, read, server.is_early_data_pending())
+                }
+            };
+            if !accepted {
+                // As OpenSSL does, the answer comes once the server's flight is written. The rest of
+                // the handshake is left to the next call, which reads what the client sends next.
+                drop(io);
+                self.set_read(ReadState::Finished);
+                return Ok(EarlyStep::Finish);
+            }
+            if buffer.is_empty() {
+                return Ok(EarlyStep::Data(0));
+            }
+            if read > 0 {
+                self.set_read(ReadState::Retry);
+                return Ok(EarlyStep::Data(read));
+            }
+            if !pending {
+                self.set_read(ReadState::Finished);
+                return Ok(EarlyStep::Finish);
+            }
+            io.receive()?;
+        }
+    }
+
+    fn set_read(&self, state: ReadState) {
+        self.get_mut().early.read = state;
+    }
+
+    fn set_write(&self, state: WriteState) {
+        self.get_mut().early.write = state;
+    }
+
+    /// The checks of `SSL_read_early_data` that need no data from the connection.
+    fn check_read_early(&self) -> Result<(), Stop> {
+        let (state, before) = {
+            let ssl = self.get();
+            if !ssl.status.role_chosen || !ssl.is_server() {
+                return Err(Stop::Refused(Error::ssl(
+                    error::SHOULD_NOT_HAVE_BEEN_CALLED,
+                )));
+            }
+            if ssl.quic.is_some() {
+                return Err(Stop::Refused(Error::not_supported(
+                    "early data with QUIC: BlazeSSL refuses it",
+                )));
+            }
+            let before = !ssl.status.handshake_done
+                && matches!(
+                    ssl.conn,
+                    ConnState::Nothing | ConnState::Accepting(_) | ConnState::Accepted(_)
+                );
+            (ssl.early.read, before)
+        };
+        match (state, before) {
+            (ReadState::Idle, true) | (ReadState::AcceptRetry, _) => {
+                self.set_read(ReadState::Accepting);
+                Ok(())
+            }
+            (ReadState::Idle, false) | (ReadState::Finished, _) => Err(Stop::Refused(Error::ssl(
+                error::SHOULD_NOT_HAVE_BEEN_CALLED,
+            ))),
+            (ReadState::Accepting | ReadState::Retry, _) => Ok(()),
+        }
+    }
+
+    /// `SSL_write_early_data`. Each call writes all of `data`, or fails. The first call makes the
+    /// ClientHello with early data, if the session allows it.
+    pub fn write_early(&self, data: &[u8]) -> Result<(), c_int> {
+        self.operation(|| self.write_early_step(data))
+    }
+
+    fn write_early_step(&self, data: &[u8]) -> Result<(), Stop> {
+        self.check_role()?;
+        let (state, moving) = {
+            let ssl = self.get();
+            if ssl.quic.is_some() {
+                return Err(Stop::Refused(Error::not_supported(
+                    "early data with QUIC: BlazeSSL refuses it",
+                )));
+            }
+            (
+                ssl.early.write,
+                ssl.modes & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER != 0,
+            )
+        };
+        let mut done = 0;
+        if let WriteState::Flushing {
+            addr,
+            len,
+            done: before,
+        } = state
+        {
+            if before == len {
+                // Only the flush is left, and OpenSSL does not look at the buffer then.
+                Io::begin(self)?.send_and_flush()?;
+                self.set_write(WriteState::Retry);
+                return Ok(());
+            }
+            // OpenSSL's `tls_write_check_pending`: a retry is the same write, which is fatal otherwise.
+            if data.len() < len {
+                return Err(Stop::broken(Error::ssl(error::BAD_LENGTH)));
+            }
+            if !moving && data.as_ptr() as usize != addr {
+                return Err(Stop::broken(Error::ssl(error::BAD_WRITE_RETRY)));
+            }
+            done = before;
+        } else if self.get().is_server() {
+            // This is data to a client that is not authenticated yet (0.5-RTT), as OpenSSL sends it in
+            // `SSL_EARLY_DATA_UNAUTH_WRITING`.
+            let read = self.get().early.read;
+            if !matches!(read, ReadState::Retry | ReadState::Finished) {
+                return Err(Stop::Refused(Error::ssl(
+                    error::SHOULD_NOT_HAVE_BEEN_CALLED,
+                )));
+            }
+        } else if state == WriteState::Idle {
+            self.start_early()?;
+        }
+        self.write_early_pieces(data, done)
+    }
+
+    /// Write `data` from `done` on, and flush it. Each piece is flushed before the next one, because
+    /// rustls takes only a limited amount. What it took is remembered for a retry, so that nothing is
+    /// sent twice.
+    fn write_early_pieces(&self, data: &[u8], mut done: usize) -> Result<(), Stop> {
+        let mut io = Io::begin(self)?;
+        loop {
+            self.set_write(WriteState::Flushing {
+                addr: data.as_ptr() as usize,
+                len: data.len(),
+                done,
+            });
+            io.send_and_flush()?;
+            if done == data.len() {
+                break;
+            }
+            let piece = &data[done..data.len().min(done + MAX_FRAGMENT)];
+            let (conn, _) = io.both()?;
+            let taken = match conn {
+                Connection::Client(client) => {
+                    let Some(mut early) = client.early_data() else {
+                        self.set_write(WriteState::Retry);
+                        return Err(Stop::Refused(Error::ssl(
+                            error::SHOULD_NOT_HAVE_BEEN_CALLED,
+                        )));
+                    };
+                    if data.len() - done > early.bytes_left() {
+                        self.set_write(WriteState::Retry);
+                        return Err(Stop::Refused(Error::ssl(error::TOO_MUCH_EARLY_DATA)));
+                    }
+                    early.write(piece)
+                }
+                Connection::Server(server) => server.writer().write(piece),
+            };
+            match taken {
+                Ok(taken @ 1..) => done += taken,
+                // A server that asks for a certificate holds the data back until it has checked it,
+                // and rustls holds only a limited amount.
+                Ok(0) => {
+                    return Err(Stop::broken(Error::not_supported(
+                        "more early data to a client whose certificate is not checked yet",
+                    )))
+                }
+                Err(_) => return Err(Stop::broken(Error::ssl(error::INTERNAL_ERROR))),
+            }
+        }
+        self.set_write(WriteState::Retry);
+        Ok(())
+    }
+
+    /// The first call of `SSL_write_early_data`. The ClientHello is made with early data, which
+    /// needs a session that allows it. If it does not, nothing is sent, as OpenSSL does.
+    fn start_early(&self) -> Result<(), Stop> {
+        let not_now = || Stop::Refused(Error::ssl(error::SHOULD_NOT_HAVE_BEEN_CALLED));
+        // A call that failed while it flushed the ClientHello comes here again, with the hello made.
+        let made = {
+            let ssl = self.get();
+            if ssl.status.handshake_done {
+                return Err(not_now());
+            }
+            match ssl.conn {
+                ConnState::Nothing => false,
+                ConnState::Client(_) if ssl.early.attempted => true,
+                _ => return Err(not_now()),
+            }
+        };
+        if !made {
+            // As OpenSSL, look at the session before the ClientHello is made: that uses the ticket up.
+            let (allowed, mismatch) = {
+                let ssl = self.get();
+                let allowed = ssl
+                    .session_state
+                    .current
+                    .as_ref()
+                    .is_some_and(|session| session.get().extra.max_early_data > 0);
+                (allowed, client_session::early_mismatch(&ssl))
+            };
+            if !allowed {
+                return Err(not_now());
+            }
+            // OpenSSL's `tls_construct_ctos_early_data` fails the connection for these.
+            if let Some(reason) = mismatch {
+                return Err(Stop::broken(Error::ssl(reason)));
+            }
+            self.get_mut().early.attempted = true;
+            self.prepare_handshake()?;
+            let offered = match Io::begin(self)?.established() {
+                Some(Connection::Client(client)) => client.early_data().is_some(),
+                _ => false,
+            };
+            if !offered {
+                // The handshake goes on without early data, when the application asks for it.
+                self.get_mut().early.attempted = false;
+                return Err(not_now());
+            }
+        }
+
+        // OpenSSL sends the ClientHello before the early data, so it goes first here too.
+        let mut io = Io::begin(self)?;
+        io.send_and_flush()
+    }
+
     pub fn write(&self, data: &[u8]) -> Result<usize, c_int> {
         self.operation(|| {
             self.check_role()?;
@@ -1158,6 +1420,7 @@ impl NotThreadSafe<Ssl> {
             };
             ssl.shutdown_flags.set(0);
             ssl.key_update = SSL_KEY_UPDATE_NONE;
+            ssl.early = early_data::State::default();
             ssl.randoms = Randoms::default();
             ssl.snapshot_is_final = false;
             ssl.peer_key_update = false;
@@ -1330,9 +1593,26 @@ impl NotThreadSafe<Ssl> {
         if self.handshake_state() == HandshakeState::Finished {
             return Ok(());
         }
+        self.prepare_handshake()?;
+
+        let result = self.run_handshake();
+        if matches!(result, Err(Stop::Broken { .. })) {
+            self.report_quic_failure();
+        }
+        result
+    }
+
+    /// Everything before the handshake runs: the start of a connection, its settings, and the first
+    /// message of a client. Early data calls run it too, and it does nothing once the connection is
+    /// made.
+    fn prepare_handshake(&self) -> Result<(), Stop> {
         if self.get().status.in_hello_callbacks || self.in_quic_callback() {
             return Err(Stop::Refused(Error::bad_data(SSL_IN_USE)));
         }
+        // The client's ClientHello is made below, while the `SSL` is borrowed. The secrets that it
+        // logs are given to the callback once it is not.
+        let pointer = self.get().pointer;
+        let _deferral = key_log::Deferral::new(pointer);
 
         // OpenSSL does this too, so that `SSL_get_error` finds only new errors.
         unsafe { ERR_clear_error() };
@@ -1390,15 +1670,20 @@ impl NotThreadSafe<Ssl> {
                 }
             }
         }
-
-        let result = self.run_handshake();
-        if matches!(result, Err(Stop::Broken { .. })) {
-            self.report_quic_failure();
-        }
-        result
+        Ok(())
     }
 
     fn run_handshake(&self) -> Result<(), Stop> {
+        self.answer_hello()?;
+        if self.get().quic.is_some() {
+            return self.exchange_quic_handshake();
+        }
+        self.exchange_handshake()
+    }
+
+    /// Reads the client hello and answers it, so that the connection is made. Early data is decided
+    /// by the answer.
+    fn answer_hello(&self) -> Result<(), Stop> {
         self.read_client_hello()?;
         let unanswered = matches!(self.get().conn, ConnState::Accepted(_));
         if unanswered {
@@ -1408,10 +1693,7 @@ impl NotThreadSafe<Ssl> {
             answer?;
             self.answer_client_hello()?;
         }
-        if self.get().quic.is_some() {
-            return self.exchange_quic_handshake();
-        }
-        self.exchange_handshake()
+        Ok(())
     }
 
     fn exchange_handshake(&self) -> Result<(), Stop> {

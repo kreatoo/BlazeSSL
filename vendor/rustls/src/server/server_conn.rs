@@ -418,6 +418,29 @@ pub struct ServerConfig {
     /// expansion in the latter case.
     pub max_early_data_size: u32,
 
+    /// Whether the application reads early data. Early data is accepted only when this is true, as
+    /// OpenSSL accepts it only while `SSL_read_early_data` runs. `false` by default: a server that
+    /// does not read it refuses it, which is the safe choice. BlazeSSL sets it per connection.
+    pub early_data_read: bool,
+
+    /// The most early data that is accepted or skipped, in bytes. Early data is accepted up to the
+    /// smaller of this and `max_early_data_size`. Rejected early data is skipped up to this, if it
+    /// is not `usize::MAX`. `usize::MAX` by default, which keeps the rules of rustls.
+    pub recv_max_early_data: usize,
+
+    /// Whether early data may be accepted with stateless tickets. Such a ticket can be used again,
+    /// so the application must accept the risk, as with OpenSSL's `SSL_OP_NO_ANTI_REPLAY`. `false`
+    /// by default.
+    pub early_data_replayable: bool,
+
+    /// Whether TLS 1.3 tickets are stateful, kept in `session_storage`, even when `ticketer` is
+    /// enabled. TLS 1.2 tickets still come from `ticketer`. `false` by default.
+    pub stateful_tls13_tickets: bool,
+
+    /// The lifetime in seconds of a stateful TLS 1.3 ticket, which the server's session timeout
+    /// gives in OpenSSL. `86400` by default.
+    pub stateful_ticket_lifetime: u32,
+
     /// Whether the server should send "0.5RTT" data.  This means the server
     /// sends data after its first flight of handshake messages, without
     /// waiting for the client to complete the handshake.
@@ -532,9 +555,20 @@ pub trait ServerResumption: Debug + Send + Sync {
     /// or the handshake fails. `None` means that no session ID is made, because a ticket is
     /// expected.
     fn session_id(&self) -> Result<Option<Vec<u8>>, Error>;
+
+    /// Asked when early data would be accepted, after every other check. `false` rejects it, as
+    /// OpenSSL's `allow_early_data_cb` does. The default accepts.
+    fn allow_early_data(&self) -> bool {
+        true
+    }
 }
 
 impl ServerConfig {
+    /// Whether TLS 1.3 tickets are stateless, which is when `ticketer` makes them.
+    pub(crate) fn stateless_tls13(&self) -> bool {
+        self.ticketer.enabled() && !self.stateful_tls13_tickets
+    }
+
     /// Create a builder for a server configuration with
     /// [the process-default `CryptoProvider`][CryptoProvider#using-the-per-process-default-cryptoprovider]
     /// and safe protocol version defaults.
@@ -832,6 +866,22 @@ mod connection {
             } else {
                 None
             }
+        }
+
+        /// Whether the client's early data was accepted. It stays accepted after the early data ends.
+        pub fn is_early_data_accepted(&self) -> bool {
+            self.inner.core.data.early_data.was_accepted()
+        }
+
+        /// Whether the client sent the early_data extension, which is the case for early data that
+        /// was rejected, as well as accepted.
+        pub fn is_early_data_offered(&self) -> bool {
+            self.inner.core.data.early_data_offered
+        }
+
+        /// Whether the early data was accepted and its end, EndOfEarlyData, has not come yet.
+        pub fn is_early_data_pending(&self) -> bool {
+            self.inner.core.data.early_data.is_pending()
         }
 
         /// Return true if the connection was made with a `ServerConfig` that is FIPS compatible.
@@ -1254,6 +1304,7 @@ pub(super) enum EarlyDataState {
     Accepted {
         received: ChunkVecBuffer,
         left: usize,
+        ended: bool,
     },
     Rejected,
 }
@@ -1267,12 +1318,24 @@ impl EarlyDataState {
         *self = Self::Accepted {
             received: ChunkVecBuffer::new(Some(max_size)),
             left: max_size,
+            ended: false,
         };
     }
 
-    #[cfg(feature = "std")]
     fn was_accepted(&self) -> bool {
         matches!(self, Self::Accepted { .. })
+    }
+
+    /// Accepted, and EndOfEarlyData has not come yet.
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Accepted { ended: false, .. })
+    }
+
+    /// The client sent EndOfEarlyData, so no more early data comes.
+    pub(super) fn finish(&mut self) {
+        if let Self::Accepted { ended, .. } = self {
+            *ended = true;
+        }
     }
 
     pub(super) fn was_rejected(&self) -> bool {
@@ -1311,7 +1374,7 @@ impl EarlyDataState {
 
     pub(super) fn take_received_plaintext(&mut self, bytes: Payload<'_>) -> bool {
         let available = bytes.bytes().len();
-        let Self::Accepted { received, left } = self else {
+        let Self::Accepted { received, left, .. } = self else {
             return false;
         };
 
@@ -1329,7 +1392,7 @@ impl Debug for EarlyDataState {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::New => write!(f, "EarlyDataState::New"),
-            Self::Accepted { received, left } => write!(
+            Self::Accepted { received, left, .. } => write!(
                 f,
                 "EarlyDataState::Accepted {{ received: {}, left: {} }}",
                 received.len(),
@@ -1379,6 +1442,12 @@ pub struct ServerConnectionData {
     pub(super) received_resumption_data: Option<Vec<u8>>,
     pub(super) resumption_data: Vec<u8>,
     pub(super) early_data: EarlyDataState,
+    /// Whether the client sent the early_data extension, whatever became of it.
+    pub(super) early_data_offered: bool,
+    /// The most early data of the accepted resumption, from its ticket and the server's settings.
+    pub(super) early_data_limit: usize,
+    /// The early secrets of a resumption, which are logged once the early data is decided.
+    pub(super) early_key_logs: Vec<(alloc::string::String, Vec<u8>, Vec<u8>)>,
 }
 
 impl ServerConnectionData {

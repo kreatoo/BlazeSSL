@@ -36,7 +36,7 @@ pub enum ClientValue {
 }
 
 impl ClientValue {
-    fn spent(&self) -> bool {
+    pub(crate) fn spent(&self) -> bool {
         match self {
             Self::Tls12(_) => false,
             Self::Tls13(slot) => slot.lock().map(|slot| slot.is_none()).unwrap_or(true),
@@ -551,6 +551,8 @@ pub(crate) fn decode_client(encoded: &[u8]) -> Option<(Option<SslSession>, usize
     let session = Encoded::lock().sessions.get(&token).map(|(_, session)| {
         let mut copy = session.duplicate();
         copy.extra.token = Some(token);
+        // The bytes do not say that a session may not be resumed, in OpenSSL too.
+        copy.extra.not_resumable = false;
         copy
     });
     let session = session.filter(|session| !session.expired(TimeBase::now()));

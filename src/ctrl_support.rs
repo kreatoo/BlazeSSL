@@ -22,7 +22,7 @@
 //! | `DONT_INSERT_EMPTY_FRAGMENTS`, `DISABLE_TLSEXT_CA_NAMES` | harmless |
 //! | `LEGACY_EC_POINT_FORMATS` | harmless |
 //! | `COOKIE_EXCHANGE`, `NO_QUERY_MTU`, `CISCO_ANYCONNECT` | harmless: DTLS only |
-//! | `NO_ANTI_REPLAY` | cannot (early data) |
+//! | `NO_ANTI_REPLAY` | works: it sets `ServerConfig::early_data_replayable` (see `early_data.rs`) |
 //! | `CLEANSE_PLAINTEXT` | cannot: rustls does not erase its buffers |
 //! | `GREASE`, `ECH_GREASE`, `ECH_TRIALDECRYPT`, `ECH_IGNORE_CID` | cannot |
 //! | `ECH_GREASE_RETRY_CONFIG` | cannot |

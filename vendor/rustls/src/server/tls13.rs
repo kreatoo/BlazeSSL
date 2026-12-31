@@ -79,6 +79,63 @@ mod client_hello {
         pub(in crate::server) extra_exts: ServerExtensionsInput<'static>,
     }
 
+    /// The most early data that is accepted: the size that the ticket allows, within
+    /// `recv_max_early_data`. As OpenSSL, the ticket's size is the one that counts.
+    fn accepted_early_data_size(ticket_size: u32, config: &ServerConfig) -> usize {
+        (ticket_size as usize).min(config.recv_max_early_data)
+    }
+
+    /// `EARLY_DATA_CIPHERTEXT_OVERHEAD` of OpenSSL (`ssl_local.h`): the allowance for the
+    /// ciphertext of the skipped records, which is added to the limit as OpenSSL adds it.
+    const EARLY_DATA_CIPHERTEXT_OVERHEAD: usize = 6 * (16 + 1) + 2;
+
+    /// The most rejected early data that is skipped, counted over the ciphertext of the records as
+    /// OpenSSL counts it (`ossl_early_data_count_ok`, `rec_layer_s3.c` 150-172): the limit is
+    /// `recv_max_early_data`, plus the overhead of the records.
+    fn skip_early_data_size(config: &ServerConfig) -> usize {
+        let limit = match config.recv_max_early_data {
+            0 => return 0,
+            usize::MAX => max_early_data_size(config.max_early_data_size),
+            limit => limit,
+        };
+        limit + EARLY_DATA_CIPHERTEXT_OVERHEAD
+    }
+
+    /// The early secrets of a resumption, which are kept until the early data is decided.
+    struct EarlySecretLog {
+        wanted: bool,
+        lines: crate::lock::Mutex<Vec<(alloc::string::String, Vec<u8>, Vec<u8>)>>,
+    }
+
+    impl core::fmt::Debug for EarlySecretLog {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("EarlySecretLog")
+        }
+    }
+
+    impl crate::KeyLog for EarlySecretLog {
+        fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+            if let Some(mut lines) = self.lines.lock() {
+                lines.push((alloc::string::ToString::to_string(label), client_random.to_vec(), secret.to_vec()));
+            }
+        }
+
+        fn will_log(&self, _label: &str) -> bool {
+            self.wanted
+        }
+    }
+
+    /// Logs the early secrets of a resumption if its early data is accepted, and forgets them
+    /// otherwise, as OpenSSL does.
+    fn release_early_key_logs(cx: &mut ServerContext<'_>, config: &ServerConfig, accepted: bool) {
+        for (label, client_random, mut secret) in core::mem::take(&mut cx.data.early_key_logs) {
+            if accepted {
+                config.key_log.log(&label, &client_random, &secret);
+            }
+            zeroize::Zeroize::zeroize(&mut secret);
+        }
+    }
+
     fn max_early_data_size(configured: u32) -> usize {
         if configured != 0 {
             configured as usize
@@ -128,7 +185,7 @@ mod client_hello {
             &mut self,
             ticket: &[u8],
         ) -> Option<persist::ServerSessionValue> {
-            if self.config.ticketer.enabled() {
+            if self.config.stateless_tls13() {
                 self.config
                     .ticketer
                     .decrypt(ticket)
@@ -194,6 +251,7 @@ mod client_hello {
             let early_data_requested = client_hello
                 .early_data_request
                 .is_some();
+            cx.data.early_data_offered |= early_data_requested;
 
             // EarlyData extension is illegal in second ClientHello
             if self.previous_hello.is_some() && early_data_requested {
@@ -222,6 +280,15 @@ mod client_hello {
                     ));
                 }
 
+                // As OpenSSL, the offered PSK is looked at on this ClientHello too. A session that the
+                // replay check takes is then gone when the second ClientHello comes, so the retry
+                // makes a full handshake. Without the check nothing is removed, and the second
+                // ClientHello resumes as before.
+                if let Some(psk_offer) = &client_hello.preshared_key_offer {
+                    if self.config.max_early_data_size > 0 {
+                        claim_psk_before_retry(&self.config, psk_offer);
+                    }
+                }
                 emit_hello_retry_request(
                     &mut self.transcript,
                     self.suite,
@@ -231,7 +298,7 @@ mod client_hello {
                 );
                 emit_fake_ccs(cx.common);
 
-                let skip_early_data = max_early_data_size(self.config.max_early_data_size);
+                let skip_early_data = skip_early_data_size(&self.config);
 
                 let next = Box::new(hs::ExpectClientHello {
                     config: self.config,
@@ -536,6 +603,8 @@ mod client_hello {
 
             // If we're not doing early data, then the next messages we receive
             // are encrypted with the handshake keys.
+            // OpenSSL logs the early secrets only when the early data is accepted.
+            release_early_key_logs(cx, &self.config, doing_early_data == EarlyDataDecision::Accepted);
             match doing_early_data {
                 EarlyDataDecision::Disabled => {
                     key_schedule.set_handshake_decrypter(None, cx.common);
@@ -546,7 +615,7 @@ mod client_hello {
                         "Client requested early_data, but not accepted: switching to handshake keys with trial decryption"
                     );
                     key_schedule.set_handshake_decrypter(
-                        Some(max_early_data_size(self.config.max_early_data_size)),
+                        Some(skip_early_data_size(&self.config)),
                         cx.common,
                     );
                     cx.data.early_data.reject();
@@ -554,7 +623,7 @@ mod client_hello {
                 EarlyDataDecision::Accepted => {
                     cx.data
                         .early_data
-                        .accept(self.config.max_early_data_size as usize);
+                        .accept(cx.data.early_data_limit);
                 }
             }
 
@@ -671,12 +740,23 @@ mod client_hello {
         // Start key schedule
         let key_schedule_pre_handshake = if let Some(psk) = resuming_psk {
             let early_key_schedule = KeyScheduleEarly::new(suite, psk);
+            // The early secrets are logged once the early data is decided. See `release_early_key_logs`.
+            let early_logs = EarlySecretLog {
+                wanted: config.key_log.will_log("CLIENT_EARLY_TRAFFIC_SECRET")
+                    || config.key_log.will_log("EARLY_EXPORTER_SECRET"),
+                lines: crate::lock::Mutex::new(Vec::new()),
+            };
             early_key_schedule.client_early_traffic_secret(
                 &client_hello_hash,
-                &*config.key_log,
+                &early_logs,
                 &randoms.client,
                 cx.common,
             );
+            cx.data.early_key_logs = early_logs
+                .lines
+                .lock()
+                .map(|mut lines| core::mem::take(&mut *lines))
+                .unwrap_or_default();
 
             KeySchedulePreHandshake::from(early_key_schedule)
         } else {
@@ -706,6 +786,24 @@ mod client_hello {
             payload: MessagePayload::ChangeCipherSpec(ChangeCipherSpecPayload {}),
         };
         common.send_msg(m, false);
+    }
+
+    /// Looks up the identities of a PSK offer, in order, until one is found, as the PSK extension
+    /// does. A session storage that checks for replay takes the session it finds.
+    fn claim_psk_before_retry(config: &ServerConfig, offer: &crate::msgs::handshake::PresharedKeyOffer) {
+        for identity in offer.identities.iter() {
+            let found = if config.stateless_tls13() {
+                config
+                    .ticketer
+                    .decrypt(&identity.identity.0)
+                    .is_some()
+            } else {
+                config.session_storage.take(&identity.identity.0).is_some()
+            };
+            if found {
+                break;
+            }
+        }
     }
 
     fn emit_hello_retry_request(
@@ -762,7 +860,11 @@ mod client_hello {
 
         /* Non-zero max_early_data_size controls whether early_data is allowed at all.
          * We also require stateful resumption. */
-        let early_data_configured = config.max_early_data_size > 0 && !config.ticketer.enabled();
+        // The configured size is what the server advertises, and what it allows at all.
+        let early_data_configured = config.max_early_data_size > 0
+            && config.early_data_read
+            && (!config.stateless_tls13() || config.early_data_replayable);
+        let limit = accepted_early_data_size(resume.early_data_size(), config);
 
         /* "For PSKs provisioned via NewSessionTicket, a server MUST validate
          *  that the ticket age for the selected PSK identity (computed by
@@ -791,7 +893,16 @@ mod client_hello {
             && resume.cipher_suite == suite.common.suite
             && resume.alpn.as_ref().map(|p| &p.0[..]) == cx.common.alpn_protocol.as_deref();
 
-        if early_data_configured && early_data_possible && !cx.data.early_data.was_rejected() {
+        if early_data_configured
+            && early_data_possible
+            && limit > 0
+            && !cx.data.early_data.was_rejected()
+            && match &config.resumption {
+                Some(resumption) => resumption.allow_early_data(),
+                None => true,
+            }
+        {
+            cx.data.early_data_limit = limit;
             EarlyDataDecision::Accepted
         } else {
             if cx.common.is_quic() {
@@ -1420,6 +1531,7 @@ impl State<ServerConnectionData> for ExpectEarlyData {
                 cx.common.check_aligned_handshake()?;
                 self.key_schedule
                     .update_decrypter(cx.common);
+                cx.data.early_data.finish();
                 self.transcript.add_message(&m);
                 Ok(Box::new(ExpectFinished {
                     config: self.config,
@@ -1450,6 +1562,7 @@ fn get_server_session_value(
     nonce: &[u8],
     time_now: UnixTime,
     age_obfuscation_offset: u32,
+    early_data_size: u32,
 ) -> persist::ServerSessionValue {
     let version = ProtocolVersion::TLSv1_3;
 
@@ -1467,6 +1580,7 @@ fn get_server_session_value(
         age_obfuscation_offset,
     );
     value.max_fragment_length = cx.common.max_fragment_length();
+    value.early_data_size = early_data_size;
     value
 }
 
@@ -1493,9 +1607,10 @@ impl ExpectFinished {
         let now = config.current_time()?;
 
         let plain =
-            get_server_session_value(suite, resumption, cx, &nonce, now, age_add).get_encoding();
+            get_server_session_value(suite, resumption, cx, &nonce, now, age_add, config.max_early_data_size)
+                .get_encoding();
 
-        let stateless = config.ticketer.enabled();
+        let stateless = config.stateless_tls13();
         let (ticket, lifetime) = if stateless {
             let Some(ticket) = config.ticketer.encrypt(&plain) else {
                 return Ok(());
@@ -1510,14 +1625,13 @@ impl ExpectFinished {
                 trace!("resumption not available; not issuing ticket");
                 return Ok(());
             }
-            let stateful_lifetime = 24 * 60 * 60; // this is a bit of a punt
-            (id, stateful_lifetime)
+            (id, config.stateful_ticket_lifetime)
         };
 
         let mut payload = NewSessionTicketPayloadTls13::new(lifetime, age_add, nonce, ticket);
 
         if config.max_early_data_size > 0 {
-            if !stateless {
+            if !stateless || config.early_data_replayable {
                 payload.extensions.max_early_data_size = Some(config.max_early_data_size);
             } else {
                 // We implement RFC8446 section 8.1: by enforcing that 0-RTT is

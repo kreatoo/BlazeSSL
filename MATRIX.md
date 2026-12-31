@@ -135,7 +135,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_get_options`](https://docs.openssl.org/master/man3/SSL_CTX_set_options/) | 3, 4 |  | ✅ |  | ✅ |
 | [`SSL_CTX_get_quiet_shutdown`](https://docs.openssl.org/master/man3/SSL_CTX_set_quiet_shutdown/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get_record_padding_callback_arg`](https://docs.openssl.org/master/man3/SSL_CTX_set_record_padding_callback/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_get_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_get_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get_security_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get_security_level`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get_ssl_method`](https://docs.openssl.org/master/man3/SSL_CTX_set_ssl_version/) | 3, 4 |  |  |  | ✅ |
@@ -171,7 +171,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_set1_param`](https://docs.openssl.org/master/man3/SSL_CTX_get0_param/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_set_allow_early_data_cb`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set_allow_early_data_cb`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_alpn_protos`](https://docs.openssl.org/master/man3/SSL_CTX_set_alpn_select_cb/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_CTX_set_alpn_select_cb`](https://docs.openssl.org/master/man3/SSL_CTX_set_alpn_select_cb/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_CTX_set_async_callback`](https://docs.openssl.org/master/man3/SSL_set_async_callback/) | 3, 4 |  |  |  | ⚠️ [^stub] |
@@ -221,7 +221,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_set_quiet_shutdown`](https://docs.openssl.org/master/man3/SSL_CTX_set_quiet_shutdown/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_record_padding_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_record_padding_callback/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_record_padding_callback_arg`](https://docs.openssl.org/master/man3/SSL_CTX_set_record_padding_callback/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_set_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_security_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_security_level`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_session_id_context`](https://docs.openssl.org/master/man3/SSL_CTX_set_session_id_context/) | 3, 4 |  | ✅ | ✅ | ✅ |
@@ -425,7 +425,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_get_handshake_rtt`](https://docs.openssl.org/master/man3/SSL_get_handshake_rtt/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_get_info_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_info_callback/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_key_update_type`](https://docs.openssl.org/master/man3/SSL_key_update/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_get_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_get_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_negotiated_client_cert_type`](https://docs.openssl.org/master/man3/SSL_get0_peer_rpk/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_negotiated_server_cert_type`](https://docs.openssl.org/master/man3/SSL_get0_peer_rpk/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_num_tickets`](https://docs.openssl.org/master/man3/SSL_CTX_set_num_tickets/) | 3, 4 |  |  |  | ✅ |
@@ -442,7 +442,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_get_rbio`](https://docs.openssl.org/master/man3/SSL_get_rbio/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_get_read_ahead`](https://docs.openssl.org/master/man3/SSL_CTX_set_read_ahead/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_record_padding_callback_arg`](https://docs.openssl.org/master/man3/SSL_CTX_set_record_padding_callback/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_get_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_get_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_rfd`](https://docs.openssl.org/master/man3/SSL_get_fd/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get_rpoll_descriptor`](https://docs.openssl.org/master/man3/SSL_get_rpoll_descriptor/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_get_security_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
@@ -514,7 +514,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_pending`](https://docs.openssl.org/master/man3/SSL_pending/) | 3, 4 | ✅ |  |  | ✅ |
 | [`SSL_poll`](https://docs.openssl.org/master/man3/SSL_poll/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_read`](https://docs.openssl.org/master/man3/SSL_read/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
-| [`SSL_read_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  | ✅ | ✅ | ⚠️ [^stub] |
+| [`SSL_read_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_read_ex`](https://docs.openssl.org/master/man3/SSL_read/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_renegotiate`](https://docs.openssl.org/master/man3/SSL_key_update/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_renegotiate_abbreviated`](https://docs.openssl.org/master/man3/SSL_key_update/) | 3, 4 |  |  |  | ✅ |
@@ -542,7 +542,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_set1_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ✅ |
 | `SSL_set_SSL_CTX` | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_set_accept_state`](https://docs.openssl.org/master/man3/SSL_set_connect_state/) | 3, 4 |  | ✅ | ✅ | ✅ |
-| [`SSL_set_allow_early_data_cb`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set_allow_early_data_cb`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_alpn_protos`](https://docs.openssl.org/master/man3/SSL_CTX_set_alpn_select_cb/) | 3, 4 |  |  | ✅ | ✅ |
 | [`SSL_set_async_callback`](https://docs.openssl.org/master/man3/SSL_set_async_callback/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_set_async_callback_arg`](https://docs.openssl.org/master/man3/SSL_set_async_callback/) | 3, 4 |  |  |  | ⚠️ [^stub] |
@@ -585,7 +585,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_set_read_ahead`](https://docs.openssl.org/master/man3/SSL_CTX_set_read_ahead/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_record_padding_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_record_padding_callback/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_record_padding_callback_arg`](https://docs.openssl.org/master/man3/SSL_CTX_set_record_padding_callback/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_set_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set_recv_max_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_rfd`](https://docs.openssl.org/master/man3/SSL_set_fd/) [^sock] | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_security_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_security_level`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
@@ -635,7 +635,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_waiting_for_async`](https://docs.openssl.org/master/man3/SSL_get_all_async_fds/) | 3, 4 |  |  | ✅ | ⚠️ [^stub] |
 | [`SSL_want`](https://docs.openssl.org/master/man3/SSL_want/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_write`](https://docs.openssl.org/master/man3/SSL_write/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
-| [`SSL_write_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  | ✅ | ✅ | ⚠️ [^stub] |
+| [`SSL_write_early_data`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_write_ex`](https://docs.openssl.org/master/man3/SSL_write/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_write_ex2`](https://docs.openssl.org/master/man3/SSL_write/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSLv3_client_method`](https://docs.openssl.org/master/man3/SSL_CTX_new/) [^deprecatedin_1_1_0] [^ssl3_method] | 3 |  |  |  | ⚠️ [^stub] |

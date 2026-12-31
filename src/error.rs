@@ -72,6 +72,14 @@ pub const WRONG_SSL_VERSION: c_int = 266;
 pub const WRONG_VERSION_NUMBER: c_int = 267;
 pub const X509_LIB: c_int = 268;
 pub const BAD_LENGTH: c_int = 271;
+/// `SSL_R_INCONSISTENT_EARLY_DATA_SNI`, from `abi/ssl-reasons-3.txt`.
+pub const INCONSISTENT_EARLY_DATA_SNI: c_int = 231;
+/// `SSL_R_INCONSISTENT_EARLY_DATA_ALPN`, from `abi/ssl-reasons-3.txt`.
+pub const INCONSISTENT_EARLY_DATA_ALPN: c_int = 222;
+/// `SSL_R_BAD_EARLY_DATA`, from `abi/ssl-reasons-3.txt`.
+pub const BAD_EARLY_DATA: c_int = 233;
+/// `SSL_R_TOO_MUCH_EARLY_DATA`, from `abi/ssl-reasons-3.txt`.
+pub const TOO_MUCH_EARLY_DATA: c_int = 164;
 pub const UNINITIALIZED: c_int = 276;
 pub const INVALID_MAX_FRAGMENT_LENGTH: c_int = 232;
 pub const DECRYPTION_FAILED_OR_BAD_RECORD_MAC: c_int = 281;
@@ -294,6 +302,12 @@ impl Error {
             // A raw public key that libcrypto could not check. OpenSSL reports it as a failed certificate
             // verification, which is what it reason it puts on the queue.
             rustls::Error::Other(_) => Self::ssl(CERTIFICATE_VERIFY_FAILED),
+            // The ALPN check of early data, which vendor/rustls makes as OpenSSL's `final_early_data`.
+            rustls::Error::General(ref text)
+                if text == crate::client_session::EARLY_DATA_ALPN_TEXT =>
+            {
+                Self::ssl(BAD_EARLY_DATA)
+            }
             _ => Self {
                 lib: Lib::Ssl,
                 reason: Reason::Ssl(reason_for(&err)),
@@ -429,6 +443,7 @@ fn reason_for(err: &rustls::Error) -> c_int {
             PeerMisbehaved::TooManyWarningAlertsReceived => TOO_MANY_WARN_ALERTS,
             PeerMisbehaved::TooManyKeyUpdateRequests => TOO_MANY_KEY_UPDATES,
             PeerMisbehaved::IncorrectBinder => BINDER_DOES_NOT_VERIFY,
+            PeerMisbehaved::TooMuchEarlyDataReceived => TOO_MUCH_EARLY_DATA,
             PeerMisbehaved::InvalidKeyShare => BAD_KEY_SHARE,
             PeerMisbehaved::MissingKeyShare => NO_SUITABLE_KEY_SHARE,
             PeerMisbehaved::SelectedUnofferedCertCompression => BAD_COMPRESSION_ALGORITHM,

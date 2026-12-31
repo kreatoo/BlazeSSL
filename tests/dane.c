@@ -1008,9 +1008,9 @@ static void layout(void) {
 }
 
 /*
- * Host name checks of a DANE-EE record for an X.509 certificate, after the
- * cases of a reviewer's program. The certificate is for right.example, and
- * each case gives a name that does not match, or none. OpenSSL refuses a
+ * Host name checks of a DANE-EE record for an X.509 certificate. The
+ * certificate is for right.example, and each case gives a name that does not
+ * match, or none. OpenSSL refuses a
  * wrong name with X509_V_ERR_HOSTNAME_MISMATCH (62). The cases with a list of
  * raw keys use SSL_add_expected_rpk, which is OpenSSL 3.2 and later.
  */

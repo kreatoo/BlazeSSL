@@ -119,3 +119,16 @@ directory with the new release in one commit, and apply the changes that are sti
   configured list is used in TLS 1.3 and 1.2 alike. Without one, a server ignores the client's cert type extensions and
   sends X.509, as OpenSSL does. A server used to refuse a client that offered only raw keys, and now it does not.
   A raw key is never compressed. Nothing changes unless a list is configured.
+
+- `src/server/server_conn.rs`, `src/server/tls13.rs`, `src/server/builder.rs`, `src/tls13/key_schedule.rs`: early data (0-RTT) with OpenSSL's rules, for `SSL_read_early_data` and `SSL_write_early_data`. `ServerConfig` has `early_data_read` (`false` by default, so early data is refused), `recv_max_early_data` (`usize::MAX` by default: the limit of `max_early_data_size`), `early_data_replayable` (`false` by default), and `stateful_tls13_tickets` (`false` by default). A TLS 1.3 server uses `session_storage` for its tickets when `stateful_tls13_tickets` is set, and then tickets are single-use, as OpenSSL's stateful tickets are. The TLS 1.2 tickets still come from `ticketer`. Early data is accepted with a stateless ticket only when `early_data_replayable` is set. `ServerResumption::allow_early_data` (`true` by default) is asked last, as OpenSSL's `allow_early_data_cb` is. Rejected early data is skipped up to `recv_max_early_data`. `ServerConnection::is_early_data_accepted`, `is_early_data_offered` and `is_early_data_pending` give the state, and the end of the early data is recorded by EndOfEarlyData. The key schedule logs `EARLY_EXPORTER_SECRET` as OpenSSL does (`SecretKind::EarlyExporterSecret`). A client's `ClientConfig::enable_early_data` is set by BlazeSSL, not here. Nothing changes for a configuration that does not set these fields.
+
+- `src/msgs/persist.rs`, `src/client/hs.rs`, `src/client/tls13.rs`, `src/conn/kernel.rs`, `src/server/tls13.rs`,
+  `src/server/server_conn.rs`, `src/server/builder.rs`, `src/server/test.rs`: early data for BlazeSSL, as OpenSSL 3.x
+  has it. A stored TLS 1.3 client ticket keeps the ALPN protocol of its connection (`Tls13ClientSessionValue::alpn`,
+  from `KernelContext::alpn`). A server that selects another protocol than the ticket's fails the handshake with
+  "early data with another ALPN protocol" (`extensions_clnt.c` 1737 and 2103). `Tls13ClientSessionValue` is `Clone`,
+  and `set_epoch` sets the time that its ticket age is measured from, which BlazeSSL sets from the session's time. The
+  age on the wire is one second less than the difference, as OpenSSL's `tls_construct_ctos_psk` does, and a TLS 1.3
+  ticket whose age is more than its lifetime hint is not offered (`is_too_old`). A TLS 1.2 ticket is judged as before.
+  A server's early data is judged with `recv_max_early_data`: it skips rejected records within `recv_max_early_data`
+  plus `EARLY_DATA_CIPHERTEXT_OVERHEAD` (104 bytes, `ssl_local.h`), as OpenSSL's `ossl_early_data_count_ok` does.

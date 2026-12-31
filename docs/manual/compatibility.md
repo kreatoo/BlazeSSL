@@ -12,7 +12,6 @@ BlazeSSL does not support these features. A program that asks for one of them ge
 - DTLS.
 - SRP.
 - Post-handshake client authentication.
-- Early data, also called 0-RTT.
 - Server-side Encrypted Client Hello. This is on the rustls roadmap.
 - The QUIC connection API of OpenSSL. See the [QUIC](#quic) section.
 
@@ -124,14 +123,25 @@ Saved sessions and session tickets are not interchangeable with OpenSSL.
 - A TLS 1.3 ticket that is empty is not shown to the decrypt callback. OpenSSL shows it.
 - The application data of a ticket is part of the encrypted ticket. A ticket that an older BlazeSSL made does not have it, so it is refused, and the client makes a full handshake.
 - `i2d_SSL_SESSION` keeps the application data, as OpenSSL does.
-- Neither OpenSSL nor BlazeSSL keeps TLS 1.3 tickets in the server's cache. `SSL_CTX_sess_number` is 0 after a handshake in both.
+- Without early data, neither OpenSSL nor BlazeSSL keeps TLS 1.3 tickets in the server's cache. `SSL_CTX_sess_number` is 0 after a handshake in both. With early data and anti-replay, both keep them.
 - A session that the application refuses to resume is not stored, and no ticket is sent for it. `SSL_get_session` gives a session that is not resumable, as in OpenSSL.
+
+## Early data
+
+- A client offers a TLS 1.3 ticket once. So it can send early data once for each ticket. A copy of a session shares that use. OpenSSL offers a ticket again.
+- A client cannot send early data with a session from `SSL_set_psk_use_session_callback`.
+- There is no early data with QUIC.
+- When `SSL_write_early_data` must be repeated, BlazeSSL goes on where it stopped. OpenSSL counts the data again for each attempt, and can fail with "too much early data".
+- A server that asks for a client certificate can call `SSL_write_early_data`. BlazeSSL sends this data only after it has checked the certificate, and accepts at most 64 KiB. OpenSSL sends it at once.
+- `SSL_export_keying_material_early` is refused.
+- Some early releases of OpenSSL 3.0, such as 3.0.13, can accept the same early data twice. This happens when an external session cache gives out a session again after its removal. BlazeSSL refuses it, as later releases do.
+- OpenSSL 3.0 does not offer a ticket when the session time is in the future. BlazeSSL counts the age as zero, as later releases do.
 
 ## Pre-shared keys
 
 - A TLS 1.2 connection with a pre-shared key has no certificate. It does not resume. It makes no session that can be resumed. The server sends no session ID and no ticket, and the client keeps none. OpenSSL makes a session object for such a connection.
 - BlazeSSL supports four TLS 1.2 PSK suites: `TLS_PSK_WITH_AES_128_GCM_SHA256`, `TLS_PSK_WITH_AES_256_GCM_SHA384`, `TLS_PSK_WITH_CHACHA20_POLY1305_SHA256`, and `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`. The other TLS 1.2 PSK suites are not supported.
-- Early data with pre-shared keys is not supported.
+- A client cannot send early data with a session from `SSL_set_psk_use_session_callback`. `SSL_write_early_data` fails, where OpenSSL sends the data.
 - With an external pre-shared key, `SSL_get_session` returns the session of the handshake. It does not return the session that held the key. OpenSSL returns the session that held the key.
 - For TLS 1.3, `SSL_get_psk_identity` and `SSL_get_psk_identity_hint` return `NULL`. OpenSSL does the same.
 - A ticket that the client offers with a pre-shared key is not counted as used.
@@ -143,7 +153,7 @@ Saved sessions and session tickets are not interchangeable with OpenSSL.
 These differences apply to `SSL_set_quic_tls_cbs`:
 
 - A server must set its transport parameters before it answers the client hello. For example, it sets them in the callback that gives it the client's parameters. OpenSSL allows this until the `EncryptedExtensions` message.
-- There is no early data. A server may enable early data, but BlazeSSL accepts none.
+- Early data is refused on QUIC connections, including with `SSL_set_quic_tls_early_data_enabled`. OpenSSL allows it there.
 - The peer must send transport parameters. If either side has ALPN, both sides must agree on a protocol. OpenSSL leaves both checks to the QUIC implementation.
 - The application must enable `TLS_AES_128_GCM_SHA256`, even when it uses another suite.
 - After a retry for another key exchange group, the callbacks for the client hello are not called again.

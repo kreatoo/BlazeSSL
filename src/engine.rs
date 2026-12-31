@@ -69,6 +69,12 @@ mod ring;
 #[cfg(feature = "engine-ring")]
 use ring as backend;
 
+/// The provider as the engine makes it, for tests that use rustls directly.
+#[cfg(test)]
+pub fn default_provider() -> CryptoProvider {
+    backend::provider()
+}
+
 /// The provider for a connection that may use these groups and suites.
 pub fn provider(
     kx_groups: Vec<&'static dyn SupportedKxGroup>,

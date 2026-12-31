@@ -60,6 +60,16 @@ impl KeyScheduleEarly {
             key_log,
             client_random,
         );
+        // The early exporter secret is only logged, as OpenSSL logs it. Nothing else uses it, so it
+        // is derived only when the key log wants it.
+        if key_log.will_log("EARLY_EXPORTER_SECRET") {
+            let _ = self.ks.derive_logged_secret(
+                SecretKind::EarlyExporterSecret,
+                hs_hash.as_ref(),
+                key_log,
+                client_random,
+            );
+        }
 
         match common.side {
             Side::Client => self
@@ -1018,6 +1028,7 @@ enum SecretKind {
     ResumptionPskBinderKey,
     ExternalPskBinderKey,
     ClientEarlyTrafficSecret,
+    EarlyExporterSecret,
     ClientHandshakeTrafficSecret,
     ServerHandshakeTrafficSecret,
     ClientApplicationTrafficSecret,
@@ -1036,6 +1047,7 @@ impl SecretKind {
             ResumptionPskBinderKey => b"res binder",
             ExternalPskBinderKey => b"ext binder",
             ClientEarlyTrafficSecret => b"c e traffic",
+            EarlyExporterSecret => b"e exp master",
             ClientHandshakeTrafficSecret => b"c hs traffic",
             ServerHandshakeTrafficSecret => b"s hs traffic",
             ClientApplicationTrafficSecret => b"c ap traffic",
@@ -1054,6 +1066,7 @@ impl SecretKind {
         use self::SecretKind::*;
         Some(match self {
             ClientEarlyTrafficSecret => "CLIENT_EARLY_TRAFFIC_SECRET",
+            EarlyExporterSecret => "EARLY_EXPORTER_SECRET",
             ClientHandshakeTrafficSecret => "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
             ServerHandshakeTrafficSecret => "SERVER_HANDSHAKE_TRAFFIC_SECRET",
             ClientApplicationTrafficSecret => "CLIENT_TRAFFIC_SECRET_0",

@@ -81,7 +81,6 @@ pub struct KernelConnection<Data> {
     suite: SupportedCipherSuite,
     /// The maximum fragment length code in force, which a session that is saved keeps.
     max_fragment_length: Option<u8>,
-
     _data: PhantomData<Data>,
 }
 
@@ -232,6 +231,7 @@ impl KernelConnection<ClientConnectionData> {
             protocol: self.protocol,
             quic: &self.quic,
             max_fragment_length: self.max_fragment_length,
+            alpn: None,
         };
         self.state
             .handle_new_session_ticket(&mut cx, &nst)
@@ -259,6 +259,9 @@ pub(crate) struct KernelContext<'a> {
     pub(crate) quic: &'a Quic,
     /// The maximum fragment length in force, which a session that is saved keeps.
     pub(crate) max_fragment_length: Option<u8>,
+    /// The ALPN protocol in force, which a session that is saved keeps. The kernel does not
+    /// negotiate ALPN, so a kernel connection saves none.
+    pub(crate) alpn: Option<&'a [u8]>,
 }
 
 impl KernelContext<'_> {

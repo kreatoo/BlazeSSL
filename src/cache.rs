@@ -311,18 +311,6 @@ impl ServerSessionStorage {
         callbacks::invoke_session_new_callback(self.callbacks().new_callback, sess)
     }
 
-    fn invoke_remove_callback(&self, sess: Arc<Shared<SslSession>>) {
-        let callbacks = self.callbacks();
-        if callbacks.remove_callback.is_some() {
-            session::ensure_ex_data(&sess);
-        }
-        callbacks::invoke_session_remove_callback(
-            callbacks.remove_callback,
-            callbacks.ssl_ctx,
-            sess,
-        );
-    }
-
     fn invoke_get_callback(&self, id: &[u8]) -> Option<Arc<Shared<SslSession>>> {
         callbacks::invoke_session_get_callback(self.callbacks().get_callback, id)
     }
@@ -420,6 +408,12 @@ impl ServerSessionStorage {
     /// application, whether or not we had it. Returns whether we had it.
     pub fn remove(&self, sess: &Arc<Shared<SslSession>>) -> bool {
         let key = session_key(&sess.get());
+        self.remove_key(key, sess)
+    }
+
+    /// Forget the session under `key`, which is what a lookup by that id uses, as OpenSSL removes
+    /// by id. `sess` is the session the application gave, and it is not resumable after this.
+    fn remove_key(&self, key: SessionKey, sess: &Arc<Shared<SslSession>>) -> bool {
         if key.1.is_empty() {
             return false;
         }
@@ -445,17 +439,6 @@ impl ServerSessionStorage {
             evicted.push(sess);
         }
         evicted
-    }
-
-    /// Take out the session with `id` and `version`, as a TLS 1.3 resumption does.
-    fn take(&self, id: &[u8], version: c_int) -> Option<Arc<Shared<SslSession>>> {
-        self.tick();
-
-        if let Ok(mut items) = self.items.lock() {
-            items.remove(&(version, id.to_vec()))
-        } else {
-            None
-        }
     }
 
     /// The session with `id` and `version`, as `SSL_has_matching_session_id` looks for it.
@@ -563,6 +546,10 @@ pub struct ResumeSettings {
     pub require_client_cert: bool,
     /// Whether the application looks at the server name.
     pub has_servername_callback: bool,
+    /// Whether a TLS 1.3 resumption is checked for replay: the server allows early data and
+    /// anti-replay is on. Then the session is taken out, and an external session that is not in
+    /// the internal cache is refused, as OpenSSL refuses it (`SSL_CTX_remove_session` fails).
+    pub replay_checked: bool,
 }
 
 /// What one server connection does about resumption: it is the `StoresServerSessions` of rustls,
@@ -800,6 +787,21 @@ impl SingleServerCache {
         Some(sess)
     }
 
+    /// The value of `sess` that this connection may resume, without recording it as the offer.
+    fn checked_value(&self, sess: &Session) -> Option<Vec<u8>> {
+        let same_context = sess.get().context == self.settings.context;
+        if same_context
+            && (self.refuses_offer() || self.lacks_client_certificate(&sess.get().value))
+        {
+            return None;
+        }
+        let kept = self
+            .parent
+            .filter_session(sess.clone(), &self.settings.context)?;
+        let inner = kept.get();
+        Some(inner.value.clone())
+    }
+
     /// The value of `sess`, if this connection may resume it.
     fn offer(&self, sess: Session) -> Option<Vec<u8>> {
         let same_context = sess.get().context == self.settings.context;
@@ -816,6 +818,21 @@ impl SingleServerCache {
         self.renewing(created, time_out);
         self.state().looked_up = Some(sess);
         Some(value)
+    }
+}
+
+impl SingleServerCache {
+    /// The lookup of a session that is not checked for replay: nothing is removed.
+    fn look_up(&self, id: &[u8]) -> Option<Vec<u8>> {
+        if self.parent.mode() & CACHE_MODE_NO_INTERNAL_LOOKUP == 0 {
+            if let Some(sess) = self.parent.find_by_id(id, session::TLS1_3) {
+                if let Some(value) = self.offer(sess) {
+                    return Some(value);
+                }
+            }
+        }
+        let sess = self.external(id, false)?;
+        self.offer(sess)
     }
 }
 
@@ -870,21 +887,41 @@ impl StoresServerSessions for SingleServerCache {
         if !self.is_enabled() {
             return None;
         }
-
-        if self.parent.mode() & CACHE_MODE_NO_INTERNAL_LOOKUP == 0 {
-            if let Some(sess) = self.parent.take(id, session::TLS1_3) {
-                if let Some(value) = self.offer(sess.clone()) {
-                    // inform external cache that this session is being consumed
-                    self.parent.invoke_remove_callback(sess);
-                    return Some(value);
-                }
-            }
+        if !self.settings.replay_checked {
+            // Not checked for replay, so the session is only looked at, as OpenSSL does.
+            return self.look_up(id);
         }
 
-        // look up in external cache
-        let sess = self.external(id, false)?;
-        let value = self.offer(sess.clone())?;
-        self.parent.invoke_remove_callback(sess);
+        // OpenSSL's replay check (`extensions_srvr.c`, `SSL_CTX_remove_session`). The session is
+        // found internally, or else from the application's callback, and put in the internal cache
+        // if the cache stores sessions. Then it is removed from there, and only the connection that
+        // removes it may resume it. Without an internal store the removal fails, so the external
+        // session is never resumed.
+        let mut candidate = None;
+        if self.parent.mode() & CACHE_MODE_NO_INTERNAL_LOOKUP == 0 {
+            candidate = self.parent.find_by_id(id, session::TLS1_3);
+        }
+        if candidate.is_none() {
+            if let Some(sess) = self.external(id, false) {
+                if self.parent.mode() & CACHE_MODE_NO_INTERNAL_STORE == 0 {
+                    self.parent.add(sess.clone());
+                }
+                candidate = Some(sess);
+            }
+        }
+        let sess = candidate?;
+        // The session must be offerable before it is claimed. Only then is it removed, which marks
+        // it not resumable for any later lookup. The claimant keeps its own value, as OpenSSL's does.
+        let value = self.checked_value(&sess)?;
+        // The lookup's key, so that what was found is what is removed.
+        if !self
+            .parent
+            .remove_key((session::TLS1_3, id.to_vec()), &sess)
+        {
+            return None;
+        }
+        self.renewing(sess.get().creation_time, sess.get().time_out);
+        self.state().looked_up = Some(sess);
         Some(value)
     }
 

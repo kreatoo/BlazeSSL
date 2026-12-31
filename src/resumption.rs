@@ -9,7 +9,7 @@
 //! `SSL` at that time, so the callbacks may call the library on the same `SSL`.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::{c_int, c_uchar, c_uint};
+use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use std::sync::Arc;
 
 use openssl_sys::RAND_bytes;
@@ -17,6 +17,7 @@ use rustls::server::ServerResumption;
 
 use crate::cache::SingleServerCache;
 use crate::callbacks::SslCallbackContext;
+use crate::early_data;
 use crate::entry::SSL;
 use crate::not_thread_safe::Shared;
 use crate::session::TLS1_2;
@@ -112,6 +113,10 @@ pub struct ServerHooks {
     not_resumable: NotResumableCb,
     /// The callback of the `SSL`, or else of its `SSL_CTX` as it is when the handshake starts.
     generate: GenerateSessionIdCb,
+    /// The `allow_early_data` callback and its argument. The argument is kept as a number, so
+    /// that the hooks can be shared between threads.
+    allow_cb: early_data::AllowFn,
+    allow_arg: usize,
 }
 
 impl ServerHooks {
@@ -119,11 +124,14 @@ impl ServerHooks {
         cache: Arc<SingleServerCache>,
         not_resumable: NotResumableCb,
         generate: GenerateSessionIdCb,
+        allow: early_data::Allow,
     ) -> Self {
         Self {
             cache,
             not_resumable,
             generate,
+            allow_cb: allow.cb,
+            allow_arg: allow.arg as usize,
         }
     }
 
@@ -184,6 +192,15 @@ impl ServerResumption for ServerHooks {
             self.cache.refuse_resumption();
         }
         refused
+    }
+
+    fn allow_early_data(&self) -> bool {
+        // Asked while the hello is answered, with the `SSL` busy, as the other callbacks are.
+        let allow = early_data::Allow {
+            cb: self.allow_cb,
+            arg: self.allow_arg as *mut c_void,
+        };
+        early_data::allowed(allow, SslCallbackContext::ssl_ptr())
     }
 
     fn session_id(&self) -> Result<Option<Vec<u8>>, rustls::Error> {

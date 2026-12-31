@@ -1723,6 +1723,7 @@ mod ctrl;
 mod custom_ext;
 mod dane;
 mod dup;
+mod early_data;
 mod export;
 mod extensions;
 mod files;
@@ -1971,8 +1972,8 @@ entry! {
                 .raise()
                 .into();
         }
-        // A server may allow early data, but it never accepts any. For a client, this fails like
-        // in OpenSSL when the session does not allow it, which none of ours do.
+        // A QUIC server never accepts early data. For a client, enabling it fails, because BlazeSSL
+        // refuses early data on QUIC.
         (matches!(ssl.conn, crate::ConnState::Nothing) && (enabled == 0 || ssl.is_server()))
             as c_int
     }
@@ -1987,9 +1988,6 @@ entry! {
 entry_stub! {
     pub fn _SSL_waiting_for_async(_ssl: *mut SSL) -> c_int;
 }
-
-// This can be filled in when client SSL_SESSIONs are supported, via
-// `Tls13ClientSessionValue::max_early_data_size()`.
 
 // ---------------------
 

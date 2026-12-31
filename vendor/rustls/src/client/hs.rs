@@ -1214,10 +1214,17 @@ impl ClientSessionValue {
                     .map_err(|_err| debug!("Could not get current time: {_err}"))
                     .ok()?;
 
+                // A TLS 1.3 ticket is judged as OpenSSL judges it; a TLS 1.2 one as before.
+                let tls13 = matches!(resuming, ClientSessionValue::Tls13(_));
+                let stale = match &resuming {
+                    ClientSessionValue::Tls13(value) => value.is_too_old(now),
+                    _ => false,
+                };
                 let retrieved = persist::Retrieved::new(resuming, now);
-                match retrieved.has_expired() {
-                    false => Some(retrieved),
-                    true => None,
+                if stale || (!tls13 && retrieved.has_expired()) {
+                    None
+                } else {
+                    Some(retrieved)
                 }
             })
             .or_else(|| {

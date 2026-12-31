@@ -102,6 +102,14 @@ A build with no feature, or with two, stops with an error. The ring build does n
 
 Session tickets, private keys and certificate chains use the system's libcrypto, whatever the engine is. The contract of an engine is in [src/engine.rs](https://github.com/kreatoo/BlazeSSL/blob/main/src/engine.rs). The results of each backend are in the [benchmarks](https://kreatoo.github.io/BlazeSSL/ssl/manual/benchmarks/index.html#engines) chapter.
 
+## Early data
+
+A server accepts early data only when it calls `SSL_set_max_early_data` or `SSL_CTX_set_max_early_data`, and then `SSL_read_early_data`. An attacker can record early data and send it again. With the default settings, a server accepts it once for each ticket.
+
+An application with its own session cache must help. Its get callback must give out a session once, and remove it in the same step. If the get and the removal are two steps, two connections can get the same session at the same time. Then both can accept the same early data. OpenSSL has the same limit.
+
+`SSL_OP_NO_ANTI_REPLAY` turns this protection off.
+
 ## Build notes
 
 `.cargo/config.toml` sets `AWS_LC_SYS_NO_JITTER_ENTROPY=1`. Cargo reads this file only when it runs in the repository. Without the setting, each new process loses about 30 ms in its first connection. `build.rs` prints a warning when the variable is not set.

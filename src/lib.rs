@@ -102,6 +102,7 @@ mod custom_ext;
 #[macro_use]
 mod constants;
 mod dane;
+mod early_data;
 mod engine;
 #[allow(
     // relax naming convention lints for openssl API
@@ -851,6 +852,8 @@ pub struct SslContext {
     msg_callback_arg: *mut c_void,
     record_padding_cb: entry::SSL_CTX_record_padding_cb_func,
     max_early_data: u32,
+    recv_max_early_data: u32,
+    allow_early_data: early_data::Allow,
     refused_settings: RefusedSettings,
     ciphers: cipher_list::CipherConfig,
     password: files::Password,
@@ -941,6 +944,8 @@ impl SslContext {
             msg_callback_arg: ptr::null_mut(),
             record_padding_cb: None,
             max_early_data: 0,
+            recv_max_early_data: early_data::DEFAULT_RECV_MAX,
+            allow_early_data: early_data::Allow::default(),
             refused_settings: RefusedSettings::default(),
             ciphers: cipher_list::CipherConfig::default_config(),
             password: files::Password::default(),
@@ -1439,6 +1444,10 @@ struct Ssl {
     peer_group_ids: Vec<u16>,
     raw_client_ciphers: Vec<u8>,
     max_early_data: u32,
+    recv_max_early_data: u32,
+    allow_early_data: early_data::Allow,
+    /// The state of `SSL_read_early_data` and `SSL_write_early_data`.
+    early: early_data::State,
     refused_settings: RefusedSettings,
     cipher_tls13: Vec<&'static SslCipher>,
     cipher_override: Option<cipher_list::CipherConfig>,
@@ -1585,6 +1594,9 @@ impl Ssl {
             peer_group_ids: Vec::new(),
             raw_client_ciphers: Vec::new(),
             max_early_data: inner.max_early_data,
+            recv_max_early_data: inner.recv_max_early_data,
+            allow_early_data: inner.allow_early_data,
+            early: early_data::State::default(),
             refused_settings: inner.refused_settings.clone(),
             cipher_tls13: inner.ciphers.tls13.clone(),
             cipher_override: None,
@@ -1887,25 +1899,30 @@ impl Ssl {
     }
 
     fn get_early_data_status(&mut self) -> EarlyDataStatus {
-        // XXX: unfortunately `ClientConnection::early_data()` and
-        // `ServerConnection::early_data()` both require a mut self;
-        // which means this getter is mut too.
+        // The client's status is by its own state: it was attempted, and rustls stops offering the
+        // data once the server refuses it. The server knows whether the client offered it.
+        let attempted = self.early.attempted;
         let (ConnState::Client(quic::Transport::Tls(conn))
         | ConnState::Server(quic::Transport::Tls(conn), _)) = &mut self.conn
         else {
             return EarlyDataStatus::NotSent;
         };
         match &mut **conn {
-            Connection::Server(server) => match server.early_data() {
-                Some(_) => EarlyDataStatus::Accepted,
-                None => EarlyDataStatus::NotSent,
+            Connection::Server(server) => match (
+                server.is_early_data_accepted(),
+                server.is_early_data_offered(),
+            ) {
+                (true, _) => EarlyDataStatus::Accepted,
+                (false, true) => EarlyDataStatus::Rejected,
+                (false, false) => EarlyDataStatus::NotSent,
             },
             Connection::Client(client) => {
                 let accepted = client.is_early_data_accepted();
-                match (client.early_data(), accepted) {
-                    (_, true) => EarlyDataStatus::Accepted,
-                    (None, false) => EarlyDataStatus::Rejected,
-                    (Some(_), _) => EarlyDataStatus::NotSent,
+                // As OpenSSL, the status is Rejected from the first write until the server accepts it.
+                match (accepted, attempted) {
+                    (true, _) => EarlyDataStatus::Accepted,
+                    (false, false) => EarlyDataStatus::NotSent,
+                    (false, true) => EarlyDataStatus::Rejected,
                 }
             }
         }
@@ -2153,6 +2170,15 @@ impl Ssl {
         self.refused_settings.check()?;
 
         let (config, server_name, schemes) = client_session::client_config(self)?;
+        // Early data is offered only after `SSL_write_early_data`, as OpenSSL offers it.
+        let config = match self.early.attempted {
+            true => {
+                let mut enabled = (*config).clone();
+                enabled.enable_early_data = true;
+                Arc::new(enabled)
+            }
+            false => config,
+        };
         let params = self.quic.as_mut().map(quic::Quic::send_params);
         let types = client_session::CertTypeLists {
             server: self.server_cert_types.as_deref().map(rpk::to_rustls),
@@ -2267,9 +2293,6 @@ impl Ssl {
         if !registrations.is_empty() {
             config.sct_source = Some(Arc::new(custom_ext::Source::new(registrations)));
         }
-        // Until there is `SSL_read_early_data`, the application would never see this data, although
-        // the client was told that it arrived. OpenSSL refuses it too, unless that is in use.
-        config.max_early_data_size = 0;
         config.max_fragment_size = self.record_size_limit();
         config.block_padding = self.block_padding;
         config.handshake_padding = self.handshake_padding;
@@ -2285,6 +2308,8 @@ impl Ssl {
             .get()
             .caches
             .get_server(cache::ResumeSettings {
+                replay_checked: self.max_early_data > 0
+                    && self.raw_options & SSL_OP_NO_ANTI_REPLAY == 0,
                 verify_state: self.verify_state.clone(),
                 context: self.session_state.sid_ctx.clone(),
                 verify_peer: self.verify_mode.server_must_attempt_client_auth(),
@@ -2294,6 +2319,33 @@ impl Ssl {
 
         // With raw public keys, nothing is resumed. A session would carry a key of other settings.
         let raw_keys = self.raw_keys_configured();
+        // Early data needs a connection that resumes, so QUIC and raw keys have none. OpenSSL
+        // accepts it only while `SSL_read_early_data` runs, which `early.reads()` says.
+        let early = early_data::server_settings(
+            self.max_early_data,
+            self.recv_max_early_data,
+            self.early.reads(),
+            self.raw_options & SSL_OP_NO_ANTI_REPLAY != 0,
+        );
+        let early_allowed = self.quic.is_none() && !raw_keys;
+        config.max_early_data_size = match early_allowed {
+            true => early.max,
+            false => 0,
+        };
+        config.early_data_read = early_allowed && early.read;
+        config.recv_max_early_data = early.recv_max;
+        config.early_data_replayable = early.replayable;
+        config.stateful_tls13_tickets = early_allowed && early.stateful;
+        // 0.5-RTT data is written after SSL_read_early_data, and only then, as OpenSSL allows it.
+        config.send_half_rtt_data = early_allowed && early.read;
+        // A stateful ticket lives as long as the session timeout, at most a week, as OpenSSL's
+        // `create_ticket_prequel` gives it.
+        const ONE_WEEK_SEC: u64 = 7 * 24 * 60 * 60;
+        config.stateful_ticket_lifetime = self
+            .session_ctx
+            .get()
+            .get_session_timeout()
+            .min(ONE_WEEK_SEC) as u32;
         // The security callback decides about tickets. The default refuses them from level 3.
         if self.raw_options & SSL_OP_NO_TICKET == 0 && !self.ticket_refused() && !raw_keys {
             // As in OpenSSL, the keys and the timeout are not changed by `SSL_set_SSL_CTX`.
@@ -2321,6 +2373,7 @@ impl Ssl {
             cache.clone(),
             self.not_resumable_cb,
             generate,
+            self.allow_early_data,
         )));
         // Without a certificate, a PSK is the only way to authenticate. See `psk::ServerCallbacks`.
         let hint = self.psk_hint.as_ref().map(|hint| hint.to_bytes().to_vec());
@@ -2367,7 +2420,11 @@ impl Ssl {
 
     fn key_log(&self) -> Option<Arc<dyn rustls::KeyLog>> {
         let quic = self.quic.as_ref().map(|quic| quic.secrets.clone());
-        key_log::Log::for_connection(self.ctx.get().keylog_callback, quic)
+        key_log::Log::for_connection(
+            self.ctx.get().keylog_callback,
+            quic,
+            self.early.reads() || self.early.attempted,
+        )
     }
 
     /// Returns nothing if there is no connection.
@@ -2772,6 +2829,7 @@ impl From<EarlyDataStatus> for c_int {
 }
 
 pub(crate) const SSL_OP_NO_TICKET: u64 = 1 << 14; // See ssl.h
+pub(crate) const SSL_OP_NO_ANTI_REPLAY: u64 = 1 << 24; // See ssl.h
 pub(crate) const SSL_OP_NO_COMPRESSION: u64 = 1 << 17;
 pub(crate) const SSL_OP_ENABLE_MIDDLEBOX_COMPAT: u64 = 1 << 20;
 pub(crate) const SSL_OP_CIPHER_SERVER_PREFERENCE: u64 = 1 << 22;
@@ -2967,3 +3025,6 @@ mod tests {
         assert_eq!(None, parse_alpn(&[255]));
     }
 }
+
+#[cfg(test)]
+mod early_alpn_test;

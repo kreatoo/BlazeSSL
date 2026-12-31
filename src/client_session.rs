@@ -129,6 +129,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The session store of one connection.
 struct Store {
     offer: Mutex<Option<ClientValue>>,
+    /// The time of the offered session, which the age of its ticket is measured from.
+    epoch: Option<u64>,
     received: Arc<Received>,
 }
 
@@ -170,11 +172,59 @@ impl ClientSessionStore for Store {
     }
 
     fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
-        match &*lock(&self.offer) {
-            Some(ClientValue::Tls13(slot)) => lock(slot).take(),
-            _ => None,
+        // One offer per session, as before: rustls's slot is taken here. See the notes in
+        // `docs/manual/compatibility.md` on client ticket reuse.
+        let mut value = match &*lock(&self.offer) {
+            Some(ClientValue::Tls13(slot)) => lock(slot).take()?,
+            _ => return None,
+        };
+        if let Some(epoch) = self.epoch {
+            value.set_epoch(epoch);
+        }
+        Some(value)
+    }
+}
+
+/// The text of the error that vendor/rustls gives for early data with another ALPN protocol. It is
+/// `EARLY_DATA_ALPN` in `vendor/rustls/src/client/tls13.rs`, and must stay the same.
+pub(crate) const EARLY_DATA_ALPN_TEXT: &str = "early data with another ALPN protocol";
+
+/// The reason that the session of this connection cannot carry early data, as OpenSSL's
+/// `tls_construct_ctos_early_data` checks it: the server name must be the session's, and the ALPN
+/// protocol of the session must be one that the connection offers.
+pub(crate) fn early_mismatch(ssl: &Ssl) -> Option<c_int> {
+    let session = ssl.session_state.current.as_ref()?;
+    let inner = session.get();
+    if let Some(hostname) = &inner.extra.hostname {
+        // The name the connection sends, which is `sni_server_name`: the session must have the same.
+        let sent = ssl
+            .sni_server_name
+            .as_ref()
+            .map(|name| name.to_str().to_string());
+        if sent.as_deref().map(|name| name.as_bytes()) != Some(hostname.to_bytes()) {
+            return Some(crate::error::INCONSISTENT_EARLY_DATA_SNI);
         }
     }
+    // As OpenSSL's `tls_construct_ctos_early_data` (`extensions_clnt.c` 924-950): a session with an
+    // ALPN protocol needs the connection to offer that protocol. A connection that offers none fails
+    // at the first check; one that offers others fails at the second.
+    let alpn = &inner.extra.alpn;
+    if alpn.is_empty() {
+        return None;
+    }
+    // The offered protocols, each with a length of one byte.
+    let mut rest = ssl.alpn_wire.as_slice();
+    while let Some((&len, tail)) = rest.split_first() {
+        let len = usize::from(len);
+        if tail.len() < len {
+            break;
+        }
+        if &tail[..len] == alpn.as_slice() {
+            return None;
+        }
+        rest = &tail[len..];
+    }
+    Some(crate::error::INCONSISTENT_EARLY_DATA_ALPN)
 }
 
 /// The `SSL` whose connection rustls is working on.
@@ -638,8 +688,12 @@ pub(crate) fn client_config(
     };
 
     let received = Arc::<Received>::default();
+    let epoch = offered
+        .as_ref()
+        .map(|session| session.get().creation_time.0);
     let store = Store {
         offer: Mutex::new(offer),
+        epoch,
         received: received.clone(),
     };
     config.resumption = Resumption::store(Arc::new(store));
@@ -679,6 +733,12 @@ fn fresh_session(context: Vec<u8>, timeout: u64, names: &Names) -> Session {
     session.extra.is_client = true;
     session.extra.fresh = true;
     session.extra.names = names.clone();
+    // The name the connection sends is the session's name, as OpenSSL's session has it from the
+    // start (`extensions_clnt.c` 1419-1423, which stores the name of the connection).
+    session.extra.hostname = names
+        .sni
+        .as_ref()
+        .and_then(|name| CString::new(name.as_str()).ok());
     session::shared(session)
 }
 
@@ -1045,13 +1105,9 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
     else {
         return;
     };
-    let (stats, timeout, has_servername_callback) = {
+    let (stats, timeout) = {
         let ctx = news.ctx.get();
-        (
-            ctx.caches.stats(),
-            ctx.caches.get_timeout(),
-            ctx.servername_callback.cb.is_some(),
-        )
+        (ctx.caches.stats(), ctx.caches.get_timeout())
     };
     SessionStats::count(&stats.accept_good);
     if news.resumed {
@@ -1062,6 +1118,13 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         // A ticket, or a cache that is switched off: the session is only this connection's.
         let context = ssl.get().session_state.sid_ctx.clone();
         let mut session = SslSession::empty(context, timeout_or_default(timeout));
+        // The name the connection sent is in the session from the start, so the copies that are
+        // made of it, and that early data is checked against, have it too.
+        session.extra.hostname = ssl
+            .get()
+            .sni_server_name
+            .as_ref()
+            .and_then(|name| CString::new(name.to_str().as_bytes()).ok());
         if let Some((created, time_out)) = renewal.filter(|_| news.facts.version == TLS1_2) {
             session.creation_time = created;
             session.time_out = time_out;
@@ -1082,10 +1145,12 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         // A resumed session keeps what it was made with.
         if inner.extra.version == 0 {
             news.facts.describe(&mut inner, true);
-            // OpenSSL keeps the name if the application accepted it.
-            if has_servername_callback {
-                inner.extra.hostname = server_name;
-            }
+        }
+        // OpenSSL's client keeps the name it sent on a full handshake (`extensions_clnt.c`
+        // 1419-1423). rustls does not say whether the server acknowledged it, so the name sent is
+        // kept whenever there is one, for a new session or one that was already described.
+        if !news.resumed {
+            inner.extra.hostname = server_name;
         }
     }
     set_current(ssl, session);

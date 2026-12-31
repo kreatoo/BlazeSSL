@@ -713,6 +713,9 @@ struct ExpectEncryptedExtensions {
     external_psk: bool,
 }
 
+/// The error for early data that the server accepted with another ALPN protocol than the session's.
+pub(crate) const EARLY_DATA_ALPN: &str = "early data with another ALPN protocol";
+
 impl State<ClientConnectionData> for ExpectEncryptedExtensions {
     fn handle<'m>(
         mut self: Box<Self>,
@@ -799,7 +802,19 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                 let was_early_traffic = cx.common.early_traffic;
                 if was_early_traffic {
                     match exts.early_data_ack {
-                        Some(()) => cx.data.early_data.accepted(),
+                        Some(()) => {
+                            // As OpenSSL's `final_early_data`: early data is accepted only with the
+                            // ALPN protocol of the session, so a server that selects another fails.
+                            let session_alpn = resuming_session.alpn.as_ref().map(|p| p.0.as_slice());
+                            let selected = cx.common.alpn_protocol.as_ref().map(|p| p.as_ref());
+                            if session_alpn != selected {
+                                return Err(cx.common.send_fatal_alert(
+                                    AlertDescription::IllegalParameter,
+                                    Error::General(EARLY_DATA_ALPN.to_owned()),
+                                ));
+                            }
+                            cx.data.early_data.accepted()
+                        }
                         None => {
                             cx.data.early_data.rejected();
                             cx.common.early_traffic = false;
@@ -1861,6 +1876,9 @@ impl ExpectTraffic {
                 .unwrap_or_default(),
         );
         value.max_fragment_length = cx.max_fragment_length;
+        value.alpn = cx
+            .alpn
+            .map(|p| PayloadU8::new(p.to_vec()));
 
         if cx.is_quic() {
             // RFC 9001 section 4.6.1: the only valid `max_early_data_size` is 0xffffffff.
@@ -1890,6 +1908,7 @@ impl ExpectTraffic {
             protocol: cx.common.protocol,
             quic: &cx.common.quic,
             max_fragment_length: cx.common.max_fragment_length(),
+            alpn: cx.common.alpn_protocol.as_ref().map(|p| p.as_ref()),
         };
         cx.common.tls13_tickets_received = cx
             .common

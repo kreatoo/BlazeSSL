@@ -404,6 +404,117 @@ fn padding() {
     compare("padding");
 }
 
+/// Early data: what the client and the server see, with TLS 1.3 and TLS 1.2, and the failures.
+#[test]
+#[ignore]
+fn early_data() {
+    compare("early_data");
+}
+
+/// Replays of the first flight: the anti-replay rules, with external caches and the internal one,
+/// with and without the lookup and the store, and the callbacks that do not remove.
+#[test]
+#[ignore]
+fn early_replay() {
+    compare("early_replay");
+}
+
+/// Eight threads present the same first flight at once: exactly one may be accepted per round.
+#[test]
+#[ignore]
+fn early_threads() {
+    compare("early_threads");
+}
+
+/// The major and minor version of the OpenSSL that the build uses, from pkg-config.
+fn openssl_version() -> (u32, u32) {
+    let out = Command::new("pkg-config")
+        .args(["--modversion", "openssl"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut parts = text
+        .trim()
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// Early data with the forgetting callbacks and an internal store: the second use is accepted by
+/// OpenSSL 3.0.13 and refused by OpenSSL 3.5 and later, and by BlazeSSL. From 3.5 this is a
+/// comparison. Before 3.5 BlazeSSL's output is checked against the refusal written here.
+/// The reason is in docs/manual/compatibility.md.
+#[test]
+#[ignore]
+fn early_reuse() {
+    if openssl_version() >= (3, 5) {
+        compare("early_reuse");
+        return;
+    }
+    let program = build("early_reuse", "early_reuse");
+    let ours = output(&program, &[], &library_path());
+    assert_eq!(
+        ours,
+        "forgetting-less callbacks, internal store, first use\n  early data: secret-data\n  \
+         early data stopped, ssl error 1, reason 294\n  status: accepted\n\
+         forgetting-less callbacks, internal store, second use\n  early data finished\n  \
+         status: rejected\n",
+        "BlazeSSL alone, against OpenSSL before 3.5"
+    );
+}
+
+/// The race of the external cache with an internal store: the add and the removal are two steps,
+/// so the number of winners in a round depends on the timing. Reported with BlazeSSL alone; the
+/// counts are printed for the record.
+#[test]
+#[ignore]
+fn early_race() {
+    let program = build("early_race", "early_race");
+    let ours = output(&program, &[], &library_path());
+    print!("{ours}");
+}
+
+/// Early data that is larger than the buffers, both ways, and each byte once.
+#[test]
+#[ignore]
+fn early_large() {
+    compare("early_large");
+}
+
+/// The same through small buffers. OpenSSL fails there with "too much early data", because it counts
+/// a record again for each retry.
+#[test]
+#[ignore]
+fn early_large_retries() {
+    blazessl_only(
+        "early_large",
+        &["small"],
+        "large early data, 0 bytes in the pair\n  client wrote 300000\n  client wrote 1000\n  \
+         server read 301000, first 1, second 1, bad 0\n  server wrote 300000\n  \
+         client read 300000, right 1, handshakes 1 1, bad 0\n  status 2 2\n\
+         large early data, 3000 bytes in the pair\n  client wrote 300000\n  client wrote 1000\n  \
+         server read 301000, first 1, second 1, bad 0\n  server wrote 300000\n  \
+         client read 300000, right 1, handshakes 1 1, bad 0\n  status 2 2\n\
+         retry with another buffer\n  first: 0, waits 1\n  \
+         other buffer: 0, error 1, reason 127\n",
+    );
+}
+
+/// Partial I/O over a small BIO pair: the outcomes must be the same as OpenSSL's.
+#[test]
+#[ignore]
+fn early_partial() {
+    compare("early_partial");
+}
+
+/// Early data cases: the SNI and ALPN checks, the age window, what can be read while early data
+/// waits, the limit of rejected data, and the reuse of a session without early data.
+#[test]
+#[ignore]
+fn early_cases() {
+    compare("early_cases");
+}
+
 /// The padding callback. Its arguments, the records it pads, and the callback is not called for
 /// TLS 1.2 or after the keys are set.
 #[test]

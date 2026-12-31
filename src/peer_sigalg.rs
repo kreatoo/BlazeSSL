@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn only_rsa_schemes_for_an_rsa_key() {
-        // N3: an RSA key never signs with an ECDSA scheme, whatever the library would do with it.
+        // An RSA key never signs with an ECDSA scheme, whatever the library would do with it.
         assert!(!scheme_fits_key(true, ECDSA_P256_SHA256, KeyKind::Rsa));
         assert!(!scheme_fits_key(false, ECDSA_P256_SHA256, KeyKind::Rsa));
         assert!(!scheme_fits_key(false, RSA_PKCS1_SHA256, KeyKind::Ec(23)));
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn pss_schemes_match_the_key_kind() {
-        // N4: rsa_pss_pss_* only with an RSA-PSS key, and rsa_pss_rsae_* not with one.
+        // rsa_pss_pss_* is only for an RSA-PSS key, and rsa_pss_rsae_* is not for one.
         assert!(!scheme_fits_key(true, RSA_PSS_PSS_SHA256, KeyKind::Rsa));
         assert!(!scheme_fits_key(false, RSA_PSS_PSS_SHA256, KeyKind::Rsa));
         assert!(!scheme_fits_key(true, RSA_PSS_RSAE_SHA256, KeyKind::RsaPss));
@@ -282,8 +282,8 @@ mod tests {
             )
             .unwrap();
 
-        // The library verifies the PKCS#1 signature under the ECDSA label. That is the N3 hole: the
-        // scheme is refused before this check runs.
+        // The library verifies a PKCS#1 signature under the ECDSA label. The scheme check refuses
+        // that before the signature is checked.
         let ecdsa_label = evp_scheme(SignatureScheme::ECDSA_NISTP256_SHA256).unwrap();
         assert!(rsa_public.verify(ecdsa_label.as_ref(), message, &pkcs1));
         assert!(!scheme_fits_key(
@@ -291,7 +291,7 @@ mod tests {
             ECDSA_P256_SHA256,
             kind_of(&rsa_public)
         ));
-        // N1: a valid PKCS#1 signature is refused in TLS 1.3.
+        // A valid PKCS#1 signature is accepted in TLS 1.2 and refused in TLS 1.3.
         assert!(rsa_public.verify(
             evp_scheme(SignatureScheme::RSA_PKCS1_SHA256)
                 .unwrap()
@@ -309,7 +309,7 @@ mod tests {
             RSA_PKCS1_SHA256,
             kind_of(&rsa_public)
         ));
-        // N4: a plain RSA key with rsa_pss_pss_*, and an RSA-PSS key with rsa_pss_rsae_*.
+        // A plain RSA key does not take rsa_pss_pss_*, and an RSA-PSS key does not take rsa_pss_rsae_*.
         assert!(!scheme_fits_key(
             true,
             RSA_PSS_PSS_SHA256,

@@ -43,10 +43,6 @@ SSL_get_domain_flags 0 out=2p  # outputs only: callers may read them after a fai
 SSL_get_event_timeout 0 out=3i  # outputs only: callers may read them after a failure
 SSL_get_value_uint 0 out=4p  # outputs only: callers may read them after a failure
 SSL_poll 0 out=6p  # outputs only: callers may read them after a failure
-SSL_read_early_data 0 out=4p  # outputs only: callers may read them after a failure
-SSL_write_early_data 0 out=4p  # outputs only: callers may read them after a failure
 SSL_write_ex2 0 out=5p  # outputs only: callers may read them after a failure
 
 # Security settings that must not be ignored
-SSL_CTX_set_allow_early_data_cb 0 refuse=ctx  # returns void, so failure cannot be reported; decides whether replayable data is accepted
-SSL_set_allow_early_data_cb 0 refuse=ssl  # returns void, so failure cannot be reported; decides whether replayable data is accepted
