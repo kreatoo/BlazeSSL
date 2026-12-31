@@ -126,6 +126,23 @@ New handshake code is where security bugs appear. The counts are packages that c
 After the move, run every benchmark in [BENCHMARKS](https://kreatoo.github.io/BlazeSSL/ssl/manual/benchmarks/index.html) again. Use the same machine. Compare with OpenSSL, and
 with the last version that uses 0.23. The aim is to receive at least as fast as OpenSSL.
 
+## Optional FIPS build
+
+BlazeSSL is not FIPS compliant today. An optional build can come after phase 4. It is never the default. BlazeSSL
+itself is not certified, also with this build. The build only uses validated modules. An auditor decides if that is enough.
+
+- **Our engine.** Use the module AWS-LC-FIPS, through rustls's `fips` feature and the crate `aws-lc-fips-sys`, in place
+  of `aws-lc-sys`. Before the work starts, check at NIST which version has a certificate. Keep the module's own
+  random number setup. We turn off a part of it in the normal build.
+- **The system's libcrypto.** It checks certificates, signs, and encrypts session tickets. So it must run with its
+  FIPS provider. The build refuses to make a context if the provider is not active.
+- **Algorithms.** Allow only what FIPS allows. This excludes ChaCha20-Poly1305 and X25519 alone. TLS 1.2 needs the
+  extended master secret.
+- **Our own code.** No cryptography outside the two modules. Check the additions in `vendor/rustls`, such as
+  pre-shared keys, for this.
+- **Tests.** Run all tests in a container whose OpenSSL is in FIPS mode. Test that each forbidden algorithm is
+  refused.
+
 ## Before the first release
 
 - Look at the crypto engine again.
