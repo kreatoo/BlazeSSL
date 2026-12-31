@@ -41,7 +41,7 @@ Other differences in the handshake and in the records:
 BlazeSSL has nine cipher suites. Its lists of suites are shorter than OpenSSL's lists. BlazeSSL refuses these suites by design:
 
 - CBC suites.
-- Static RSA suites.
+- Static RSA suites. In TLS 1.2, with an RSA certificate and no shared group, OpenSSL falls back to RSA key exchange and connects. BlazeSSL refuses.
 
 The programs that need them fail in their TLS tests. See the [programs](https://kreatoo.github.io/BlazeSSL/ssl/manual/programs/index.html) chapter.
 
@@ -187,6 +187,7 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 
 ## Errors and status texts
 
+- In TLS 1.3, when the server has no certificate or no group in common, OpenSSL's server sends the alert `protocol_version` (70). BlazeSSL's server sends `handshake_failure` (40).
 - `SSL_state_string` knows only the first state of a handshake, the end of a handshake, and errors.
 - `SSL_rstate_string` always says "read header".
 - When a connection ends without a `close_notify`, OpenSSL still sends an alert. rustls cannot do that. The application sees the same error.
@@ -253,3 +254,11 @@ A client can check signed certificate timestamps (SCTs), as OpenSSL does. It tak
 - `SSL_set_SSL_CTX` keeps the DANE settings of the old context, while the connection has records. BlazeSSL keeps that context alive, so the settings stay valid. OpenSSL releases the old context, and its DANE pointer can then dangle.
 - A failed `SSL_dane_enable` may leave the SNI name set, as in OpenSSL.
 - The records, the certificates and the matched certificate are freed once, by `SSL_free`. `SSL_clear` frees the matched certificate, and keeps the records.
+
+## Crypto engines
+
+The ring build (`make ENGINE=ring`) differs from the default AWS-LC build in these ways.
+
+- It has no post-quantum groups. Its default groups are X25519, P-256 and P-384. OpenSSL 3.5 and later offer X25519MLKEM768 by default, so a handshake can use another group. A list with only post-quantum groups fails.
+- It cannot use an ECDSA key with P-521. Handshakes with such a key fail.
+- It cannot sign ECDSA with SHA-512 for a P-256 or P-384 key. A TLS 1.2 handshake that needs this fails.

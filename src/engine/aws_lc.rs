@@ -1,4 +1,4 @@
-//! AWS-LC, through `aws-lc-rs`.
+//! AWS-LC, through rustls's `aws_lc_rs` provider. It is the default engine. See `engine.rs`.
 
 use rustls::crypto::aws_lc_rs::cipher_suite::{
     TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, TLS_PSK_WITH_AES_128_GCM_SHA256,
@@ -9,6 +9,9 @@ use rustls::SupportedCipherSuite;
 pub use rustls::crypto::aws_lc_rs::{
     default_provider as provider, ALL_CIPHER_SUITES as CIPHER_SUITES, ALL_KX_GROUPS as GROUPS,
 };
+
+/// The vendored rustls writes the record padding in this engine's TLS 1.3 encrypters.
+pub const RECORD_PADDING: bool = true;
 
 /// The suites with a pre-shared key. They are not in the provider's defaults, so a connection
 /// has them only when it has a PSK callback, see `Ssl::cipher_suites`.

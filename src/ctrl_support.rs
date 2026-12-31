@@ -53,23 +53,31 @@ pub fn is_rsa_pss_pss(scheme: SignatureScheme) -> bool {
 }
 
 /// The OpenSSL default signature algorithms, in OpenSSL's order, restricted to
-/// those our signer and verifier support.
+/// those the engine can verify. The RSA-PSS-only schemes are checked by the
+/// library, not by the engine. Made once, because handshakes ask for it.
 pub fn default_sigalgs() -> Vec<SignatureScheme> {
-    vec![
-        SignatureScheme::ECDSA_NISTP256_SHA256,
-        SignatureScheme::ECDSA_NISTP384_SHA384,
-        SignatureScheme::ECDSA_NISTP521_SHA512,
-        SignatureScheme::ED25519,
-        RSA_PSS_PSS_SHA256,
-        RSA_PSS_PSS_SHA384,
-        RSA_PSS_PSS_SHA512,
-        SignatureScheme::RSA_PSS_SHA256,
-        SignatureScheme::RSA_PSS_SHA384,
-        SignatureScheme::RSA_PSS_SHA512,
-        SignatureScheme::RSA_PKCS1_SHA256,
-        SignatureScheme::RSA_PKCS1_SHA384,
-        SignatureScheme::RSA_PKCS1_SHA512,
-    ]
+    static LIST: OnceLock<Vec<SignatureScheme>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::ED25519,
+            RSA_PSS_PSS_SHA256,
+            RSA_PSS_PSS_SHA384,
+            RSA_PSS_PSS_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+        ]
+        .into_iter()
+        .filter(|scheme| is_rsa_pss_pss(*scheme) || engine::verifies(*scheme))
+        .collect()
+    })
+    .clone()
 }
 
 /// How OpenSSL's `DEFAULT` group list maps onto the groups rustls has.

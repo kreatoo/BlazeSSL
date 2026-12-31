@@ -63,6 +63,9 @@ jobs:
       - name: Check src/entry.rs formatting
         run: ./admin/format -- --check
 
+      - name: Check that only src/engine names a crypto backend
+        run: python3 admin/check-engine-names.py
+
   c-format:
     name: C format
     runs-on: ubuntu-24.04
@@ -122,6 +125,20 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --locked --no-deps --all-targets -- -D warnings -A unknown-lints
+
+  engine-ring:
+    name: Crypto engine ring (Debian 13)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Builds without AWS-LC, then runs clippy, the unit tests, the comparison tests and the
+      # integration tests. Tests that need a group ring lacks skip that case, see tests/common/mod.rs.
+      - name: Build and test in the container
+        run: ENGINE=ring ci/test.sh debian-13
 
   miri:
     name: Miri

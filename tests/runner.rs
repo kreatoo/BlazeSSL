@@ -7,6 +7,8 @@ use std::{env, fmt, fs, net, thread, time};
 
 use pretty_assertions::assert_eq;
 
+mod common;
+
 /* Note:
  *
  * In the tests below, we are relying on the fact that cargo sets
@@ -40,6 +42,10 @@ const FIXED_GROUP: &str = "P-384";
 #[test]
 #[ignore]
 fn client_unauthenticated() {
+    // The default groups of OpenSSL 3.5 include the hybrid group, see `skip_without`.
+    if skip_without("client_unauthenticated", "post-quantum") {
+        return;
+    }
     let (port, port_str) = choose_port();
 
     let _server = KillOnDrop(Some(
@@ -243,6 +249,9 @@ fn client_auth() {
 #[test]
 #[ignore]
 fn client_real_world() {
+    if skip_without("client_real_world", "post-quantum") {
+        return;
+    }
     let openssl_output = Command::new("tests/maybe-valgrind.sh")
         .env("LD_LIBRARY_PATH", "")
         .env("NO_ECHO", "1")
@@ -512,6 +521,13 @@ fn assert_same_output(expected: &PrettyOutput, actual: &PrettyOutput) {
 }
 
 fn server_with_key_algorithm(key_type: &str, sig_algs: &str, version_flag: &str) {
+    // TLS 1.3 default groups include the hybrid group from OpenSSL 3.5, see `skip_without`.
+    if version_flag == "-tls1_3" && skip_without(sig_algs, "post-quantum") {
+        return;
+    }
+    if key_type == "ecdsa-p521" && skip_without(sig_algs, "ecdsa-p521") {
+        return;
+    }
     fn connect(port: u16, key_type: &str, sig_algs: &str, version_flag: &str) {
         Command::new("openssl")
             .env("LD_LIBRARY_PATH", "")
@@ -1087,6 +1103,44 @@ fn target_profile_dir() -> PathBuf {
             panic!("no {name} above this program; run via make test or make integration")
         })
         .to_path_buf()
+}
+
+/// The capabilities that OpenSSL has and BlazeSSL's crypto engine lacks. See `tests/common/mod.rs`.
+///
+/// The default engine, AWS-LC, must have all of them. If it lacks one, that is a regression, and
+/// the skips would hide it, so this panics.
+fn engine_gaps() -> &'static str {
+    static GAPS: OnceLock<String> = OnceLock::new();
+    GAPS.get_or_init(|| {
+        let openssl = Command::new("tests/maybe-valgrind.sh")
+            .env("LD_LIBRARY_PATH", "")
+            .args(["target/engine", "capabilities"])
+            .output()
+            .expect("failed to run target/engine with OpenSSL");
+        let blazessl = compat_command()
+            .args(["target/engine", "capabilities"])
+            .output()
+            .expect("failed to run target/engine with BlazeSSL");
+        let gaps = common::gaps(
+            &String::from_utf8_lossy(&openssl.stdout),
+            &String::from_utf8_lossy(&blazessl.stdout),
+        );
+        assert!(
+            !cfg!(feature = "default") || gaps.is_empty(),
+            "the default engine (AWS-LC) lacks {gaps}, which OpenSSL has: a regression"
+        );
+        gaps
+    })
+}
+
+/// Whether a case is skipped, because BlazeSSL's crypto engine lacks `capability`, which OpenSSL
+/// has. The reason is printed, so the log shows why the case did not run.
+fn skip_without(case: &str, capability: &str) -> bool {
+    let lacks = engine_gaps().split(',').any(|gap| gap == capability);
+    if lacks {
+        println!("skipped {case}: the crypto engine lacks {capability}, which OpenSSL has");
+    }
+    lacks
 }
 
 /// Run a test binary or program against the library we built.

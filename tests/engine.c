@@ -1,0 +1,191 @@
+/* The crypto engine: which optional parts the library has, and handshakes with
+ * the groups that every engine has.
+ *
+ * `capabilities` prints what the library linked into this program can do, which
+ * not every engine can: the hybrid post-quantum group, an ECDSA P-521
+ * certificate, and ECDSA with SHA-512 on a P-256 key. The harness runs it with
+ * OpenSSL and with BlazeSSL, and skips the cases that need a part which only
+ * OpenSSL has. The answers differ between the libraries by design, so they are
+ * not compared. See tests/common/mod.rs.
+ *
+ * `handshakes` runs the same handshakes with both libraries, and the outputs
+ * must be the same. The client and the server are the same library in each run.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+struct side {
+  int done;
+  int reason;
+};
+
+/* One turn of a handshake. Returns 0 when it failed, and keeps the reason. */
+static int step(SSL *ssl, struct side *side) {
+  if (side->done) {
+    return 1;
+  }
+  int ret = SSL_do_handshake(ssl);
+  if (ret == 1) {
+    side->done = 1;
+    return 1;
+  }
+  int error = SSL_get_error(ssl, ret);
+  if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+    return 1;
+  }
+  side->reason = ERR_GET_REASON(ERR_peek_error());
+  ERR_clear_error();
+  return 0;
+}
+
+/* Returns 1 when both sides finish. */
+static int handshake(SSL *client, SSL *server, struct side *c, struct side *s) {
+  BIO *client_bio, *server_bio;
+  if (BIO_new_bio_pair(&client_bio, 0, &server_bio, 0) != 1) {
+    return 0;
+  }
+  SSL_set_bio(client, client_bio, client_bio);
+  SSL_set_bio(server, server_bio, server_bio);
+  SSL_set_connect_state(client);
+  SSL_set_accept_state(server);
+
+  int failed = 0;
+  for (int i = 0; i < 10 && !(c->done && s->done); i++) {
+    int client_ok = step(client, c);
+    int server_ok = step(server, s);
+    if (!client_ok || !server_ok) {
+      /* one more turn, for the other side to read the alert */
+      if (failed) {
+        break;
+      }
+      failed = 1;
+    }
+  }
+  ERR_clear_error();
+  return c->done && s->done;
+}
+
+/* Whether a handshake completes, with the certificate of test-ca/`kind` on the
+ * server, a client that offers `sigalgs` (or any, when NULL), and `max_version`
+ * (or the newest, when 0). */
+static int connects(const char *kind, int max_version, const char *sigalgs) {
+  char cert[64], key[64];
+  snprintf(cert, sizeof(cert), "test-ca/%s/server.cert", kind);
+  snprintf(key, sizeof(key), "test-ca/%s/server.key", kind);
+  SSL_CTX *client_ctx = SSL_CTX_new(TLS_client_method());
+  SSL_CTX *server_ctx = SSL_CTX_new(TLS_server_method());
+  int ok = client_ctx != NULL && server_ctx != NULL &&
+           SSL_CTX_use_certificate_chain_file(server_ctx, cert) == 1 &&
+           SSL_CTX_use_PrivateKey_file(server_ctx, key, SSL_FILETYPE_PEM) == 1;
+  if (ok && max_version != 0) {
+    ok = SSL_CTX_set_max_proto_version(client_ctx, max_version) == 1;
+  }
+  if (ok && sigalgs != NULL) {
+    ok = SSL_CTX_set1_sigalgs_list(client_ctx, sigalgs) == 1;
+  }
+  if (ok) {
+    SSL *client = SSL_new(client_ctx), *server = SSL_new(server_ctx);
+    struct side c = {0, 0}, s = {0, 0};
+    ok = client != NULL && server != NULL && handshake(client, server, &c, &s);
+    SSL_free(client);
+    SSL_free(server);
+  }
+  ERR_clear_error();
+  SSL_CTX_free(client_ctx);
+  SSL_CTX_free(server_ctx);
+  return ok;
+}
+
+static void capabilities(void) {
+  /* OpenSSL 3.5 and later know the hybrid group, and BlazeSSL knows it when its
+   * engine has it. */
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  int post_quantum =
+      ctx != NULL && SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") == 1;
+  ERR_clear_error();
+  SSL_CTX_free(ctx);
+  printf("capability post-quantum %s\n", post_quantum ? "yes" : "no");
+
+  printf("capability ecdsa-p521 %s\n",
+         connects("ecdsa-p521", 0, NULL) ? "yes" : "no");
+  printf("capability ecdsa-sha512 %s\n",
+         connects("ecdsa-p256", TLS1_2_VERSION, "ECDSA+SHA512") ? "yes" : "no");
+}
+
+static void connection(const char *name, int version, const char *groups_client,
+                       const char *groups_server) {
+  SSL_CTX *client_ctx = SSL_CTX_new(TLS_client_method());
+  SSL_CTX *server_ctx = SSL_CTX_new(TLS_server_method());
+  /* An ECDSA certificate. With an RSA one, OpenSSL falls back to RSA key
+   * exchange in TLS 1.2 when no group is shared, and BlazeSSL has no RSA key
+   * exchange. See docs/manual/compatibility.md. */
+  int set =
+      client_ctx != NULL && server_ctx != NULL &&
+      SSL_CTX_use_certificate_chain_file(
+          server_ctx, "test-ca/ecdsa-p256/server.cert") == 1 &&
+      SSL_CTX_use_PrivateKey_file(server_ctx, "test-ca/ecdsa-p256/server.key",
+                                  SSL_FILETYPE_PEM) == 1 &&
+      SSL_CTX_set_min_proto_version(client_ctx, version) == 1 &&
+      SSL_CTX_set_max_proto_version(client_ctx, version) == 1 &&
+      SSL_CTX_set_min_proto_version(server_ctx, version) == 1 &&
+      SSL_CTX_set_max_proto_version(server_ctx, version) == 1 &&
+      SSL_CTX_set1_groups_list(client_ctx, groups_client) == 1 &&
+      SSL_CTX_set1_groups_list(server_ctx, groups_server) == 1;
+  ERR_clear_error();
+  if (!set) {
+    printf("%s: not set up\n", name);
+  } else {
+    SSL *client = SSL_new(client_ctx), *server = SSL_new(server_ctx);
+    struct side c = {0, 0}, s = {0, 0};
+    if (client != NULL && server != NULL && handshake(client, server, &c, &s)) {
+      printf("%s: connected, version %s, group %ld\n", name,
+             SSL_get_version(client), SSL_get_negotiated_group(client));
+    } else {
+      /* The reasons of a failed handshake differ: see
+       * docs/manual/compatibility.md. Only the failure is compared. */
+      printf("%s: failed\n", name);
+    }
+    SSL_free(client);
+    SSL_free(server);
+  }
+  SSL_CTX_free(client_ctx);
+  SSL_CTX_free(server_ctx);
+}
+
+static void handshakes(void) {
+  static const int versions[] = {TLS1_2_VERSION, TLS1_3_VERSION};
+  for (size_t v = 0; v < sizeof(versions) / sizeof(versions[0]); v++) {
+    printf("%s\n", versions[v] == TLS1_2_VERSION ? "TLS 1.2" : "TLS 1.3");
+    connection("  one group", versions[v], "P-384", "P-384");
+    connection("  first of the client's list", versions[v], "X25519:P-256",
+               "P-256:X25519");
+    connection("  no shared group", versions[v], "X25519", "P-256");
+    connection("  unknown group in the list", versions[v], "nosuchgroup",
+               "P-256");
+  }
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  printf("unknown group list: %d\n",
+         SSL_CTX_set1_groups_list(ctx, "nosuchgroup") == 1);
+  ERR_clear_error();
+  printf("three groups: %d\n",
+         SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384") == 1);
+  SSL_CTX_free(ctx);
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && strcmp(argv[1], "capabilities") == 0) {
+    capabilities();
+    return 0;
+  }
+  if (argc == 2 && strcmp(argv[1], "handshakes") == 0) {
+    handshakes();
+    return 0;
+  }
+  fprintf(stderr, "usage: %s capabilities|handshakes\n", argv[0]);
+  return 2;
+}

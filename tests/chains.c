@@ -5,6 +5,7 @@
  */
 
 #include "certs.h"
+#include "engine_gaps.h"
 #include "security_util.h"
 
 /* The default groups of a client, with the nid and the security bits that the
@@ -34,6 +35,9 @@ static int group_callback(const SSL *s, const SSL_CTX *ctx, int op, int bits,
 }
 
 static void groups(void) {
+  if (engine_lacks("post-quantum")) {
+    return;
+  }
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
   check(ctx != NULL, "groups");
   default_callback = SSL_CTX_get_security_callback(ctx);
@@ -165,6 +169,11 @@ static int client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey) {
 static void late_case(const char *label, int max_version, int on_server,
                       int op) {
   printf("%s\n", label);
+  /* The default groups of OpenSSL 3.5 include the hybrid group, see
+   * tests/engine.c. */
+  if (max_version == TLS1_3_VERSION && engine_lacks("post-quantum")) {
+    return;
+  }
   refuse_op = op;
   refuse_value = -1;
   asked = 0;

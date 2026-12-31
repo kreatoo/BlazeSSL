@@ -36,10 +36,10 @@ Phases 0, 1 and 2 are done. Each row below is the output of `ci/test.sh` on x86-
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 133 of 133 | 105 of 105 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 133 of 133 | 105 of 105 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 133 of 133 | 105 of 105 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 133 of 133 | 105 of 105 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 134 of 134 | 106 of 106 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 134 of 134 | 106 of 106 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 134 of 134 | 106 of 106 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 134 of 134 | 106 of 106 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04. It passed 11 of 20 on Debian 13.
 The 84 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
@@ -131,9 +131,11 @@ with the last version that uses 0.23. The aim is to receive at least as fast as 
 BlazeSSL is not FIPS compliant today. An optional build can come after phase 4. It is never the default. BlazeSSL
 itself is not certified, also with this build. The build only uses validated modules. An auditor decides if that is enough.
 
-- **Our engine.** Use the module AWS-LC-FIPS, through rustls's `fips` feature and the crate `aws-lc-fips-sys`, in place
-  of `aws-lc-sys`. Before the work starts, check at NIST which version has a certificate. Keep the module's own
-  random number setup. We turn off a part of it in the normal build.
+- **Our engine.** It will be a third crypto engine feature, `engine-fips`, next to `engine-aws-lc` and
+  `engine-ring`. See the [engine contract](https://github.com/kreatoo/BlazeSSL/blob/main/src/engine.rs). It uses the
+  module AWS-LC-FIPS, through rustls's `fips` feature and the crate `aws-lc-fips-sys`, in place of `aws-lc-sys`.
+  Before the work starts, check at NIST which version has a certificate. Keep the module's own random number setup.
+  We turn off a part of it in the normal build.
 - **The system's libcrypto.** It checks certificates, signs, and encrypts session tickets. So it must run with its
   FIPS provider. The build refuses to make a context if the provider is not active.
 - **Algorithms.** Allow only what FIPS allows. This excludes ChaCha20-Poly1305 and X25519 alone. TLS 1.2 needs the
@@ -159,6 +161,13 @@ itself is not certified, also with this build. The build only uses validated mod
 5. **Use only libcrypto functions that exist in OpenSSL 3.0** for the 3.x build, **or in OpenSSL 4.0** for the 4.x
    build. Otherwise the library does not load on the older releases of each line.
 6. **Take export lists from OpenSSL's own `util/libssl.num`.** Never use a hand-written list.
+7. **Every outside component sits behind one module with a written contract.** Outside components are the crypto
+   engine, rustls and libcrypto. The crypto engine has this now: `src/engine.rs` and `src/engine/`, with the contract
+   in its header, and `admin/check-engine-names.py` in CI. rustls connections are partly behind a module: the 0.24
+   branch has `src/tls.rs`, and the 0.23 code is spread through `src/`. libcrypto calls are spread over many files.
+   They are to be gathered in one module after the second group of work.
+8. **Nothing outside `src/engine/` names a backend, or assumes a suite, a group or a capability.** Ask the engine.
+   A capability that an engine lacks is refused as OpenSSL refuses a missing thing, with an error on the queue.
 
 ## Benchmarks
 

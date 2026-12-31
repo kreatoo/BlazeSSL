@@ -81,9 +81,26 @@ BlazeSSL uses `env_logger`. It reads the `RUST_LOG` variable. Logs go to standar
 
 ## The cryptography backend
 
-rustls uses AWS-LC for the cipher suites and the key exchange groups. The choice is in `src/engine.rs`. Session tickets, private keys and certificate chains use the system's libcrypto.
+rustls uses one crypto engine for the cipher suites, the key exchange groups and the signatures. Build it with a cargo feature. Exactly one must be on:
 
-To use another backend, add a module under `src/engine/`, and change the `backend` line in `src/engine.rs`. The results of each backend are in the [benchmarks](https://kreatoo.github.io/BlazeSSL/ssl/manual/benchmarks/index.html#engines) chapter.
+- `engine-aws-lc`, the default. It is AWS-LC. It has the post-quantum groups.
+- `engine-ring`. It is ring 0.17. It has no post-quantum groups, and no ECDSA with P-521. See [compatibility](https://kreatoo.github.io/BlazeSSL/ssl/manual/compatibility/index.html#crypto-engines).
+
+To build the ring engine:
+
+```shell
+make ENGINE=ring
+```
+
+or, without `make`:
+
+```shell
+cargo build --no-default-features --features engine-ring
+```
+
+A build with no feature, or with two, stops with an error. The ring build does not contain AWS-LC. Check it with `cargo tree --no-default-features --features engine-ring`.
+
+Session tickets, private keys and certificate chains use the system's libcrypto, whatever the engine is. The contract of an engine is in [src/engine.rs](https://github.com/kreatoo/BlazeSSL/blob/main/src/engine.rs). The results of each backend are in the [benchmarks](https://kreatoo.github.io/BlazeSSL/ssl/manual/benchmarks/index.html#engines) chapter.
 
 ## Build notes
 

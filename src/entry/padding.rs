@@ -17,6 +17,17 @@ fn block_size(size: usize) -> Option<usize> {
     }
 }
 
+/// Whether a block size or a callback needs record padding that the engine cannot write. A size
+/// of 0 or 1 means no padding, so it is always accepted. The refusal is raised here, as "not
+/// supported", and the caller returns its failure value.
+fn padding_refused(app_block_size: usize, hs_block_size: usize) -> bool {
+    let refused = !crate::engine::record_padding() && (app_block_size > 1 || hs_block_size > 1);
+    if refused {
+        Error::not_supported("record padding: the crypto engine cannot write it").raise();
+    }
+    refused
+}
+
 /// Keep the application's block size, then the handshake's, as OpenSSL does. So a refused
 /// handshake size leaves the application's one changed.
 fn store_block_sizes(
@@ -48,6 +59,9 @@ entry! {
         let Some(ctx) = clone_arc(ctx) else {
             return 0;
         };
+        if padding_refused(app_block_size, hs_block_size) {
+            return 0;
+        }
         let mut guard = ctx.get_mut();
         let fields = &mut *guard;
         store_block_sizes(
@@ -79,6 +93,9 @@ entry! {
         if ssl.get().quic.is_some() && (app_block_size > 1 || hs_block_size > 1) {
             return 0;
         }
+        if padding_refused(app_block_size, hs_block_size) {
+            return 0;
+        }
         let mut guard = ssl.get_mut();
         let fields = &mut *guard;
         store_block_sizes(
@@ -102,6 +119,10 @@ entry! {
         cb: SSL_CTX_record_padding_cb_func,
     ) {
         let ctx = try_clone_arc!(ctx);
+        if cb.is_some() && !crate::engine::record_padding() {
+            Error::not_supported("record padding: the crypto engine cannot write it").raise();
+            return;
+        }
         ctx.get_mut().record_padding_cb = cb;
     }
 }
@@ -116,6 +137,10 @@ entry! {
             return 0;
         };
         if ssl.get().quic.is_some() {
+            return 0;
+        }
+        if cb.is_some() && !crate::engine::record_padding() {
+            Error::not_supported("record padding: the crypto engine cannot write it").raise();
             return 0;
         }
         ssl.get_mut().record_padding_cb = cb;

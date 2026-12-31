@@ -19,6 +19,7 @@ objects                src/lib.rs                          Ssl and SslContext
 connection             src/connection.rs                   Io takes the connection and the BIO out
   |
   +--> rustls          vendor/rustls, rustls 0.23          the TLS protocol
+  |      +--> crypto engine  src/engine.rs, src/engine/*.rs  AWS-LC or ring, chosen by a feature
   +--> BIO             src/bio.rs                          the application's read and write BIO
 ```
 
@@ -116,6 +117,10 @@ Each failure is an `Error` in `src/error.rs`. An `Error` holds a library, a reas
 The reason codes and their texts come from `abi/ssl-reasons-3.txt` and `abi/ssl-reasons-4.txt`. The build script writes them to a table. `error::load_strings` gives the table to libcrypto once.
 
 The connection keeps the failure of the last operation, as OpenSSL 4 does. OpenSSL 3 reads that failure from the error queue.
+
+## The crypto engine
+
+The cipher suites, the key exchange groups and the signature checks come from one crypto engine. `src/engine.rs` picks it with a cargo feature, and holds the contract. Nothing else in the library names an engine: the code asks `engine::cipher_suite`, `engine::group`, `engine::verifies` and `engine::record_padding`. `admin/check-engine-names.py` checks this in CI.
 
 ## The vendored rustls
 

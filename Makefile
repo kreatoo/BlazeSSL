@@ -2,6 +2,15 @@ CARGO ?= cargo
 NFPM ?= nfpm
 CARGOFLAGS += --locked
 
+# The crypto engine: aws-lc (the default) or ring. See src/engine.rs.
+ENGINE ?= aws-lc
+ifeq ($(ENGINE),aws-lc)
+else ifeq ($(ENGINE),ring)
+	CARGOFLAGS += --no-default-features --features engine-ring
+else
+$(error ENGINE must be aws-lc or ring, not '$(ENGINE)')
+endif
+
 # The ABI (SONAME major) comes from the OpenSSL headers pkg-config finds.
 OPENSSL_VERSION := $(shell pkg-config --modversion openssl 2>/dev/null)
 SSL_ABI := $(firstword $(subst ., ,$(OPENSSL_VERSION)))
@@ -36,7 +45,7 @@ check-openssl:
 		exit 1; \
 	}
 
-all: check-openssl target/ciphers target/client target/config target/constants target/server $(SSL_LIB)
+all: check-openssl target/ciphers target/client target/config target/constants target/engine target/server $(SSL_LIB)
 
 test: all
 	${CARGO} test $(CARGOFLAGS)
@@ -70,6 +79,9 @@ target/config: target/config.o
 	$(CC) -o $@ $^ $(LDFLAGS) $(shell pkg-config --libs openssl)
 
 target/constants: target/constants.o
+	$(CC) -o $@ $^ $(LDFLAGS) $(shell pkg-config --libs openssl)
+
+target/engine: target/engine.o
 	$(CC) -o $@ $^ $(LDFLAGS) $(shell pkg-config --libs openssl)
 
 target/server: target/server.o
@@ -150,6 +162,10 @@ test-package-fedora-40: package-rpm
 	docker build --tag $@ target/dist/test/fedora-40
 	cd target/dist/test/fedora-40 && ./run-test.sh $@
 
+# The clippy check of CI, with the chosen engine. Warnings are errors.
+clippy: check-openssl
+	${CARGO} clippy --no-deps --all-targets $(CARGOFLAGS) -- -D warnings -A unknown-lints
+
 ALWAYS: ;
 
-.PHONY: all clean test integration doc format format-check package package-deb package-rpm ALWAYS test-package test-package-deb check-openssl
+.PHONY: all clean test integration clippy doc format format-check package package-deb package-rpm ALWAYS test-package test-package-deb check-openssl

@@ -1,4 +1,5 @@
 #include "certs.h"
+#include "engine_gaps.h"
 #include "security_util.h"
 
 static void defaults(void) {
@@ -281,6 +282,11 @@ static void name_switch_case(const char *label, int max_version,
                              int rsa) {
   printf("%s, %s\n", label,
          max_version == TLS1_2_VERSION ? "TLS 1.2" : "TLS 1.3");
+  /* These use the default groups, which OpenSSL 3.5 has with the hybrid group,
+   * see tests/engine.c. */
+  if (max_version == TLS1_3_VERSION && engine_lacks("post-quantum")) {
+    return;
+  }
   SSL_CTX *first = SSL_CTX_new(TLS_server_method());
   SSL_CTX *second = SSL_CTX_new(TLS_server_method());
   SSL_CTX *client_ctx = SSL_CTX_new(TLS_client_method());
@@ -408,7 +414,7 @@ static void level_cases(void) {
       level_case(version, 2, level, 0, "P-384:P-256");
       level_case(version, level, level, 1, "P-256");
       /* OpenSSL also has X448 and P-521, which level 4 and 5 allow. */
-      if (level < 4) {
+      if (level < 4 && !engine_lacks("post-quantum")) {
         level_case(version, level, level, 1, NULL);
       }
     }

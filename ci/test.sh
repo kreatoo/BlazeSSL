@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build a test container and run the test suite inside it.
 #
-# Usage: ci/test.sh NAME
+# Usage: [ENGINE=ring] ci/test.sh NAME
 # Names: ubuntu-24.04, debian-13, ubuntu-26.10, arch
+# ENGINE is aws-lc (the default) or ring. With ring, the container also runs clippy.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -11,6 +12,14 @@ if [ "$#" -ne 1 ]; then
 fi
 
 name=$1
+engine=${ENGINE:-aws-lc}
+case "$engine" in
+aws-lc | ring) ;;
+*)
+  echo "error: unknown ENGINE '$engine', use aws-lc or ring" >&2
+  exit 2
+  ;;
+esac
 case "$name" in
 ubuntu-24.04 | debian-13 | ubuntu-26.10 | arch) ;;
 *)
@@ -61,6 +70,7 @@ if ! "$container" run --rm -i \
     -w /src \
     -e CARGO_HOME=/cargo \
     -e PROFILE="$profile" \
+    -e ENGINE="$engine" \
     "$image" \
     sh -eu -c '
       tar -xf - -C /src
@@ -69,8 +79,12 @@ if ! "$container" run --rm -i \
 
       status=0
 
-      make PROFILE="$PROFILE" test || status=1
-      make PROFILE="$PROFILE" integration || status=1
+      if [ "$ENGINE" != aws-lc ]; then
+        rustup component add clippy || status=1
+        make ENGINE="$ENGINE" PROFILE="$PROFILE" clippy || status=1
+      fi
+      make ENGINE="$ENGINE" PROFILE="$PROFILE" test || status=1
+      make ENGINE="$ENGINE" PROFILE="$PROFILE" integration || status=1
 
       abi=$(pkg-config --modversion openssl | cut -d. -f1)
       lib="target/$PROFILE/libssl.so.$abi"

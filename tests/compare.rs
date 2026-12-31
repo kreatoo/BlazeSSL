@@ -5,8 +5,11 @@
 
 use std::env;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use pretty_assertions::assert_eq;
+
+mod common;
 
 #[test]
 #[ignore]
@@ -18,6 +21,13 @@ fn dup() {
 #[ignore]
 fn selection() {
     compare("selection");
+}
+
+/// Handshakes with the groups that every engine has, with both libraries, in TLS 1.2 and 1.3.
+#[test]
+#[ignore]
+fn engine_handshakes() {
+    compare_with("engine", &["handshakes"]);
 }
 
 #[test]
@@ -721,13 +731,13 @@ fn compare_first_difference(name: &str, output_name: &str, args: &[&str]) {
             }
             (x, y) => {
                 eprintln!("first difference at line {}", line + 1);
-                for text in before.iter().rev().take(12).rev() {
+                for text in before.iter().rev().take(4).rev() {
                     eprintln!("  before: {text}");
                 }
                 eprintln!("OpenSSL: {x:?}");
                 eprintln!("BlazeSSL: {y:?}");
                 // The lines after the difference, from both sides, for the context.
-                for (left, right) in e.by_ref().zip(a.by_ref()).take(12) {
+                for (left, right) in e.by_ref().zip(a.by_ref()).take(4) {
                     eprintln!("  after OpenSSL: {left}");
                     eprintln!("  after BlazeSSL: {right}");
                 }
@@ -740,22 +750,54 @@ fn compare_first_difference(name: &str, output_name: &str, args: &[&str]) {
 
 /// Build `tests/{name}.c`, and run it with each library.
 fn compare(name: &str) {
-    let program = build(name, name);
-    let ours = library_path();
-    assert_eq!(output(&program, &[], ""), output(&program, &[], &ours));
+    compare_first_difference(name, name, &[]);
 }
 
 /// Like `compare`, with arguments for the program.
 fn compare_with(name: &str, args: &[&str]) {
-    let program = build(name, &format!("{name}_{}", args.join("_")));
-    let ours = library_path();
-    assert_eq!(output(&program, args, ""), output(&program, args, &ours));
+    compare_first_difference(name, &format!("{name}_{}", args.join("_")), args);
 }
 
 /// Run the program with BlazeSSL only, and check its output against `expected`.
 fn blazessl_only(name: &str, args: &[&str], expected: &str) {
     let program = build(name, &format!("{name}_{}", args.join("_")));
     assert_eq!(output(&program, args, &library_path()), expected);
+}
+
+/// The capabilities that OpenSSL has and BlazeSSL's crypto engine lacks, found by
+/// `tests/engine.c capabilities`. The C programs skip the cases that need one, in both runs, and
+/// print the reason. See `tests/common/mod.rs`.
+///
+/// The default engine, AWS-LC, must have all of them. If it lacks one, that is a regression, and
+/// the skips would hide it, so this panics.
+fn engine_gaps() -> &'static str {
+    static GAPS: OnceLock<String> = OnceLock::new();
+    GAPS.get_or_init(|| {
+        let probe = build("engine", "engine");
+        let openssl = capabilities(&probe, "");
+        let blazessl = capabilities(&probe, &library_path());
+        let gaps = common::gaps(&openssl, &blazessl);
+        assert!(
+            !cfg!(feature = "default") || gaps.is_empty(),
+            "the default engine (AWS-LC) lacks {gaps}, which OpenSSL has: a regression"
+        );
+        if !gaps.is_empty() {
+            eprintln!(
+                "BlazeSSL's crypto engine lacks {gaps}, which OpenSSL has: those cases are skipped"
+            );
+        }
+        gaps
+    })
+}
+
+fn capabilities(probe: &str, library_path: &str) -> String {
+    let output = Command::new(probe)
+        .arg("capabilities")
+        .env("LD_LIBRARY_PATH", library_path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{probe} capabilities failed");
+    String::from_utf8(output.stdout).unwrap()
 }
 
 fn library_path() -> String {
@@ -767,6 +809,7 @@ fn output(program: &str, args: &[&str], library_path: &str) -> String {
     let output = Command::new(program)
         .args(args)
         .env("LD_LIBRARY_PATH", library_path)
+        .env("BLAZESSL_ENGINE_GAPS", engine_gaps())
         .output()
         .unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();

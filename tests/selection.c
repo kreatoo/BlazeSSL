@@ -14,6 +14,8 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 
+#include "engine_gaps.h"
+
 #define LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 static const char *const kinds[] = {"rsa", "ecdsa-p256", "ecdsa-p384",
@@ -135,6 +137,12 @@ static void run(SSL_CTX *client_ctx, SSL_CTX *server_ctx) {
 
 static const int versions[] = {TLS1_2_VERSION, TLS1_3_VERSION};
 
+/* Whether a server has an ECDSA P-521 key. */
+static int has_p521(const char *const kinds[2]) {
+  return strcmp(kinds[0], "ecdsa-p521") == 0 ||
+         (kinds[1] != NULL && strcmp(kinds[1], "ecdsa-p521") == 0);
+}
+
 static void certificates(void) {
   static const char *const servers[][2] = {
       {"ecdsa-p256", NULL},  {"ecdsa-p384", NULL},  {"ecdsa-p521", NULL},
@@ -149,13 +157,22 @@ static void certificates(void) {
       "ecdsa_secp521r1_sha512",
   };
   for (size_t i = 0; i < LEN(servers); i++) {
+    if (has_p521(servers[i]) && engine_lacks("ecdsa-p521")) {
+      continue;
+    }
     for (size_t j = 0; j < LEN(sigalgs); j++) {
       for (size_t v = 0; v < LEN(versions); v++) {
         /* Our client offers no P-521 group, which TLS1.2 needs for such a
          * certificate. rustls has no such key exchange. */
-        int p521 = strcmp(servers[i][0], "ecdsa-p521") == 0 ||
-                   (servers[i][1] && strcmp(servers[i][1], "ecdsa-p521") == 0);
-        if (p521 && versions[v] == TLS1_2_VERSION) {
+        if (has_p521(servers[i]) && versions[v] == TLS1_2_VERSION) {
+          continue;
+        }
+        /* In TLS 1.2, OpenSSL signs with SHA-512 even for a P-256 key. ring
+         * cannot. */
+        if (versions[v] == TLS1_2_VERSION && sigalgs[j] != NULL &&
+            (strstr(sigalgs[j], "SHA512") != NULL ||
+             strstr(sigalgs[j], "sha512") != NULL) &&
+            engine_lacks("ecdsa-sha512")) {
           continue;
         }
         printf("certificates %s %s, sigalgs %s, %x\n", servers[i][0],
@@ -179,6 +196,9 @@ static void certificates(void) {
   /* a TLS1.2 client has to support the curve of an ECDSA key */
   static const char *const curves[] = {"ecdsa-p384", "ecdsa-p521"};
   for (size_t i = 0; i < LEN(curves); i++) {
+    if (strcmp(curves[i], "ecdsa-p521") == 0 && engine_lacks("ecdsa-p521")) {
+      continue;
+    }
     printf("curve not offered, %s\n", curves[i]);
     SSL_CTX *client = new_client();
     SSL_CTX *server = new_server("rsa");

@@ -17,9 +17,16 @@ env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
 openssl-sys = "0.9"
-rustls = { version = "0.23.31", features = ["zlib"] }
+# The crypto engine is one of the features below, see src/engine.rs. rustls has no default provider here.
+rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12", "logging", "zlib"] }
 brotli-decompressor = "5.0.0"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
+[features]
+# Exactly one engine. The default is AWS-LC. For ring, build with `--no-default-features --features engine-ring`.
+default = ["engine-aws-lc"]
+engine-aws-lc = ["rustls/aws_lc_rs"]
+engine-ring = ["rustls/ring"]
 
 [dev-dependencies]
 pretty_assertions = "1"

@@ -2744,12 +2744,21 @@ mod tests {
         groups.iter().map(|group| group.name()).collect()
     }
 
+    /// Whether the default list has the hybrid group: OpenSSL 3.5 and later, with an engine that has it.
+    fn default_has_post_quantum() -> bool {
+        #[cfg(ossl_abi = "4")]
+        let openssl = true;
+        #[cfg(not(ossl_abi = "4"))]
+        let openssl = unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000;
+        openssl && engine::post_quantum()
+    }
+
     #[test]
     fn default_groups_follow_openssl_order() {
         #[cfg(not(ossl_abi = "4"))]
         {
             // The hybrid group is in the default list from OpenSSL 3.5, see `default_group_list`.
-            let pq = unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000;
+            let pq = default_has_post_quantum();
             let expected: &[NamedGroup] = if pq {
                 &[
                     NamedGroup::X25519MLKEM768,
@@ -2770,16 +2779,22 @@ mod tests {
             );
         }
         #[cfg(ossl_abi = "4")]
-        assert_eq!(
-            names(&ctrl_support::default_parsed_groups().groups),
-            [
+        {
+            let pq = default_has_post_quantum();
+            let mut expected = vec![
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::secp256r1MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1,
-            ]
-        );
+            ];
+            let hybrid = [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768];
+            expected.retain(|name| pq || !hybrid.contains(name));
+            assert_eq!(
+                names(&ctrl_support::default_parsed_groups().groups),
+                expected
+            );
+        }
     }
 
     fn choose(theirs: &[NamedGroup], prefer_ours: bool) -> Vec<&'static dyn SupportedKxGroup> {
@@ -2842,7 +2857,7 @@ mod tests {
     fn server_chooses_for_the_version() {
         let theirs = [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1];
         let chosen = choose_for(&theirs, false, ProtocolVersion::TLSv1_3);
-        let pq = unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000;
+        let pq = default_has_post_quantum();
         let expected = match pq {
             true => [NamedGroup::X25519MLKEM768],
             false => [NamedGroup::secp384r1],

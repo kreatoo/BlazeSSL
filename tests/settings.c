@@ -15,6 +15,8 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
+#include "engine_gaps.h"
+
 #define LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 #ifndef SSL_OP_SERVER_PREFERENCE
@@ -179,6 +181,9 @@ static void lists(void) {
          strcmp(list, "x25519:x25519") == 0)) {
       continue;
     }
+    if (strstr(list, "mlkem") != NULL && engine_lacks("post-quantum")) {
+      continue;
+    }
     printf("groups \"%s\": %d\n", group_lists[i],
            (int)SSL_CTX_set1_groups_list(ctx, group_lists[i]));
   }
@@ -331,9 +336,26 @@ static int too_new(const char *groups) {
          (strpbrk(groups, "*/") != NULL || strstr(groups, "MLKEM") != NULL);
 }
 
+/* Whether a side's groups include the hybrid group, or are the default list,
+ * which has it from OpenSSL 3.5. */
+static int may_offer_post_quantum(const char *groups) {
+  return groups == NULL || strstr(groups, "MLKEM") != NULL;
+}
+
 static void connection(const char *name, const char *kind, struct side client,
                        struct side server) {
   if (too_new(client.groups) || too_new(server.groups)) {
+    return;
+  }
+  /* Both sides must be able to offer the hybrid group for it to be chosen. */
+  int both = may_offer_post_quantum(client.groups) &&
+             may_offer_post_quantum(server.groups);
+  int named =
+      (client.groups != NULL && strstr(client.groups, "MLKEM") != NULL) ||
+      (server.groups != NULL && strstr(server.groups, "MLKEM") != NULL);
+  int defaults = client.groups == NULL && server.groups == NULL;
+  if (both && (named || defaults) && engine_lacks("post-quantum")) {
+    printf("%s\n", name);
     return;
   }
   printf("%s\n", name);
@@ -444,6 +466,11 @@ static void handshakes(void) {
 
 static void client_certificate(const char *sigalgs, int version) {
   printf("client certificate, %s, %x\n", sigalgs, version);
+  /* These use the default groups, which OpenSSL 3.5 has with the hybrid group,
+   * see tests/engine.c. */
+  if (version == TLS1_3_VERSION && engine_lacks("post-quantum")) {
+    return;
+  }
   SSL_CTX *client_ctx = new_context(0, "rsa");
   SSL_CTX *server_ctx = new_context(1, "rsa");
   check(
