@@ -294,6 +294,10 @@ pub struct ClientConfig {
     /// [RFC8779]: https://datatracker.ietf.org/doc/rfc8879/
     pub cert_decompressors: Vec<&'static dyn compress::CertDecompressor>,
 
+    /// The largest uncompressed server certificate message that is accepted, in addition to the
+    /// 64 KiB limit of rustls. The default is no limit beyond that one.
+    pub max_uncompressed_cert_len: usize,
+
     /// How to compress the client's certificate chain.
     ///
     /// If a server supports this extension, and advertises support

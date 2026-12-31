@@ -95,7 +95,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_callback_ctrl`](https://docs.openssl.org/master/man3/SSL_CTX_ctrl/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_CTX_check_private_key`](https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/) | 3, 4 | ✅ |  | ✅ | ✅ |
 | [`SSL_CTX_clear_options`](https://docs.openssl.org/master/man3/SSL_CTX_set_options/) | 3, 4 |  | ✅ |  | ✅ |
-| [`SSL_CTX_compress_certs`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_compress_certs`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_config`](https://docs.openssl.org/master/man3/SSL_CTX_config/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_ctrl`](https://docs.openssl.org/master/man3/SSL_CTX_ctrl/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
@@ -118,7 +118,7 @@ OpenSSL manual page for the function, where there is one.
 | `SSL_CTX_get0_privatekey` | 3, 4 |  |  | ✅ | ✅ |
 | [`SSL_CTX_get0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get0_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_get1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_get1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_get_cert_store`](https://docs.openssl.org/master/man3/SSL_CTX_set_cert_store/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_CTX_get_ciphers`](https://docs.openssl.org/master/man3/SSL_get_ciphers/) | 3, 4 |  |  |  | ✅ |
@@ -164,10 +164,10 @@ OpenSSL manual page for the function, where there is one.
 | `SSL_CTX_set0_ctlog_store` [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_set0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set0_tmp_dh_pkey`](https://docs.openssl.org/master/man3/SSL_CTX_set_tmp_dh_callback/) | 3, 4 |  |  | ✅ | ✅ |
-| [`SSL_CTX_set1_cert_comp_preference`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set1_cert_comp_preference`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_cert_store`](https://docs.openssl.org/master/man3/SSL_CTX_set_cert_store/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_client_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_set1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_set1_param`](https://docs.openssl.org/master/man3/SSL_CTX_get0_param/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
@@ -338,7 +338,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_client_hello_get_extension_order`](https://docs.openssl.org/master/man3/SSL_CTX_set_client_hello_cb/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_client_hello_isv2`](https://docs.openssl.org/master/man3/SSL_CTX_set_client_hello_cb/) [^deprecatedin_4_0] | 3, 4 |  |  |  | ✅ |
 | [`SSL_client_version`](https://docs.openssl.org/master/man3/SSL_get_version/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_compress_certs`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_compress_certs`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_config`](https://docs.openssl.org/master/man3/SSL_CTX_config/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_connect`](https://docs.openssl.org/master/man3/SSL_connect/) | 3, 4 | ✅ |  |  | ✅ |
 | `SSL_copy_session_id` | 3, 4 |  |  |  | ✅ |
@@ -389,7 +389,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_get0_sigalg`](https://docs.openssl.org/master/man3/SSL_get_shared_sigalgs/) | 4 |  |  |  | ✅ |
 | [`SSL_get0_verified_chain`](https://docs.openssl.org/master/man3/SSL_get_peer_cert_chain/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_get1_builtin_sigalgs`](https://docs.openssl.org/master/man3/SSL_get1_builtin_sigalgs/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_get1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_get1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_get1_peer_certificate`](https://docs.openssl.org/master/man3/SSL_get_peer_certificate/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_get1_session`](https://docs.openssl.org/master/man3/SSL_get_session/) | 3, 4 |  | ✅ |  | ✅ |
@@ -529,9 +529,9 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_set0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set0_tmp_dh_pkey`](https://docs.openssl.org/master/man3/SSL_CTX_set_tmp_dh_callback/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set0_wbio`](https://docs.openssl.org/master/man3/SSL_set_bio/) | 3, 4 | ✅ |  |  | ✅ |
-| [`SSL_set1_cert_comp_preference`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set1_cert_comp_preference`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set1_client_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_set1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set1_dnsname`](https://docs.openssl.org/master/man3/SSL_set1_host/) | 4 |  |  |  | ✅ |
 | [`SSL_set1_ech_config_list`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |

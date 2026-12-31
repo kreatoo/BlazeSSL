@@ -1188,10 +1188,13 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             .certificate_compression_algorithms
             .as_deref()
             .and_then(|offered| {
-                self.config
-                    .cert_compressors
-                    .iter()
-                    .find(|compressor| offered.contains(&compressor.algorithm()))
+                // As OpenSSL does, the server's first algorithm, in its order, that we have.
+                offered.iter().find_map(|alg| {
+                    self.config
+                        .cert_compressors
+                        .iter()
+                        .find(|compressor| compressor.algorithm() == *alg)
+                })
             })
             .cloned();
 
@@ -1285,17 +1288,32 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
             .iter()
             .find(|item| item.algorithm() == compressed_cert.alg);
 
+        // As OpenSSL does, an algorithm that we do not accept is an illegal parameter.
         let Some(decompressor) = selected_decompressor else {
             return Err(cx.common.send_fatal_alert(
-                AlertDescription::BadCertificate,
+                AlertDescription::IllegalParameter,
                 PeerMisbehaved::SelectedUnofferedCertCompression,
             ));
         };
 
-        if compressed_cert.uncompressed_len as usize > CERTIFICATE_MAX_SIZE_LIMIT {
+        // rustls's own 64 KiB limit and the application's limit, which is OpenSSL's max_cert_list.
+        // Both are checked before anything is allocated.
+        let limit = self
+            .config
+            .max_uncompressed_cert_len
+            .min(CERTIFICATE_MAX_SIZE_LIMIT);
+        if compressed_cert.uncompressed_len as usize > limit {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::BadCertificate,
-                InvalidMessage::MessageTooLarge,
+                PeerMisbehaved::CertCompressionTooLarge,
+            ));
+        }
+
+        // As OpenSSL does, an empty compressed message is a decoding error.
+        if compressed_cert.compressed.0.bytes().is_empty() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::DecodeError,
+                PeerMisbehaved::InvalidCertCompression,
             ));
         }
 

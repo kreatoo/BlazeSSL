@@ -189,6 +189,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             cert_compressors: compress::default_cert_compressors().to_vec(),
             cert_compression_cache: Arc::new(compress::CompressionCache::default()),
             cert_decompressors: compress::default_cert_decompressors().to_vec(),
+            max_uncompressed_cert_len: usize::MAX,
             ech_mode: self.state.client_ech_mode,
             send_ticket_request: None,
         }

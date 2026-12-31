@@ -472,7 +472,43 @@ fn server() {
     curl(port, &["--tls-max", "1.2", "--no-alpn"]);
 
     let rustls_output = print_output(rustls_server.wait_with_timeout());
-    assert_eq!(openssl_output, rustls_output);
+    assert_same_output(&openssl_output, &rustls_output);
+}
+
+/// `assert_eq!` on two outputs. It shows the first line that differs in each stream, so that the
+/// log stays short.
+fn assert_same_output(expected: &PrettyOutput, actual: &PrettyOutput) {
+    if expected.0.stdout == actual.0.stdout
+        && expected.0.stderr == actual.0.stderr
+        && expected.0.status.code() == actual.0.status.code()
+    {
+        return;
+    }
+    for (name, a, b) in [
+        ("stdout", &expected.0.stdout, &actual.0.stdout),
+        ("stderr", &expected.0.stderr, &actual.0.stderr),
+    ] {
+        if a == b {
+            continue;
+        }
+        let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+        match a
+            .lines()
+            .zip(b.lines())
+            .enumerate()
+            .find(|(_, (x, y))| x != y)
+        {
+            Some((line, (x, y))) => eprintln!(
+                "{name} line {}:\n  OpenSSL:  {x}\n  BlazeSSL: {y}",
+                line + 1
+            ),
+            None => eprintln!("{name} differs in its length"),
+        }
+    }
+    panic!(
+        "server output differs: status {:?} and {:?}",
+        expected.0.status, actual.0.status
+    );
 }
 
 fn server_with_key_algorithm(key_type: &str, sig_algs: &str, version_flag: &str) {

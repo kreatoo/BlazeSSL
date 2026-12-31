@@ -17,7 +17,9 @@ env_logger = "0.11"
 libc = "0.2"
 log = "0.4"
 openssl-sys = "0.9"
-rustls = "0.23.31"
+rustls = { version = "0.23.31", features = ["zlib"] }
+brotli-decompressor = "5.0.0"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 pretty_assertions = "1"

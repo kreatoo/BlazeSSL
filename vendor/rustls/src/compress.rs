@@ -39,6 +39,8 @@ use core::fmt::Debug;
 #[cfg(feature = "std")]
 use std::sync::Mutex;
 
+use pki_types::CertificateDer;
+
 use crate::enums::CertificateCompressionAlgorithm;
 use crate::msgs::base::{Payload, PayloadU24};
 use crate::msgs::codec::Codec;
@@ -465,6 +467,104 @@ pub(crate) struct CompressionCacheEntry {
 impl CompressionCacheEntry {
     pub(crate) fn compressed_cert_payload(&self) -> CompressedCertificatePayload<'_> {
         self.compressed.as_borrowed()
+    }
+}
+
+/// A compressed certificate message that the application made in advance, for a server to send.
+///
+/// A server sends one only when the client offers its algorithm and the certificate has one, as in
+/// OpenSSL. A server never compresses on its own. [`PrecompressedCertificate::compress_chain`] makes
+/// one from a chain, which is sent only with that same chain. [`PrecompressedCertificate::from_application`]
+/// keeps data that the application compressed, which is sent with the certificate it is stored with,
+/// whatever it contains, as OpenSSL does. Put these in [`CertifiedKey::precompressed`].
+///
+/// [`CertifiedKey::precompressed`]: crate::sign::CertifiedKey::precompressed
+#[derive(Clone, Debug)]
+pub struct PrecompressedCertificate {
+    algorithm: CertificateCompressionAlgorithm,
+    /// The encoded Certificate message that was compressed, or `None` for data given as it is.
+    original: Option<Vec<u8>>,
+    uncompressed_len: usize,
+    compressed: Vec<u8>,
+}
+
+impl PrecompressedCertificate {
+    /// Compress `chain` as a server sends it: an empty context, and no OCSP response or other
+    /// extension. The result is kept whatever its size. See [`PrecompressedCertificate::is_smaller`].
+    pub fn compress_chain(
+        compressor: &dyn CertCompressor,
+        chain: &[CertificateDer<'static>],
+    ) -> Result<Self, CompressionFailed> {
+        let original = CertificatePayloadTls13::new(chain.iter(), None).get_encoding();
+        let uncompressed_len = original.len();
+        let compressed = compressor.compress(original.clone(), CompressionLevel::Amortized)?;
+        Ok(Self {
+            algorithm: compressor.algorithm(),
+            original: Some(original),
+            uncompressed_len,
+            compressed,
+        })
+    }
+
+    /// Whether the compressed bytes are shorter than the message. OpenSSL keeps only such a
+    /// compressed message for a server.
+    pub fn is_smaller(&self) -> bool {
+        self.compressed.len() < self.uncompressed_len
+    }
+
+    /// Whether both lengths fit in the 24-bit fields of the message. A longer one is never sent.
+    pub(crate) fn fits_in_message(&self) -> bool {
+        const MAX_U24: usize = 0xff_ffff;
+        self.compressed.len() <= MAX_U24 && self.uncompressed_len <= MAX_U24
+    }
+
+    /// Data that the application compressed itself, which is sent as it is.
+    pub fn from_application(
+        algorithm: CertificateCompressionAlgorithm,
+        uncompressed_len: usize,
+        compressed: Vec<u8>,
+    ) -> Self {
+        Self {
+            algorithm,
+            original: None,
+            uncompressed_len,
+            compressed,
+        }
+    }
+
+    /// The algorithm of this compressed message.
+    pub fn algorithm(&self) -> CertificateCompressionAlgorithm {
+        self.algorithm
+    }
+
+    /// The length of the Certificate message before compression.
+    pub fn uncompressed_len(&self) -> usize {
+        self.uncompressed_len
+    }
+
+    /// The compressed bytes.
+    pub fn compressed(&self) -> &[u8] {
+        &self.compressed
+    }
+
+    /// Whether this may be sent in place of a Certificate message with the body `encoding`.
+    pub(crate) fn applies_to(&self, encoding: &[u8]) -> bool {
+        match &self.original {
+            Some(original) => original == encoding,
+            None => true,
+        }
+    }
+
+    /// The message to send, or `None` if its lengths do not fit the 24-bit fields.
+    pub(crate) fn payload(&self) -> Option<CompressedCertificatePayload<'static>> {
+        if !self.fits_in_message() {
+            return None;
+        }
+        Some(CompressedCertificatePayload {
+            alg: self.algorithm,
+            uncompressed_len: u32::try_from(self.uncompressed_len).ok()?,
+            compressed: PayloadU24::from(Payload::new(self.compressed.clone())),
+        })
     }
 }
 

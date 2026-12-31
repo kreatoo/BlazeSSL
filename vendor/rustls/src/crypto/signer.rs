@@ -146,6 +146,10 @@ pub struct CertifiedKey {
     /// An optional OCSP response from the certificate issuer,
     /// attesting to its continued validity.
     pub ocsp: Option<Vec<u8>>,
+
+    /// Compressed certificate messages made in advance. A server sends one in place of `cert`
+    /// when the client offers its algorithm. Empty by default, so nothing is compressed.
+    pub precompressed: Vec<Arc<crate::compress::PrecompressedCertificate>>,
 }
 
 impl CertifiedKey {
@@ -182,6 +186,7 @@ impl CertifiedKey {
             cert,
             key,
             ocsp: None,
+            precompressed: Vec::new(),
         }
     }
 

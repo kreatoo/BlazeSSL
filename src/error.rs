@@ -44,6 +44,8 @@ pub const CERTIFICATE_VERIFY_FAILED: c_int = 134;
 pub const CONNECTION_TYPE_NOT_SET: c_int = 144;
 pub const ENCRYPTED_LENGTH_TOO_LONG: c_int = 150;
 pub const EXCESSIVE_MESSAGE_SIZE: c_int = 152;
+pub const BAD_DECOMPRESSION: c_int = 107;
+pub const BAD_COMPRESSION_ALGORITHM: c_int = 326;
 pub const HTTPS_PROXY_REQUEST: c_int = 155;
 pub const HTTP_REQUEST: c_int = 156;
 pub const LENGTH_MISMATCH: c_int = 159;
@@ -422,6 +424,9 @@ fn reason_for(err: &rustls::Error) -> c_int {
             PeerMisbehaved::IncorrectBinder => BINDER_DOES_NOT_VERIFY,
             PeerMisbehaved::InvalidKeyShare => BAD_KEY_SHARE,
             PeerMisbehaved::MissingKeyShare => NO_SUITABLE_KEY_SHARE,
+            PeerMisbehaved::SelectedUnofferedCertCompression => BAD_COMPRESSION_ALGORITHM,
+            PeerMisbehaved::InvalidCertCompression => BAD_DECOMPRESSION,
+            PeerMisbehaved::CertCompressionTooLarge => EXCESSIVE_MESSAGE_SIZE,
             _ => BAD_EXTENSION,
         },
         _ => INTERNAL_ERROR,

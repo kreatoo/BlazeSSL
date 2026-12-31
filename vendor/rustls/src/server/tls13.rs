@@ -15,7 +15,9 @@ use crate::common_state::{
 };
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
-use crate::enums::{AlertDescription, ContentType, HandshakeType, ProtocolVersion};
+use crate::enums::{
+    AlertDescription, CertificateCompressionAlgorithm, ContentType, HandshakeType, ProtocolVersion,
+};
 use crate::error::{Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use crate::hash_hs::HandshakeHash;
 use crate::log::{debug, trace, warn};
@@ -181,17 +183,13 @@ mod client_hello {
                 ));
             }
 
-            let cert_compressor = client_hello
+            // The algorithms the client offers, in its order. As in OpenSSL, the first one that we
+            // may send and that the application compressed for the chain is used.
+            let cert_offer: Vec<CertificateCompressionAlgorithm> = client_hello
                 .certificate_compression_algorithms
-                .as_ref()
-                .and_then(|offered|
-                    // prefer server order when choosing a compression: the client's
-                    // extension here does not denote any preference.
-                    self.config
-                        .cert_compressors
-                        .iter()
-                        .find(|compressor| offered.contains(&compressor.algorithm()))
-                        .cloned());
+                .as_deref()
+                .unwrap_or_default()
+                .to_vec();
 
             let early_data_requested = client_hello
                 .early_data_request
@@ -479,16 +477,24 @@ mod client_hello {
                 };
                 let client_auth = emit_certificate_req_tls13(&mut flight, &self.config)?;
 
-                if let Some(compressor) = cert_compressor {
-                    emit_compressed_certificate_tls13(
-                        &mut flight,
-                        &self.config,
-                        server_key.get_cert(),
-                        ocsp_response,
-                        compressor,
-                    );
-                } else {
-                    emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response);
+                // A server never compresses on its own: only what the application compressed is sent.
+                match precompressed_for(
+                    &cert_offer,
+                    &self.config.cert_compressors,
+                    server_key.get_precompressed(),
+                    server_key.get_cert(),
+                    ocsp_response,
+                ) {
+                    Some(entry) => {
+                        if !emit_precompressed_certificate_tls13(&mut flight, entry) {
+                            // As OpenSSL does: a message too long for its 24-bit fields fails the handshake.
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::InternalError,
+                                Error::General("compressed certificate is longer than 24 bits".to_owned()),
+                            ));
+                        }
+                    }
+                    None => emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response),
                 }
                 emit_certificate_verify_tls13(
                     &mut flight,
@@ -861,28 +867,48 @@ mod client_hello {
         flight.add(cert);
     }
 
-    fn emit_compressed_certificate_tls13(
-        flight: &mut HandshakeFlightTls13<'_>,
-        config: &ServerConfig,
+    /// The precomputed message to send for `cert_chain`: the first algorithm that the client
+    /// offers, in its order, that we may send and that has a message for this chain. `None` if there
+    /// is none, and then the Certificate message is sent.
+    fn precompressed_for<'a>(
+        offered: &[CertificateCompressionAlgorithm],
+        allowed: &[&'static dyn CertCompressor],
+        precompressed: &'a [Arc<compress::PrecompressedCertificate>],
         cert_chain: &[CertificateDer<'static>],
         ocsp_response: Option<&[u8]>,
-        cert_compressor: &'static dyn CertCompressor,
-    ) {
-        let payload = CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response);
+    ) -> Option<&'a compress::PrecompressedCertificate> {
+        if precompressed.is_empty() {
+            return None;
+        }
+        let encoding =
+            CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response).get_encoding();
+        offered.iter().find_map(|alg| {
+            if !allowed.iter().any(|compressor| compressor.algorithm() == *alg) {
+                return None;
+            }
+            precompressed
+                .iter()
+                .find(|entry| {
+                    entry.algorithm() == *alg
+                        && entry.applies_to(&encoding)
+                })
+                .map(|entry| &**entry)
+        })
+    }
 
-        let Ok(entry) = config
-            .cert_compression_cache
-            .compression_for(cert_compressor, &payload)
-        else {
-            return emit_certificate_tls13(flight, cert_chain, ocsp_response);
+    /// Send `entry`. `false` if its lengths do not fit the message.
+    fn emit_precompressed_certificate_tls13(
+        flight: &mut HandshakeFlightTls13<'_>,
+        entry: &compress::PrecompressedCertificate,
+    ) -> bool {
+        let Some(payload) = entry.payload() else {
+            return false;
         };
-
-        let c = HandshakeMessagePayload(HandshakePayload::CompressedCertificate(
-            entry.compressed_cert_payload(),
-        ));
+        let c = HandshakeMessagePayload(HandshakePayload::CompressedCertificate(payload));
 
         trace!("sending compressed certificate {c:?}");
         flight.add(c);
+        true
     }
 
     fn emit_certificate_verify_tls13(
@@ -1066,17 +1092,32 @@ impl State<ServerConnectionData> for ExpectCompressedCertificate {
             .iter()
             .find(|item| item.algorithm() == compressed_cert.alg);
 
+        // As OpenSSL does, an algorithm that we do not accept is an illegal parameter.
         let Some(decompressor) = selected_decompressor else {
             return Err(cx.common.send_fatal_alert(
-                AlertDescription::BadCertificate,
+                AlertDescription::IllegalParameter,
                 PeerMisbehaved::SelectedUnofferedCertCompression,
             ));
         };
 
-        if compressed_cert.uncompressed_len as usize > CERTIFICATE_MAX_SIZE_LIMIT {
+        // rustls's own 64 KiB limit and the application's limit, which is OpenSSL's max_cert_list.
+        // Both are checked before anything is allocated.
+        let limit = self
+            .config
+            .max_uncompressed_cert_len
+            .min(CERTIFICATE_MAX_SIZE_LIMIT);
+        if compressed_cert.uncompressed_len as usize > limit {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::BadCertificate,
-                InvalidMessage::MessageTooLarge,
+                PeerMisbehaved::CertCompressionTooLarge,
+            ));
+        }
+
+        // As OpenSSL does, an empty compressed message is a decoding error.
+        if compressed_cert.compressed.0.bytes().is_empty() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::DecodeError,
+                PeerMisbehaved::InvalidCertCompression,
             ));
         }
 

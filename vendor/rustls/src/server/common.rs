@@ -1,6 +1,7 @@
 use pki_types::CertificateDer;
 
 use crate::sign;
+use crate::sync::Arc;
 
 /// ActiveCertifiedKey wraps [`sign::CertifiedKey`] and tracks OSCP state in a single handshake.
 pub(super) struct ActiveCertifiedKey<'a> {
@@ -29,6 +30,10 @@ impl ActiveCertifiedKey<'_> {
     }
 
     #[inline]
+    pub(super) fn get_precompressed(&self) -> &[Arc<crate::compress::PrecompressedCertificate>] {
+        &self.key.precompressed
+    }
+
     pub(super) fn get_ocsp(&self) -> Option<&[u8]> {
         self.ocsp
     }

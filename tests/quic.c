@@ -301,7 +301,8 @@ static SSL_CTX *new_context(int is_server) {
     check(SSL_CTX_set_session_id_context(ctx, (void *)"quic", 4), "context");
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    /* rustls does not compress certificates */
+    /* The client does not compress its own certificate, which this test does
+     * not check. */
     SSL_CTX_set_options(ctx, SSL_OP_NO_TX_CERTIFICATE_COMPRESSION);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
   }

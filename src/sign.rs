@@ -110,6 +110,13 @@ impl SigningPolicy {
     }
 }
 
+/// What a server adds to a certificate when it sends the chain: the extra certificates of the
+/// context, and the store that builds a chain for a lone certificate. See `KeySetItem::compression_chain`.
+pub struct ChainInputs {
+    pub extra: Vec<CertificateDer<'static>>,
+    pub store: Option<OwnedX509Store>,
+}
+
 /// This matches up to the implied state machine in `SSL_CTX_use_certificate_chain_file`
 /// and `SSL_CTX_use_PrivateKey_file`, and matching man pages.
 #[derive(Clone, Default, Debug)]
@@ -193,6 +200,44 @@ impl CertifiedKeySet {
                 .push(cert);
             Ok(())
         }
+    }
+
+    /// The key that certificate compression uses: the current one, or RSA when none was chosen. OpenSSL
+    /// starts with its `cert->key` at the RSA slot too.
+    fn compression_algorithm(&self) -> SignatureAlgorithm {
+        self.last_algorithm.unwrap_or(SignatureAlgorithm::RSA)
+    }
+
+    /// `SSL_CTX_compress_certs` and `SSL_compress_certs`: see `cert_comp::compress_keys`.
+    pub fn precompress(
+        &mut self,
+        compressors: &[&dyn rustls::compress::CertCompressor],
+        inputs: &ChainInputs,
+    ) -> Result<usize, rustls::compress::CompressionFailed> {
+        crate::cert_comp::compress_keys(self.by_algorithm.values_mut(), compressors, inputs)
+    }
+
+    /// The compressed form of the current certificate, for `SSL_get1_compressed_cert`. `None` if
+    /// there is no current key.
+    pub fn compress_current(
+        &self,
+        compressor: &dyn rustls::compress::CertCompressor,
+        inputs: &ChainInputs,
+    ) -> Result<
+        Option<rustls::compress::PrecompressedCertificate>,
+        rustls::compress::CompressionFailed,
+    > {
+        let chain = self
+            .item(self.compression_algorithm())
+            .and_then(|item| item.compression_chain(inputs))
+            .unwrap_or_default();
+        rustls::compress::PrecompressedCertificate::compress_chain(compressor, &chain).map(Some)
+    }
+
+    /// `SSL_CTX_set1_compressed_cert`: the current key gets `made`.
+    pub fn set_application_compressed(&mut self, made: rustls::compress::PrecompressedCertificate) {
+        let alg = self.compression_algorithm();
+        self.item_mut(alg).set_application_compressed(made);
     }
 
     /// The chain tail of the current certificate, as an OpenSSL stack, for
@@ -492,6 +537,10 @@ impl CertifiedKeySet {
 
 #[derive(Clone, Debug, Default)]
 pub struct KeySetItem {
+    /// Compressed certificate messages, one for each algorithm, made by `SSL_compress_certs` or
+    /// given by `SSL_CTX_set1_compressed_cert`. Dropped whenever the certificate or key changes.
+    precompressed: Vec<Arc<rustls::compress::PrecompressedCertificate>>,
+
     /// Most recent certificate chain tail.
     cert_chain_tail: Option<Vec<CertificateDer<'static>>>,
 
@@ -523,6 +572,47 @@ impl KeySetItem {
         OwnedX509::parse_der(self.cert_end_entity.as_ref()?.as_ref())
     }
 
+    /// The chain that the server sends for this key, built as `ResolverByAlgorithm` and
+    /// `certified_key` build it. `None` without an end-entity certificate.
+    pub fn compression_chain(&self, inputs: &ChainInputs) -> Option<Vec<CertificateDer<'static>>> {
+        let end = self.cert_end_entity.as_ref()?;
+        let mut chain = vec![end.clone()];
+        chain.extend(self.cert_chain_tail.iter().flatten().cloned());
+        if chain.len() == 1 {
+            chain.extend(inputs.extra.iter().cloned());
+        }
+        if let (1, Some(store)) = (chain.len(), &inputs.store) {
+            if let Some(built) = build_chain(store, &chain[0]) {
+                chain = built;
+            }
+        }
+        Some(chain)
+    }
+
+    /// Keep `made` in place of the message of its algorithm, as OpenSSL does. The old one goes in
+    /// both cases. `made` is kept only if it is smaller than the message. Returns whether it was.
+    pub fn replace_precompressed(
+        &mut self,
+        made: rustls::compress::PrecompressedCertificate,
+    ) -> bool {
+        let algorithm = made.algorithm();
+        self.precompressed
+            .retain(|entry| entry.algorithm() != algorithm);
+        let kept = made.is_smaller();
+        if kept {
+            self.precompressed.push(Arc::new(made));
+        }
+        kept
+    }
+
+    /// Keep a message that the application made, in place of the one of its algorithm.
+    pub fn set_application_compressed(&mut self, made: rustls::compress::PrecompressedCertificate) {
+        let algorithm = made.algorithm();
+        self.precompressed
+            .retain(|entry| entry.algorithm() != algorithm);
+        self.precompressed.push(Arc::new(made));
+    }
+
     fn adopt_chain_tail(&mut self, cert_chain_tail: Option<Vec<CertificateDer<'static>>>) {
         if let Some(tail) = cert_chain_tail {
             self.set_chain_tail(Some(tail));
@@ -540,6 +630,8 @@ impl KeySetItem {
     /// If `self` has enough parts (a key and at least an end-entity cert) then fill in
     /// `constructed`.
     fn promote(&mut self) -> Result<(), error::Error> {
+        // Every change of the certificate or the key comes here, so the compressed messages go.
+        self.precompressed.clear();
         let Some(key) = &self.key else {
             return Ok(());
         };
@@ -590,6 +682,7 @@ impl OpenSslCertifiedKey {
 struct Candidate {
     key: EvpPkey,
     chain: Vec<CertificateDer<'static>>,
+    precompressed: Vec<Arc<rustls::compress::PrecompressedCertificate>>,
 }
 
 #[derive(Debug)]
@@ -620,6 +713,7 @@ impl ResolverByAlgorithm {
                 Candidate {
                     key: constructed.key.clone(),
                     chain,
+                    precompressed: item.precompressed.clone(),
                 },
             );
         }
@@ -679,14 +773,16 @@ impl ResolverByAlgorithm {
                 chain = built;
             }
         }
-        sign::CertifiedKey::new(
+        let mut key = sign::CertifiedKey::new(
             chain,
             Arc::new(OpenSslKey {
                 key: candidate.key.clone(),
                 chosen: Some(scheme),
                 record: self.policy.record.clone(),
             }),
-        )
+        );
+        key.precompressed = candidate.precompressed.clone();
+        key
     }
 }
 

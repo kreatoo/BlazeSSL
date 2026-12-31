@@ -789,6 +789,9 @@ impl CommonState {
     ) -> Error {
         // `sent_fatal_alert` is also set after a `close_notify`, and the peer can still go wrong then.
         debug_assert!(!self.sent_fatal_alert || self.has_sent_close_notify);
+        // As OpenSSL does, the middlebox change_cipher_spec is written only with the client's flight
+        // after the server's Finished. A failure before that sends the alert alone.
+        self.pending_middlebox_ccs = false;
         let m = Message::build_alert(AlertLevel::Fatal, desc);
         self.send_msg(m, self.record_layer.is_encrypting());
         self.sent_fatal_alert = true;

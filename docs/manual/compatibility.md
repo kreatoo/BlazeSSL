@@ -67,6 +67,34 @@ The differences in cipher strings are these:
 - BlazeSSL refuses `SSL_check_chain`.
 - `SSL_dup` copies the certificate settings of the new `SSL`. It does not share them with the original. A later change to one `SSL` does not reach the other one.
 
+## Certificate compression
+
+Certificate compression (RFC 8879) works in TLS 1.3 only, as in OpenSSL. The rules are in `src/cert_comp.rs`.
+
+- BlazeSSL decompresses brotli, zlib and zstd, and it compresses with zlib only. Brotli has no encoder here. Debian 13 and Ubuntu 26.10 build OpenSSL without brotli. Arch builds it with brotli.
+- `SSL_CTX_compress_certs`, `SSL_compress_certs` and `SSL_get1_compressed_cert` refuse brotli and zstd with the error "unsupported", and return 0. Asking for every algorithm (0) skips them. `SSL_CTX_set1_compressed_cert` and `SSL_set1_compressed_cert` accept ready-made brotli and zstd data, and a server sends it when the client offers the algorithm. OpenSSL compresses with zstd and brotli when it was built with them.
+- The algorithms come from the crates `brotli-decompressor`, `zlib-rs` and `ruzstd`. All three are Rust code.
+- A brotli stream may declare a window of up to 2^22 bytes, which is brotli's default. A larger window (2^23 or 2^24) is refused before the decoder allocates it. This is the one case where a valid stream of another encoder is refused.
+- A zstd message may be followed by skippable frames, which are skipped. Any other data after the frame is refused. OpenSSL's one-shot decoder does the same.
+- A zstd window is at most twice the message length plus 1 KiB. A message is at most 64 KiB, so the decoder's window is at most about 129 KiB.
+- A server does not compress by itself. As in OpenSSL, it sends a compressed chain only after the application made one, with `SSL_compress_certs`, `SSL_CTX_compress_certs` or `SSL_CTX_set1_compressed_cert`.
+- The compressed bytes differ from OpenSSL's, because the zlib compressors differ. The uncompressed length is the same.
+- A certificate or chain that changes drops the compressed messages of its key. OpenSSL keeps them, because `ssl/ssl_rsa.c` (lines 304 and 1074) replaces a certificate without clearing `comp_cert`. OpenSSL then sends the old compressed chain with the new key.
+- A chain that the application compressed with `SSL_compress_certs` is sent only with the chain that it was made from. If the chain is built from the certificate store, or the client asked for an OCSP response, the server sends the plain chain. OpenSSL sends its own copy, which was made before the handshake, without an OCSP response (`tls_construct_server_compressed_certificate` in `ssl/statem/statem_srvr.c`).
+- Data that the application gave to `SSL_CTX_set1_compressed_cert` is sent as it is, and also when the server staples an OCSP response. OpenSSL does the same: `do_compressed_cert` in `ssl/statem/statem_srvr.c` looks at neither the stapling nor the data.
+- Data that is empty is refused, as OpenSSL refuses it: `CRYPTO_malloc` gives NULL for 0 bytes (`crypto/mem.c`).
+- A message whose uncompressed or compressed length does not fit 24 bits is never sent. As in OpenSSL, the server fails the handshake with `internal_error` (`tls_construct_server_compressed_certificate`).
+- Making a compressed chain does not ask the security callback about the chain. OpenSSL does (`ssl_add_cert_chain` in `ssl/statem/statem_lib.c`).
+- A chain that the security callback refuses at the handshake is not sent: the handshake fails. OpenSSL sends its prepared copy without asking again (`tls_construct_server_compressed_certificate`).
+- With an empty preference list, OpenSSL accepts any algorithm that it has (`tls_comp_in_pref` in `ssl/statem/extensions.c`). BlazeSSL refuses every compressed certificate then.
+- A compressed message is subject to the same limits as a plain one. rustls's limit of 64 KiB applies first, so a larger message is refused even when `SSL_CTX_set_max_cert_list` allows it. The uncompressed length must match exactly, and nothing is allocated for a larger one.
+- `SSL_trace` expands a compressed certificate only up to the connection's `max_cert_list`. A larger one prints nothing more, as a failed expansion does in OpenSSL. For zlib it prints nothing more either: OpenSSL expands zlib with its stateful method, which fails at the end of the stream (`zlib_stateful_expand_block` in `crypto/comp/c_zlib.c`, and `ssl_print_compressed_certificates` in `ssl/t1_trce.c`).
+- The default preferences depend on the libcrypto at run time. From 3.2 on they are brotli, zlib and zstd. OpenSSL 3.0 and 3.1 have no certificate compression, so BlazeSSL has none by default there either.
+- A ready-made message is kept with its key. A later change of the certificate or key drops it.
+- A client checks the server's certificate when it reads the CertificateVerify message. OpenSSL checks it when it reads the Certificate message. So the message callback gets one message more when the check fails.
+- The client hello callback is not called for the second ClientHello after a HelloRetryRequest. OpenSSL calls it again (`tls_early_post_process_client_hello` in `ssl/statem/statem_srvr.c`, line 1737).
+- An SSL that was made before `SSL_CTX_set_client_hello_cb` has no callback. OpenSSL reads the callback from the context when a ClientHello arrives (`ssl/statem/statem_srvr.c`, line 1737).
+
 ## Sessions
 
 Saved sessions and session tickets are not interchangeable with OpenSSL.
@@ -137,7 +165,6 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 - The message callback gets no event for a HelloRequest that a server sends during a handshake.
 - With a message callback, BlazeSSL sends each handshake message in its own records, as OpenSSL does. Without a callback, a server can put several messages in one record. When only the peer has a callback, its record counts can differ from OpenSSL's.
 - `SSL_trace` prints the same text as OpenSSL for TLS 1.2 and TLS 1.3 messages. The text depends on the libcrypto version at run time. Before 3.5, a record header reads "Sent Record" and an extension of a compressed certificate type is printed as bytes. From 3.5 on, it reads "Sent TLS Record" and decodes those extensions. The "UNPARSABLE" spelling starts with 3.0.19, 3.3.6, 3.4.4, 3.5.5, 3.6.1 and 4.0.0. Earlier releases print "UNPARSEABLE".
-- `SSL_trace` does not expand a CompressedCertificate. It prints the header and the bytes, then "Message length parse error!". OpenSSL expands zlib, brotli and zstd certificates. BlazeSSL has no expansion function that exists in both OpenSSL 3.0 and 4.0.
 - `SSL_trace` does not print DTLS messages, because BlazeSSL has no DTLS. It does not print raw public keys, because BlazeSSL does not negotiate them.
 - `SSL_trace` with a zero-length inner content type prints 0 as the type. OpenSSL reads one byte past the length it is given.
 - `SSL_trace` with a NULL BIO writes nothing. OpenSSL crashes.
@@ -154,7 +181,6 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 - A NULL `SSL` in `SSL_set_msg_callback`, or in `SSL_set_record_padding_callback` for OpenSSL 3.0, crashes OpenSSL. BlazeSSL does nothing then.
 - Next protocol negotiation (`SSL_CTX_set_next_protos_advertised_cb` and `SSL_CTX_set_next_proto_select_cb`) is refused.
 - `SSL_CTX_new_ex` refuses a property query. The providers do not supply the algorithms of BlazeSSL.
-- BlazeSSL does not compress certificates (RFC 8879). Some OpenSSL builds compress a certificate when the peer offers compression.
 - There are no compression methods. OpenSSL lists zlib when it is built with zlib, but it does not use zlib by default. `SSL_COMP_get_compression_methods` returns a list that the application set. No connection uses the list.
 - `SSL_config` and `SSL_CTX_config` read the file that `OPENSSL_CONF` names, or the default file, when they are called. OpenSSL uses the file that it loaded at start. The two differ if that file changed after start.
 - `SSL_set_read_ahead` only stores its value.

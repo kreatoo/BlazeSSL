@@ -197,6 +197,138 @@ fn max_fragment_fresh_server() {
     blazessl_only("max_fragment", &["fresh"], "TLS 1.2 tickets, first 3, second none, fresh server\n  first: codes 3, 3\n  second: handshake ok, reused 0, 0, codes 0, 0\n  client wrote 10000 (1 records, first 10024, last 10024, largest 10024), read 10000, same 1\n  server wrote 3000 (1 records, first 3024, last 3024, largest 3024), read 3000, same 1\nTLS 1.2 tickets, first 1, second 1, fresh server\n  first: codes 1, 1\n  second: handshake ok, reused 0, 0, codes 1, 1\n  client wrote 10000 (20 records, first 536, last 296, largest 536), read 10000, same 1\n  server wrote 3000 (6 records, first 536, last 464, largest 536), read 3000, same 1\nTLS 1.3, first 3, second none, fresh server\n  first: codes 3, 3\n  second: handshake ok, reused 0, 0, codes 0, 0\n  client wrote 10000 (1 records, first 10017, last 10017, largest 10017), read 10000, same 1\n  server wrote 3000 (1 records, first 3017, last 3017, largest 3017), read 3000, same 1\n");
 }
 
+/// Whether the program is built without certificate compression, which is before OpenSSL 3.2.
+fn cert_comp_skipped(program: &str) -> bool {
+    let skipped = output(program, &["probe"], "").starts_with("skipped");
+    if skipped {
+        eprintln!("skipped: no certificate compression before OpenSSL 3.2");
+    }
+    skipped
+}
+
+/// The algorithms that both libraries compress certificates with, by the output of `cert_comp probe`.
+fn common_cert_comp_algorithms(program: &str) -> Vec<String> {
+    let ours = output(program, &["probe"], &library_path());
+    let theirs = output(program, &["probe"], "");
+    (1..=3)
+        .filter(|alg| {
+            let line = format!("compress {alg} 1");
+            ours.lines().any(|l| l == line) && theirs.lines().any(|l| l == line)
+        })
+        .map(|alg| alg.to_string())
+        .collect()
+}
+
+/// The OCSP case, the security case, and the brotli and zstd messages that a server sends
+/// ready-made. BlazeSSL alone: OpenSSL differs on purpose, see docs/manual/compatibility.md.
+#[test]
+#[ignore]
+fn cert_comp_blazessl() {
+    let program = build("cert_comp", "cert_comp_blazessl");
+    if cert_comp_skipped(&program) {
+        return;
+    }
+    let ours = output(&program, &["blazessl"], &library_path());
+    assert_eq!(
+        ours,
+        "ocsp connected: 1\nocsp compressed sent: 0\nocsp client length: 8\n\
+         security compress: 1\nsecurity connected: 0\nsecurity compressed sent: 0\n\
+         brotli set: 1\nbrotli connected: 1\nbrotli compressed sent: 1\nbrotli algorithm: 2\n\
+         zstd set: 1\nzstd connected: 1\nzstd compressed sent: 1\nzstd algorithm: 3\n"
+    );
+}
+
+/// The lines that differ between two outputs, as a longest-common-subsequence diff. `-` marks a line
+/// that only `expected` has, and `+` a line that only `actual` has.
+fn line_diff(expected: &str, actual: &str) -> Vec<String> {
+    let a: Vec<&str> = expected.lines().collect();
+    let b: Vec<&str> = actual.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    // `lcs[i][j]` is the length of the longest common subsequence of `a[i..]` and `b[j..]`.
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    // Each line is marked: a space for a line in both, `-` or `+` for one of them.
+    let mut marked: Vec<String> = Vec::new();
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            marked.push(format!("  {}", a[i]));
+            i += 1;
+            j += 1;
+        } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            marked.push(format!("+ {}", b[j]));
+            j += 1;
+        } else {
+            marked.push(format!("- {}", a[i]));
+            i += 1;
+        }
+    }
+    // The changes, with three lines of context before each. A line is printed once.
+    let mut out = Vec::new();
+    let mut shown = 0;
+    for (k, line) in marked.iter().enumerate() {
+        if line.starts_with("  ") {
+            continue;
+        }
+        let from = k.saturating_sub(3).max(shown);
+        out.extend(marked[from..k].iter().cloned());
+        out.push(line.clone());
+        shown = k + 1;
+    }
+    out
+}
+
+/// Certificate compression. The program uses only the algorithms that both libraries compress
+/// with: a library built without brotli does not offer it, and BlazeSSL cannot compress zstd.
+#[test]
+#[ignore]
+fn cert_comp() {
+    let program = build("cert_comp", "cert_comp");
+    if cert_comp_skipped(&program) {
+        return;
+    }
+    let algs = common_cert_comp_algorithms(&program);
+    assert!(
+        !algs.is_empty(),
+        "no algorithm is compressed by both libraries"
+    );
+    let args: Vec<&str> = algs.iter().map(String::as_str).collect();
+    let expected = output(&program, &args, "");
+    let actual = output(&program, &args, &library_path());
+    if expected != actual {
+        // A line diff, so that one run shows every difference: `-` is OpenSSL's line, `+` is ours.
+        let changes = line_diff(&expected, &actual);
+        for change in changes.iter().take(200) {
+            eprintln!("{change}");
+        }
+        panic!(
+            "certificate compression differs from OpenSSL: {} lines",
+            changes.len()
+        );
+    }
+}
+
+/// zstd can be decompressed, but BlazeSSL cannot compress with it. OpenSSL can, so this is not a
+/// comparison. See `docs/manual/compatibility.md`.
+#[test]
+#[ignore]
+fn cert_comp_zstd() {
+    let program = build("cert_comp", "cert_comp_zstd");
+    if cert_comp_skipped(&program) {
+        return;
+    }
+    let ours = output(&program, &["zstd"], &library_path());
+    assert_eq!(ours, "== zstd\nprefs: 1\ncompress: 0\nqueued: 1\n");
+}
+
 #[test]
 #[ignore]
 fn padding() {

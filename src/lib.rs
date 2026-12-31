@@ -93,6 +93,7 @@ pub mod manual;
 mod bio;
 mod cache;
 mod callbacks;
+mod cert_comp;
 mod cipher_list;
 mod client_hello;
 mod client_session;
@@ -787,6 +788,8 @@ pub struct SslContext {
     modes: c_long,
     read_ahead: c_long,
     max_cert_list: c_long,
+    /// The algorithms of certificate compression, in preference order. See `cert_comp.rs`.
+    cert_comp_prefs: Vec<u16>,
     max_send_fragment: usize,
     split_send_fragment: usize,
     /// From `SSL_set_tlsext_max_fragment_length`: 0 for none, or a code from 1 to 4.
@@ -873,6 +876,7 @@ impl SslContext {
             modes: SSL_MODE_AUTO_RETRY,
             read_ahead: 0,
             max_cert_list: 100 * 1024,
+            cert_comp_prefs: cert_comp::default_prefs(),
             max_send_fragment: 16384,
             split_send_fragment: 16384,
             max_fragment_mode: 0,
@@ -1322,6 +1326,8 @@ struct Ssl {
     modes: c_long,
     read_ahead: c_long,
     max_cert_list: c_long,
+    /// Copied from the context by `SSL_new`, and set by `SSL_set1_cert_comp_preference`.
+    cert_comp_prefs: Vec<u16>,
     max_send_fragment: usize,
     split_send_fragment: usize,
     /// From `SSL_set_tlsext_max_fragment_length`: 0 for none, or a code from 1 to 4.
@@ -1470,6 +1476,7 @@ impl Ssl {
             modes: inner.modes,
             read_ahead: inner.read_ahead,
             max_cert_list: inner.max_cert_list,
+            cert_comp_prefs: inner.cert_comp_prefs.clone(),
             max_send_fragment: inner.max_send_fragment,
             split_send_fragment: inner.split_send_fragment,
             max_fragment_mode: inner.max_fragment_mode,
@@ -1587,6 +1594,7 @@ impl Ssl {
         }
         self.ctx = ctx.clone();
         self.auth_keys = ctx.get().auth_keys.clone();
+        self.cert_comp_prefs.clone_from(&ctx.get().cert_comp_prefs);
         {
             // these are part of the certificate settings, in OpenSSL's terms
             let ctx = ctx.get();
@@ -2186,6 +2194,12 @@ impl Ssl {
         config.max_fragment_size = self.record_size_limit();
         config.block_padding = self.block_padding;
         config.handshake_padding = self.handshake_padding;
+        cert_comp::configure_server(
+            &mut config,
+            &self.cert_comp_prefs,
+            self.raw_options,
+            self.max_cert_list,
+        );
 
         let cache = self
             .session_ctx

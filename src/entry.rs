@@ -1781,6 +1781,7 @@ macro_rules! entry_stub {
 
 // These need the macros above.
 pub(crate) mod ca_lists;
+mod cert_comp;
 pub mod ciphers;
 mod client_hello;
 mod config_file;

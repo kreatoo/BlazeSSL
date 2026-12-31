@@ -141,6 +141,8 @@ impl KeyEx {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Conn {
     pub(crate) server: bool,
+    /// The largest uncompressed certificate message, from `SSL_CTX_set_max_cert_list`.
+    pub(crate) max_cert_list: usize,
     /// The version that the connection uses, or `TLS_ANY` before a cipher is chosen.
     pub(crate) version: u32,
     pub(crate) kx: KeyEx,
@@ -157,6 +159,7 @@ impl Conn {
             None => (TLS_ANY, KeyEx::Unknown),
         };
         Self {
+            max_cert_list: crate::cert_comp::limit(ssl.max_cert_list),
             server: ssl.is_server(),
             version,
             kx,
@@ -914,11 +917,9 @@ impl Printer {
         true
     }
 
-    /// `ssl_print_compressed_certificates`. The header and the compressed bytes are printed. The
-    /// certificates inside are not: no expansion function exists in both OpenSSL 3.0 and 4.0, and
-    /// C gives the same parse error for an algorithm that this build does not have. See
-    /// `docs/manual/compatibility.md`.
-    fn compressed_certificates(&self, indent: i32, msg: &[u8]) -> bool {
+    /// `ssl_print_compressed_certificates`. The header and the compressed bytes are printed, and then
+    /// the certificates that they hold, after expansion with the algorithm.
+    fn compressed_certificates(&self, indent: i32, server: bool, msg: &[u8]) -> bool {
         if msg.len() < 8 {
             return false;
         }
@@ -946,7 +947,27 @@ impl Printer {
                 .text(&format!("Compressed length={clen}, Ratio=unknown\n"));
         }
         self.out.dump(body, indent);
-        false
+        // As OpenSSL does: an algorithm that we lack, or a length out of range, is a parse error.
+        let Ok(alg) = u16::try_from(alg) else {
+            return false;
+        };
+        if alg != 0 && crate::cert_comp::decompressor(alg).is_none() {
+            return false;
+        }
+        if uclen == 0 || uclen > 0xff_ffff {
+            return false;
+        }
+        // OpenSSL expands zlib with its stateful method, which reports an error at the end of the
+        // stream, so zlib prints nothing more. An algorithm of 0 is not expanded at all. A failed
+        // expansion prints nothing more, and is no error, as in OpenSSL.
+        // A message over the connection's limit is not expanded, and prints nothing more.
+        if uclen > self.conn.max_cert_list || alg == 0 || alg == crate::cert_comp::ZLIB {
+            return true;
+        }
+        match crate::cert_comp::expand(alg, uclen, body) {
+            Some(plain) => self.certificates(indent, server, &plain),
+            None => true,
+        }
     }
 
     /// `ssl_print_cert_request`.
@@ -1089,7 +1110,7 @@ impl Printer {
             MT_CLIENT_KEY_EXCHANGE => self.client_keyex(indent + 2, m),
             MT_CERTIFICATE => self.certificates(indent + 2, server, m),
             MT_COMPRESSED_CERTIFICATE if self.modern() => {
-                self.compressed_certificates(indent + 2, m)
+                self.compressed_certificates(indent + 2, server, m)
             }
             MT_CERTIFICATE_VERIFY => self.signature(indent + 2, &mut m),
             MT_CERTIFICATE_REQUEST => self.cert_request(indent + 2, m),
@@ -1309,6 +1330,7 @@ mod tests {
 
     fn conn(server: bool, version: u32, kx: KeyEx) -> Conn {
         Conn {
+            max_cert_list: usize::MAX,
             server,
             version,
             kx,

@@ -96,7 +96,8 @@ static int sess_new_callback(SSL *ssl, SSL_SESSION *sess) {
 #if OPENSSL_VERSION_NUMBER >= 0x30300000L
   time_t now = time(NULL), created = SSL_SESSION_get_time_ex(sess);
   printf("  SSL_SESSION_get_time_ex recent: %d\n",
-         created <= now && created > now - 60);
+         /* time() can be some milliseconds behind the clock of the library */
+         created <= now + 1 && created > now - 60);
   printf("  SSL_SESSION_set_time_ex returns time: %d\n",
          SSL_SESSION_set_time_ex(sess, created - 10) == created - 10);
   printf("  SSL_SESSION_get_time_ex after set: %d\n",

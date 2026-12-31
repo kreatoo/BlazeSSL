@@ -512,6 +512,12 @@ pub(crate) fn client_config(
     config.max_fragment_length = ssl.max_fragment_length();
     config.block_padding = ssl.block_padding;
     config.handshake_padding = ssl.handshake_padding;
+    crate::cert_comp::configure_client(
+        &mut config,
+        &ssl.cert_comp_prefs,
+        ssl.raw_options,
+        ssl.max_cert_list,
+    );
     config.alpn_protocols.clone_from(&ssl.alpn);
     if let Some(log) = ssl.key_log() {
         config.key_log = log;

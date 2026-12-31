@@ -330,9 +330,9 @@ static void run_client_cert(int version) {
   SSL_CTX_set_options(p.server_ctx, SSL_OP_NO_TICKET);
   check(SSL_CTX_set_num_tickets(p.server_ctx, 0) == 1, "no tickets");
 #if OPENSSL_VERSION_NUMBER >= 0x30200000L
-  /* Neither end offers certificate compression, which BlazeSSL does not do.
-   * Some OpenSSL builds offer it by default, and the client would then compress
-   * its certificate. */
+  /* Neither end offers certificate compression. An empty list is sent as no
+   * extension, in both libraries, and the client would otherwise compress its
+   * certificate. */
   SSL_CTX_set1_cert_comp_preference(p.client_ctx, NULL, 0);
   SSL_CTX_set1_cert_comp_preference(p.server_ctx, NULL, 0);
 #endif
