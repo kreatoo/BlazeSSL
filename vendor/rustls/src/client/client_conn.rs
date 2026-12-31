@@ -137,6 +137,14 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
     fn has_certs(&self) -> bool;
 }
 
+/// Receives the signed certificate timestamps (RFC 6962) that a server sends. Setting one asks the
+/// server for them, and a timestamp that arrives without one is refused, as OpenSSL refuses it.
+pub trait SctReceiver: fmt::Debug + Send + Sync {
+    /// Gets the `signed_certificate_timestamp` extension, from the ServerHello of TLS 1.2 or from a
+    /// Certificate entry of TLS 1.3. Each one that arrives is passed on in turn.
+    fn received(&self, extension: &[u8]);
+}
+
 /// Common configuration for (typically) all connections made by a program.
 ///
 /// Making one of these is cheap, though one of the inputs may be expensive: gathering trust roots
@@ -229,6 +237,10 @@ pub struct ClientConfig {
     /// The external PSK to offer in TLS1.3 handshakes, which the server may select instead of
     /// certificates. See [`crate::psk`]. The default is `None`, which offers none.
     pub external_psk: Option<Arc<dyn OffersExternalPsk>>,
+
+    /// Receives the signed certificate timestamps of the server, and asks for them in the
+    /// `ClientHello`. `None` by default, and then a server's timestamps are refused.
+    pub sct_receiver: Option<Arc<dyn SctReceiver>>,
 
     /// How to decide what client auth certificate/keys to use.
     pub client_auth_cert_resolver: Arc<dyn ResolvesClientCert>,

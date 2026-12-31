@@ -7,7 +7,7 @@
 use core::ffi::{c_int, c_void};
 use core::fmt;
 use core::ptr;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use openssl_sys::{
@@ -21,9 +21,11 @@ use rustls::{
     },
     pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
-    CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
+    AlertDescription, CertificateError, DigitallySignedStruct, DistinguishedName, Error,
+    SignatureScheme,
 };
 
+use crate::ct;
 use crate::ctrl_support::{
     is_rsa_pss_pss, StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
 };
@@ -40,6 +42,11 @@ use crate::VerifyMode;
 pub struct VerifyState {
     /// An `X509_V_*` value. It starts as `X509_V_OK`, as in OpenSSL.
     result: AtomicI64,
+    /// Set when CT failed without `SSL_VERIFY_PEER`: the alert goes out while the handshake goes on.
+    ct_alert: AtomicBool,
+    /// The result that a session records. CT changes `result` after the chain is checked, and the
+    /// session keeps the result of the chain, as OpenSSL's `s->session->verify_result` does.
+    recorded: AtomicI64,
     chain: Mutex<Option<OwnedX509Stack>>,
     sig_scheme: RwLock<Option<SignatureScheme>>,
     /// The key in the certificate that `check` saw last, which has to sign the handshake.
@@ -54,6 +61,27 @@ impl VerifyState {
     }
 
     pub fn set_result(&self, result: i64) {
+        self.result.store(result, Ordering::Release);
+        self.recorded.store(result, Ordering::Release);
+    }
+
+    /// The result that a session records.
+    pub fn session_result(&self) -> i64 {
+        self.recorded.load(Ordering::Acquire)
+    }
+
+    /// Remembers that the alert of a failed CT check goes out while the handshake goes on.
+    pub fn set_ct_alert(&self) {
+        self.ct_alert.store(true, Ordering::Release);
+    }
+
+    /// Takes the alert that `set_ct_alert` remembered, if any.
+    pub fn take_ct_alert(&self) -> bool {
+        self.ct_alert.swap(false, Ordering::AcqRel)
+    }
+
+    /// Sets the result after a failed CT check, which a session does not record.
+    pub fn set_ct_result(&self, result: i64) {
         self.result.store(result, Ordering::Release);
     }
 
@@ -98,6 +126,8 @@ impl Default for VerifyState {
     fn default() -> Self {
         Self {
             result: AtomicI64::new(X509_V_OK as i64),
+            ct_alert: AtomicBool::new(false),
+            recorded: AtomicI64::new(X509_V_OK as i64),
             chain: Mutex::new(None),
             sig_scheme: RwLock::new(None),
             peer_key: Mutex::new(Vec::new().into()),
@@ -106,6 +136,9 @@ impl Default for VerifyState {
 }
 
 /// How the application wants the peer's certificate checked.
+/// The error text for a failed certificate transparency check. The error queue already has its reasons.
+pub const CT_FAILED: &str = "certificate transparency check failed";
+
 /// The error text for a signature algorithm that the peer did not offer, or that is refused.
 pub const UNOFFERED_SCHEME: &str = "peer used a signature algorithm we did not offer";
 
@@ -337,6 +370,46 @@ impl Verifier {
         }
     }
 
+    /// `ssl_validate_ct`: the SCTs of a verified chain go to the application's callback. A failure
+    /// sets `X509_V_ERR_NO_VALID_SCTS` and fails the handshake, whatever the verify mode.
+    fn check_ct(&self, end_entity: &CertificateDer<'_>) -> Result<(), Error> {
+        // The callback and the logs are read now, as OpenSSL reads them in `ssl_validate_ct`. Without a
+        // callback there is nothing to check.
+        let Some(ssl) = crate::ffi::clone_arc(self.policy.ssl) else {
+            return Ok(());
+        };
+        let Some(policy) = ssl.get().ct_policy() else {
+            return Ok(());
+        };
+        // Only a chain that verified, of more than one certificate, and not one that DANE authenticated.
+        let chain = self.state.chain();
+        if self.state.result() != X509_V_OK as i64 {
+            return Ok(());
+        }
+        // SAFETY: the chain belongs to the verify state, and `issuer_in` only reads it.
+        let Some(issuer) = (unsafe { ct::issuer_in(chain.cast()) }) else {
+            return Ok(());
+        };
+        // SAFETY: `policy.dane` is the connection's DANE state, which outlives this check.
+        if unsafe { ct::dane_authenticates(self.policy.dane) } {
+            return Ok(());
+        }
+        let Some(leaf) = OwnedX509::parse_der(end_entity.as_ref()) else {
+            return Err(Error::General(
+                "peer certificate cannot be read for CT".to_string(),
+            ));
+        };
+        let ocsp = ssl.get().ocsp_resp.to_vec();
+        // SAFETY: `leaf` lives for the call, and `issuer` is an element of the chain that is still here.
+        match unsafe { ct::validate(&policy, &ocsp, leaf.borrow_ref(), issuer) } {
+            Ok(()) => Ok(()),
+            Err(()) => {
+                self.state.set_ct_result(ct::X509_V_ERR_NO_VALID_SCTS);
+                Err(Error::General(CT_FAILED.to_string()))
+            }
+        }
+    }
+
     fn rejection(&self) -> Error {
         Error::InvalidCertificate(certificate_error(self.state.result() as c_int))
     }
@@ -448,6 +521,12 @@ impl Verifier {
 }
 
 impl ServerCertVerifier for Verifier {
+    fn alert_after_verify(&self) -> Option<AlertDescription> {
+        self.state
+            .take_ct_alert()
+            .then_some(AlertDescription::HandshakeFailure)
+    }
+
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -458,6 +537,8 @@ impl ServerCertVerifier for Verifier {
         // libcrypto uses the current time, or the one set in the parameters.
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        // A alert left by an earlier handshake is not for this one.
+        self.state.take_ct_alert();
         let accepted = self.check(end_entity, intermediates)?;
 
         if accepted || !self.policy.mode.client_must_verify_server() {
@@ -477,6 +558,18 @@ impl ServerCertVerifier for Verifier {
             }
             // As OpenSSL does. The result stays available from `SSL_get_verify_result`.
             unsafe { ERR_clear_error() };
+            // Certificate transparency, after the stapled response, as OpenSSL checks it at the end of the
+            // server's first flight. Its errors stay on the queue, as OpenSSL's do.
+            if !self.policy.peer_is_client {
+                if let Err(err) = self.check_ct(end_entity) {
+                    // With the peer required, the handshake fails. Otherwise OpenSSL sends the alert and
+                    // goes on, and `alert_after_verify` asks for the alert.
+                    if self.policy.mode.client_must_verify_server() {
+                        return Err(err);
+                    }
+                    self.state.set_ct_alert();
+                }
+            }
             Ok(ServerCertVerified::assertion())
         } else {
             Err(self.rejection())

@@ -30,6 +30,21 @@ pub extern "C" fn X509_free(cert: *mut c_void) {
     assert!(cert.is_null());
 }
 
+pub struct CTLOG_STORE(());
+
+#[no_mangle]
+pub extern "C" fn CTLOG_STORE_new_ex(_libctx: *mut c_void, _propq: *const c_char) -> *mut c_void {
+    Box::into_raw(Box::new(CTLOG_STORE(()))).cast()
+}
+
+#[no_mangle]
+pub extern "C" fn CTLOG_STORE_free(store: *mut c_void) {
+    if store.is_null() {
+        return;
+    }
+    drop(unsafe { Box::from_raw(store.cast::<CTLOG_STORE>()) });
+}
+
 pub struct X509_STORE(());
 
 #[no_mangle]

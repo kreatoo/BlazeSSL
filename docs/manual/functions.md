@@ -97,7 +97,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_clear_options`](https://docs.openssl.org/master/man3/SSL_CTX_set_options/) | 3, 4 |  | ✅ |  | ✅ |
 | [`SSL_CTX_compress_certs`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_config`](https://docs.openssl.org/master/man3/SSL_CTX_config/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_ctrl`](https://docs.openssl.org/master/man3/SSL_CTX_ctrl/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_CTX_dane_clear_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
@@ -105,7 +105,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_dane_set_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_ech_set1_outer_alpn_protos`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_flush_sessions`](https://docs.openssl.org/master/man3/SSL_CTX_flush_sessions/) [^deprecatedin_3_4] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_flush_sessions_ex`](https://docs.openssl.org/master/man3/SSL_CTX_flush_sessions/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_free`](https://docs.openssl.org/master/man3/SSL_CTX_free/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
@@ -113,7 +113,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_get0_alpn_protos`](https://docs.openssl.org/master/man3/SSL_CTX_set_alpn_select_cb/) | 4 |  |  |  | ✅ |
 | `SSL_CTX_get0_certificate` | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get0_client_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| `SSL_CTX_get0_ctlog_store` [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| `SSL_CTX_get0_ctlog_store` [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get0_param`](https://docs.openssl.org/master/man3/SSL_CTX_get0_param/) | 3, 4 |  |  |  | ✅ |
 | `SSL_CTX_get0_privatekey` | 3, 4 |  |  | ✅ | ✅ |
 | [`SSL_CTX_get0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
@@ -161,7 +161,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_sess_set_remove_cb`](https://docs.openssl.org/master/man3/SSL_CTX_sess_set_get_cb/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_CTX_sessions`](https://docs.openssl.org/master/man3/SSL_CTX_sessions/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_set0_CA_list`](https://docs.openssl.org/master/man3/SSL_CTX_set0_CA_list/) | 3, 4 |  |  |  | ✅ |
-| `SSL_CTX_set0_ctlog_store` [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| `SSL_CTX_set0_ctlog_store` [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set0_tmp_dh_pkey`](https://docs.openssl.org/master/man3/SSL_CTX_set_tmp_dh_callback/) | 3, 4 |  |  | ✅ | ✅ |
 | [`SSL_CTX_set1_cert_comp_preference`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
@@ -189,9 +189,9 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_set_client_hello_cb`](https://docs.openssl.org/master/man3/SSL_CTX_set_client_hello_cb/) | 3, 4 |  |  | ✅ | ✅ |
 | [`SSL_CTX_set_cookie_generate_cb`](https://docs.openssl.org/master/man3/SSL_CTX_set_stateless_cookie_generate_cb/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_set_cookie_verify_cb`](https://docs.openssl.org/master/man3/SSL_CTX_set_stateless_cookie_generate_cb/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_set_ct_validation_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_set_ctlog_list_file`](https://docs.openssl.org/master/man3/SSL_CTX_set_ctlog_list_file/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_set_default_ctlog_list_file`](https://docs.openssl.org/master/man3/SSL_CTX_set_ctlog_list_file/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set_ct_validation_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
+| [`SSL_CTX_set_ctlog_list_file`](https://docs.openssl.org/master/man3/SSL_CTX_set_ctlog_list_file/) [^ct] | 3, 4 |  |  |  | ✅ |
+| [`SSL_CTX_set_default_ctlog_list_file`](https://docs.openssl.org/master/man3/SSL_CTX_set_ctlog_list_file/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_default_passwd_cb`](https://docs.openssl.org/master/man3/SSL_CTX_set_default_passwd_cb/) | 3, 4 | ✅ |  |  | ✅ |
 | [`SSL_CTX_set_default_passwd_cb_userdata`](https://docs.openssl.org/master/man3/SSL_CTX_set_default_passwd_cb/) | 3, 4 | ✅ |  |  | ✅ |
 | [`SSL_CTX_set_default_read_buffer_len`](https://docs.openssl.org/master/man3/SSL_CTX_set_split_send_fragment/) | 3, 4 |  |  |  | ✅ |
@@ -342,7 +342,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_config`](https://docs.openssl.org/master/man3/SSL_CTX_config/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_connect`](https://docs.openssl.org/master/man3/SSL_connect/) | 3, 4 | ✅ |  |  | ✅ |
 | `SSL_copy_session_id` | 3, 4 |  |  |  | ✅ |
-| [`SSL_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_ctrl`](https://docs.openssl.org/master/man3/SSL_CTX_ctrl/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_dane_clear_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
@@ -359,7 +359,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_ech_set1_server_names`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_ech_set_grease_type`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_export_keying_material`](https://docs.openssl.org/master/man3/SSL_export_keying_material/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_export_keying_material_early`](https://docs.openssl.org/master/man3/SSL_export_keying_material/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_extension_supported`](https://docs.openssl.org/master/man3/SSL_extension_supported/) | 3, 4 |  |  |  | ✅ |
@@ -381,7 +381,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_get0_peer_CA_list`](https://docs.openssl.org/master/man3/SSL_CTX_set0_CA_list/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_peer_certificate`](https://docs.openssl.org/master/man3/SSL_get_peer_certificate/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_peer_rpk`](https://docs.openssl.org/master/man3/SSL_get0_peer_rpk/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_get0_peer_scts`](https://docs.openssl.org/master/man3/SSL_get0_peer_scts/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_get0_peer_scts`](https://docs.openssl.org/master/man3/SSL_get0_peer_scts/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_peername`](https://docs.openssl.org/master/man3/SSL_set1_host/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
@@ -555,7 +555,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_set_ciphersuites`](https://docs.openssl.org/master/man3/SSL_CTX_set_cipher_list/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_client_CA_list`](https://docs.openssl.org/master/man3/SSL_CTX_set0_CA_list/) | 3, 4 |  |  | ✅ | ✅ |
 | [`SSL_set_connect_state`](https://docs.openssl.org/master/man3/SSL_set_connect_state/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
-| [`SSL_set_ct_validation_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set_ct_validation_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | `SSL_set_debug` [^deprecatedin_1_1_0] | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_default_passwd_cb`](https://docs.openssl.org/master/man3/SSL_CTX_set_default_passwd_cb/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_default_passwd_cb_userdata`](https://docs.openssl.org/master/man3/SSL_CTX_set_default_passwd_cb/) | 3, 4 |  |  |  | ✅ |

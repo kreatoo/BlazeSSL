@@ -924,6 +924,10 @@ extension_struct! {
         ExtensionType::ExtendedMasterSecret =>
             pub(crate) extended_master_secret_request: Option<()>,
 
+        /// Certificate transparency: the client asks for signed certificate timestamps (RFC 6962).
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamp_request: Option<()>,
+
         /// Maximum fragment length code (RFC6066)
         ExtensionType::MaxFragmentLength =>
             pub(crate) max_fragment_length: Option<u8>,
@@ -1008,6 +1012,7 @@ impl ClientExtensions<'_> {
             client_certificate_types,
             server_certificate_types,
             extended_master_secret_request,
+            signed_certificate_timestamp_request,
             certificate_compression_algorithms,
             session_ticket,
             preshared_key_offer,
@@ -1037,6 +1042,7 @@ impl ClientExtensions<'_> {
             client_certificate_types,
             server_certificate_types,
             extended_master_secret_request,
+            signed_certificate_timestamp_request,
             certificate_compression_algorithms,
             session_ticket,
             preshared_key_offer,
@@ -1244,6 +1250,10 @@ extension_struct! {
         ExtensionType::StatusRequest =>
             pub(crate) certificate_status_request_ack: Option<()>,
 
+        /// Certificate transparency: the timestamps of a TLS 1.2 ServerHello (RFC 6962).
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamp: Option<Payload<'a>>,
+
         /// Selected TLS version (RFC8446)
         ExtensionType::SupportedVersions =>
             pub(crate) selected_version: Option<ProtocolVersion>,
@@ -1286,6 +1296,7 @@ impl ServerExtensions<'_> {
             server_certificate_type,
             extended_master_secret_ack,
             certificate_status_request_ack,
+            signed_certificate_timestamp,
             selected_version,
             transport_parameters,
             transport_parameters_draft,
@@ -1307,6 +1318,7 @@ impl ServerExtensions<'_> {
             server_certificate_type,
             extended_master_secret_ack,
             certificate_status_request_ack,
+            signed_certificate_timestamp: signed_certificate_timestamp.map(|x| x.into_owned()),
             selected_version,
             transport_parameters: transport_parameters.map(|x| x.into_owned()),
             transport_parameters_draft: transport_parameters_draft.map(|x| x.into_owned()),
@@ -1752,6 +1764,10 @@ extension_struct! {
     pub(crate) struct CertificateExtensions<'a> {
         ExtensionType::StatusRequest =>
             pub(crate) status: Option<CertificateStatus<'a>>,
+
+        /// Certificate transparency: the timestamps of this certificate, in TLS 1.3 (RFC 6962).
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamp: Option<Payload<'a>>,
     }
 }
 
@@ -1759,6 +1775,7 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            signed_certificate_timestamp: self.signed_certificate_timestamp.map(|x| x.into_owned()),
         }
     }
 }
@@ -1852,6 +1869,21 @@ impl<'a> Codec<'a> for CertificatePayloadTls13<'a> {
 }
 
 impl<'a> CertificatePayloadTls13<'a> {
+    /// As `new`, with a timestamp for each certificate that has one. `scts` is in chain order.
+    pub(crate) fn new_with_sct(
+        certs: impl Iterator<Item = &'a CertificateDer<'a>>,
+        ocsp_response: Option<&'a [u8]>,
+        scts: &[Option<Vec<u8>>],
+    ) -> Self {
+        let mut payload = Self::new(certs, ocsp_response);
+        for (entry, sct) in payload.entries.iter_mut().zip(scts) {
+            if let Some(sct) = sct {
+                entry.extensions.signed_certificate_timestamp = Some(Payload::new(sct.clone()));
+            }
+        }
+        payload
+    }
+
     pub(crate) fn new(
         certs: impl Iterator<Item = &'a CertificateDer<'a>>,
         ocsp_response: Option<&'a [u8]>,

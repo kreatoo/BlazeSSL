@@ -176,6 +176,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             handshake_padding: 0,
             max_fragment_length: None,
             external_psk: None,
+            sct_receiver: None,
             client_auth_cert_resolver,
             versions: self.state.versions,
             enable_sni: true,

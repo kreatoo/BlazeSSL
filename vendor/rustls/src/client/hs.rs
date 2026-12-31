@@ -233,6 +233,7 @@ fn emit_client_hello_for_retry(
         ),
         extended_master_secret_request: Some(()),
         certificate_status_request: Some(CertificateStatusRequest::build_ocsp()),
+        signed_certificate_timestamp_request: config.sct_receiver.as_ref().map(|_| ()),
         protocols: extra_exts.protocols.clone(),
         ..Default::default()
     });
@@ -754,6 +755,14 @@ impl State<ClientConnectionData> for ExpectServerHello {
         }
 
         cx.common.negotiated_version = Some(version);
+
+        // Certificate transparency. A TLS 1.2 server sends its timestamps in the ServerHello. The list above
+        // refused them unless the ClientHello asked, and a TLS 1.3 ServerHello has none.
+        if version == TLSv1_2 {
+            if let (Some(scts), Some(receiver)) = (&server_hello.signed_certificate_timestamp, &config.sct_receiver) {
+                receiver.received(scts.bytes());
+            }
+        }
 
         // Extract ALPN protocol
         if !cx.common.is_tls13() {

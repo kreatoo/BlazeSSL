@@ -1269,6 +1269,10 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
                     .send_cert_verify_error_alert(err)
             })?;
 
+        if let Some(alert) = st.config.verifier.alert_after_verify() {
+            cx.common.send_alert_keep_handshake(alert);
+        }
+
         // 2.
         // Build up the contents of the signed message.
         // It's ClientHello.random || ServerHello.random || ServerKeyExchange.params

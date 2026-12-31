@@ -243,6 +243,20 @@ impl<'a> ClientHello<'a> {
     }
 }
 
+/// Supplies the signed certificate timestamps (RFC 6962) that a server sends. Each method is called
+/// only when the client's `ClientHello` asked for them.
+pub trait ServerSctSource: Debug + Send + Sync {
+    /// The extension for a TLS 1.2 ServerHello. `resumed` says whether the session is resumed.
+    fn tls12_server_hello(&self, resumed: bool) -> Result<Option<Vec<u8>>, crate::AlertDescription>;
+
+    /// The extension for the certificate at `index` in a TLS 1.3 Certificate message.
+    fn tls13_certificate(
+        &self,
+        cert: &pki_types::CertificateDer<'_>,
+        index: usize,
+    ) -> Result<Option<Vec<u8>>, crate::AlertDescription>;
+}
+
 /// Common configuration for a set of server sessions.
 ///
 /// Making one of these is cheap, though one of the inputs may be expensive: gathering trust roots
@@ -329,6 +343,10 @@ pub struct ServerConfig {
     /// The external PSKs to accept in TLS1.3 handshakes, which the client may offer instead of
     /// certificates. See [`crate::psk`]. The default is `None`, which accepts none.
     pub external_psk: Option<Arc<dyn FindsExternalPsk>>,
+
+    /// Supplies the signed certificate timestamps that the server sends when the client asked for
+    /// them. `None` by default, and then none are sent.
+    pub sct_source: Option<Arc<dyn ServerSctSource>>,
 
     /// Answers that the application gives for resumption, see [`ServerResumption`]. `None` by
     /// default, so the defaults of rustls apply.

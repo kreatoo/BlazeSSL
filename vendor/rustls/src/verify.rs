@@ -67,6 +67,13 @@ impl ClientCertVerified {
 /// signatures made by certificates.
 #[allow(unreachable_pub)]
 pub trait ServerCertVerifier: Debug + Send + Sync {
+    /// An alert to send while the handshake goes on, asked for after `verify_server_cert` accepted the
+    /// certificate. OpenSSL sends one for a failed certificate transparency check when the verify mode
+    /// does not require the peer, and the handshake then completes. `None` by default.
+    fn alert_after_verify(&self) -> Option<crate::AlertDescription> {
+        None
+    }
+
     /// Verify the end-entity certificate `end_entity` is valid for the
     /// hostname `dns_name` and chains to at least one trust anchor.
     ///

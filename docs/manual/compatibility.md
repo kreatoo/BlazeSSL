@@ -8,7 +8,7 @@ BlazeSSL does not support these features. A program that asks for one of them ge
 
 - TLS 1.0 and TLS 1.1.
 - Renegotiation.
-- Custom extensions.
+- Custom extensions, except the one for [Certificate Transparency](#certificate-transparency) on a server.
 - DTLS.
 - SRP.
 - Post-handshake client authentication.
@@ -223,6 +223,23 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 - `SSL_check_chain` is not supported. OpenSSL's answer depends on the state of the handshake, the peer's algorithms and curves, and the purpose of each certificate. BlazeSSL cannot give that answer yet.
 - BlazeSSL does not implement the FFDHE, SM2, X448 and secp521r1 groups. OpenSSL's default list has them, and BlazeSSL does not ask the callback about them.
 - The callback is asked about each group once. OpenSSL asks about some groups more than once.
+
+## Certificate Transparency
+
+A client can check signed certificate timestamps (SCTs), as OpenSSL does. It takes them from the TLS extension, the stapled OCSP response and the certificate. A server sends the TLS extension when the application registers extension 18 with `SSL_CTX_add_server_custom_ext` or `SSL_CTX_add_custom_ext`.
+
+- Extension 18 is the only custom extension that BlazeSSL accepts. BlazeSSL refuses all others with an error.
+- A server calls the parse callback before it looks for a session. So the callback also runs when the client resumes a TLS 1.2 session. OpenSSL does not call it then, if the registration has `SSL_EXT_IGNORE_ON_RESUMPTION`.
+- A client does not send extension 18 for the application. Client connections of a context with such a registration fail.
+- BlazeSSL refuses `SSL_CTX_use_serverinfo`, `SSL_CTX_use_serverinfo_ex` and `SSL_CTX_use_serverinfo_file`.
+- In TLS 1.3, BlazeSSL checks the SCTs before the signature of the server's CertificateVerify. OpenSSL checks them after the server's Finished. Only the alert differs, and only if both are bad.
+- With `SSL_VERIFY_NONE`, a failed check sends a `handshake_failure` alert, and the handshake goes on, as in OpenSSL. OpenSSL also leaves an error on the queue while the handshake waits. BlazeSSL does not.
+- If an `SSL` is used again after `SSL_clear` and resumes a session, OpenSSL can check the SCTs again. BlazeSSL does not.
+- `SSL_CTX_set0_ctlog_store` with a NULL store makes each check fail. OpenSSL crashes.
+- A server reads the registrations when a connection starts. OpenSSL copies them in `SSL_new`.
+- `SSL_dup` always copies the CT callback. OpenSSL forgets it before 3.5.8, 3.6.5 and 4.0.2, and the copy then does not check.
+- An extension 18 callback that sets no alert when it fails gives `internal_error`. If the callback gives a NULL buffer with a length, the handshake fails. OpenSSL reads from the NULL pointer.
+- If the extensions of a TLS 1.2 ServerHello are longer than 65535 bytes together, BlazeSSL sends an `internal_error` alert. OpenSSL fails without an alert.
 
 ## DANE
 

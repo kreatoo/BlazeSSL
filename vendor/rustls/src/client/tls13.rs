@@ -61,6 +61,7 @@ static ALLOWED_PLAINTEXT_EXTS: &[ExtensionType] = &[
 // Only the intersection of things we offer, and those disallowed
 // in TLS1.3
 static DISALLOWED_TLS13_EXTS: &[ExtensionType] = &[
+    ExtensionType::SCT,
     ExtensionType::ECPointFormats,
     ExtensionType::SessionTicket,
     ExtensionType::RenegotiationInfo,
@@ -1413,6 +1414,22 @@ impl State<ClientConnectionData> for ExpectCertificate {
             ));
         }
 
+        // Certificate transparency: each certificate's timestamps go to the receiver, in order. A server
+        // may send them only if the ClientHello asked.
+        for entry in &cert_chain.entries {
+            if let Some(scts) = &entry.extensions.signed_certificate_timestamp {
+                match &self.config.sct_receiver {
+                    Some(receiver) => receiver.received(scts.bytes()),
+                    None => {
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::UnsupportedExtension,
+                            PeerMisbehaved::UnsolicitedSctList,
+                        ));
+                    }
+                }
+            }
+        }
+
         let end_entity_ocsp = cert_chain.end_entity_ocsp().to_vec();
         let server_cert = ServerCertDetails::new(
             cert_chain
@@ -1494,6 +1511,10 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
                 cx.common
                     .send_cert_verify_error_alert(err)
             })?;
+
+        if let Some(alert) = self.config.verifier.alert_after_verify() {
+            cx.common.send_alert_keep_handshake(alert);
+        }
 
         // 2. Verify their signature on the handshake.
         let handshake_hash = self.transcript.current_hash();

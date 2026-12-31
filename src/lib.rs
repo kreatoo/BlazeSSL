@@ -97,6 +97,8 @@ mod cert_comp;
 mod cipher_list;
 mod client_hello;
 mod client_session;
+mod ct;
+mod custom_ext;
 #[macro_use]
 mod constants;
 mod dane;
@@ -853,6 +855,14 @@ pub struct SslContext {
     quiet_shutdown: c_int,
     /// The DANE settings of the context, from `SSL_CTX_dane_enable` and its relatives.
     dane: dane::DaneCtx,
+    /// The CT validation callback and its argument, from `SSL_CTX_set_ct_validation_callback`.
+    ct_cb: ct::ValidationCb,
+    ct_arg: *mut c_void,
+    /// The logs that CT trusts, from `SSL_CTX_set0_ctlog_store` and the loading functions. Shared, so a
+    /// check in progress keeps the logs it reads.
+    ctlog: Arc<ct::CtlogStore>,
+    /// The registrations of extension 18 that the server sends. See `custom_ext.rs`.
+    custom_exts: Vec<custom_ext::Registration>,
 }
 
 impl SslContext {
@@ -917,6 +927,10 @@ impl SslContext {
             client_sigalgs: None,
             client_cert_types: None,
             status_type: -1,
+            ct_cb: None,
+            ct_arg: ptr::null_mut(),
+            ctlog: Arc::new(ct::CtlogStore::new()),
+            custom_exts: Vec::new(),
             status_cb: None,
             status_arg: ptr::null_mut(),
             msg_callback: None,
@@ -1431,6 +1445,11 @@ struct Ssl {
     quiet_shutdown: c_int,
     /// The DANE state of the connection, from `SSL_dane_enable` and its relatives.
     pub(crate) dane: dane::SslDane,
+    /// The CT validation callback and its argument. `SSL_new` copies them from the context.
+    pub(crate) ct_cb: ct::ValidationCb,
+    pub(crate) ct_arg: *mut c_void,
+    /// The SCTs of the peer, which the client's configuration also receives. See `ct.rs`.
+    ct: Arc<ct::CtState>,
     /// The `KeyUpdate` that `SSL_key_update` asked for, which is sent by the next operation.
     key_update: c_int,
     /// Whether rustls has a `KeyUpdate` that answers the peer, and has not written it.
@@ -1531,7 +1550,14 @@ impl Ssl {
             sigalgs: inner.sigalgs.clone(),
             client_sigalgs: inner.client_sigalgs.clone(),
             client_cert_types: inner.client_cert_types.clone(),
-            status_type: inner.status_type,
+            status_type: if inner.ct_cb.is_some() {
+                TLSEXT_STATUSTYPE_OCSP
+            } else {
+                inner.status_type
+            },
+            ct_cb: inner.ct_cb,
+            ct_arg: inner.ct_arg,
+            ct: Arc::default(),
             msg_callback: inner.msg_callback,
             msg_callback_arg: inner.msg_callback_arg,
             record_padding_cb: inner.record_padding_cb,
@@ -1985,6 +2011,31 @@ impl Ssl {
         self.security_level = level;
     }
 
+    /// The CT check of a client connection, from the callback and the logs as they are now. OpenSSL
+    /// reads them when it checks, not when the connection starts, so `verifier::check_ct` asks at the
+    /// check. The time is the session's, as in OpenSSL's `ssl_validate_ct`.
+    pub(crate) fn ct_policy(&self) -> Option<ct::Policy> {
+        let callback = self.ct_cb?;
+        if self.is_server() {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let seconds = self
+            .session_state
+            .current
+            .as_ref()
+            .map_or(now, |session| session.get().get_creation_time());
+        Some(ct::Policy {
+            callback,
+            arg: self.ct_arg,
+            store: self.ctx.get().ctlog.clone(),
+            time_ms: seconds.saturating_mul(1000),
+            state: self.ct.clone(),
+        })
+    }
+
     fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<verifier::Verifier> {
         let root_hint_subjects = if self.is_server() {
             entry::ca_lists::root_hint_subjects(self)
@@ -2188,6 +2239,11 @@ impl Ssl {
             .with_cert_resolver(resolver);
 
         config.alpn_protocols = mem::take(&mut self.alpn);
+        // The registrations of extension 18 send the timestamps, see `custom_ext.rs`.
+        let registrations = self.ctx.get().custom_exts.clone();
+        if !registrations.is_empty() {
+            config.sct_source = Some(Arc::new(custom_ext::Source::new(registrations)));
+        }
         // Until there is `SSL_read_early_data`, the application would never see this data, although
         // the client was told that it arrived. OpenSSL refuses it too, unless that is in use.
         config.max_early_data_size = 0;

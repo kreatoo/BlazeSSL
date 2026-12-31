@@ -711,14 +711,26 @@ fn compare_first_difference(name: &str, output_name: &str, args: &[&str]) {
         return;
     }
     let mut line = 0;
+    let mut before: Vec<&str> = Vec::new();
     let (mut e, mut a) = (expected.lines(), actual.lines());
     loop {
         match (e.next(), a.next()) {
-            (Some(x), Some(y)) if x == y => line += 1,
+            (Some(x), Some(y)) if x == y => {
+                line += 1;
+                before.push(x);
+            }
             (x, y) => {
                 eprintln!("first difference at line {}", line + 1);
+                for text in before.iter().rev().take(12).rev() {
+                    eprintln!("  before: {text}");
+                }
                 eprintln!("OpenSSL: {x:?}");
                 eprintln!("BlazeSSL: {y:?}");
+                // The lines after the difference, from both sides, for the context.
+                for (left, right) in e.by_ref().zip(a.by_ref()).take(12) {
+                    eprintln!("  after OpenSSL: {left}");
+                    eprintln!("  after BlazeSSL: {right}");
+                }
                 break;
             }
         }
@@ -765,4 +777,123 @@ fn output(program: &str, args: &[&str], library_path: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     stdout
+}
+
+/// The CT API: the callbacks, the enable functions, the log list and the registration of extension 18.
+#[test]
+#[ignore]
+fn ct_api() {
+    compare_first_difference("ct", "ct_api", &["api"]);
+}
+
+/// Certificate Transparency handshakes on TLS 1.2: the SCTs in the certificate, the OCSP response
+/// and the TLS extension, the callbacks, the server's extension 18, resumption and DANE.
+#[test]
+#[ignore]
+fn ct_tls12() {
+    compare_first_difference("ct", "ct_tls12", &["tls12"]);
+}
+
+/// The same as `ct_tls12` on TLS 1.3, where the SCTs of the server come in its Certificate message.
+#[test]
+#[ignore]
+fn ct_tls13() {
+    compare_first_difference("ct", "ct_tls13", &["tls13"]);
+}
+
+/// The server's parse callback for extension 18, which HAProxy registers.
+#[test]
+#[ignore]
+fn ct_parse() {
+    compare_first_difference("ct", "ct_parse", &["parse"]);
+}
+
+/// The registrations that BlazeSSL refuses on purpose, and OpenSSL accepts. The output differs by
+/// design, so it is checked against BlazeSSL alone. See docs/manual/compatibility.md.
+#[test]
+#[ignore]
+fn ct_refused() {
+    let program = build("ct", "ct_refused");
+    let out = output(&program, &["refused"], &library_path());
+    assert_eq!(out, "other extension type: 0\n");
+}
+
+/// The logs and the callback of a check are read when it runs: the logs are replaced between calls and in the
+/// callback, and the callback is set or removed after the first flights.
+#[test]
+#[ignore]
+fn ct_live() {
+    compare_first_difference("ct", "ct_live", &["live"]);
+}
+
+/// `SSL_dup` copies the connection's CT callback on OpenSSL 3.5 and later, and the copy is checked.
+#[test]
+#[ignore]
+fn ct_dup() {
+    compare_first_difference("ct", "ct_dup", &["dup"]);
+}
+
+/// Extension 18 of 65536 bytes, and of 65530 bytes, in the ServerHello of TLS 1.2 and the Certificate of TLS 1.3.
+#[test]
+#[ignore]
+fn ct_limits() {
+    compare_first_difference("ct", "ct_limits", &["limits"]);
+}
+
+/// An extension 18 that the ClientHello did not ask for, in a TLS 1.2 ServerHello, is refused before Finished.
+#[test]
+#[ignore]
+fn ct_unsolicited() {
+    compare_first_difference("ct", "ct_unsolicited", &["unsolicited"]);
+}
+
+/// The error queue after a CT alert under VERIFY_NONE, where the handshake goes on. OpenSSL keeps its CT
+/// error queued, and BlazeSSL's queue is empty, because `operation` pops the queue when a call waits. That is
+/// a known difference (docs/manual/compatibility.md), so BlazeSSL is checked alone against its own output.
+#[test]
+#[ignore]
+fn ct_queue() {
+    let program = build("ct", "ct_queue");
+    let out = output(&program, &["queue"], &library_path());
+    assert_eq!(
+        out,
+        "== error queue after a CT alert, VERIFY_NONE, tls 12\nclient call: -1, want read 1\nqueue error: none\nverify: 71\n\
+         == error queue after a CT alert, VERIFY_NONE, tls 13\nclient call: 1, want read 0\nqueue error: none\nverify: 71\n"
+    );
+}
+
+/// Extension 18 of 65530 bytes in a TLS 1.3 Certificate. The Certificate is over 64 KiB, which vendored rustls
+/// refuses (`CERTIFICATE_MAX_SIZE_LIMIT`, vendor/rustls/src/msgs/handshake.rs), while OpenSSL accepts it. That is
+/// a known difference (docs/manual/compatibility.md), so BlazeSSL is checked alone.
+#[test]
+#[ignore]
+fn ct_limits_tls13_edge() {
+    let program = build("ct", "ct_edge13");
+    let out = output(&program, &["edge13"], &library_path());
+    assert_eq!(
+        out,
+        "== extension edge, tls 13\nclient: failed\nclient error: none\nverify: 0\nafter scts: null\nserver ext calls: 1, frees: 1\n"
+    );
+}
+
+/// Extension 18 of 65530 bytes in a TLS 1.2 ServerHello. BlazeSSL sends `internal_error`, and OpenSSL sends no
+/// alert, a known difference (docs/manual/compatibility.md), so BlazeSSL is checked alone.
+#[test]
+#[ignore]
+fn ct_limits_tls12_edge() {
+    let program = build("ct", "ct_edge12");
+    let out = output(&program, &["edge12"], &library_path());
+    assert_eq!(
+        out,
+        "== extension edge, tls 12, alert\nclient: failed\nclient error: lib 20 reason 786695\n"
+    );
+}
+
+/// A NULL buffer with a length for extension 18. OpenSSL has no defined output, so BlazeSSL alone is run.
+#[test]
+#[ignore]
+fn ct_null_extension() {
+    let program = build("ct", "ct_null_extension");
+    let out = output(&program, &["null_extension"], &library_path());
+    assert_eq!(out, "null extension: failed\nserver ext calls: 1\n");
 }

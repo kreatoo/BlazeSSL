@@ -1487,9 +1487,22 @@ impl NotThreadSafe<Ssl> {
         if self.get().status.callbacks_done < 1 {
             let client_hello = self.get().client_hello_callback.clone();
             self.check_answer(client_hello.invoke())?;
-            let mut ssl = self.get_mut();
-            ssl.status.callbacks_done = 1;
-            ssl.raw_hello = None;
+            let (registrations, tls13, sct) = {
+                let mut ssl = self.get_mut();
+                ssl.status.callbacks_done = 1;
+                let sct = ssl.raw_hello.take().and_then(|hello| {
+                    let sct = hello
+                        .extensions()
+                        .find(|(typ, _)| u32::from(*typ) == crate::custom_ext::SCT_EXTENSION);
+                    sct.map(|(_, data)| data.to_vec())
+                });
+                let registrations = ssl.ctx.get().custom_exts.clone();
+                let tls13 = ssl.server_version() == ProtocolVersion::TLSv1_3;
+                (registrations, tls13, sct)
+            };
+            if let Some(sct) = sct {
+                self.check_answer(crate::custom_ext::parse(&registrations, tls13, &sct))?;
+            }
         }
         // the peer's transport parameters, which come before the server name in OpenSSL
         self.tell_quic()?;

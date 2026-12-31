@@ -107,6 +107,9 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
     to.chain_store = from.chain_store.clone();
     to.added_ips = from.added_ips.clone();
     to.status_type = from.status_type;
+    // OpenSSL before 3.5.8 forgot these, so a copy did not check what the original did.
+    to.ct_cb = from.ct_cb;
+    to.ct_arg = from.ct_arg;
 
     to.refused_settings.merge(&from.refused_settings);
     to.cipher_override = from

@@ -287,6 +287,10 @@ impl Error {
             rustls::Error::General(ref text) if text == "PSK is too long" => {
                 Self::ssl(INTERNAL_ERROR)
             }
+            // The CT check put its reasons on the queue already, as OpenSSL's `ssl_validate_ct` does.
+            rustls::Error::General(ref text) if text == crate::verifier::CT_FAILED => {
+                Self::queued()
+            }
             _ => Self {
                 lib: Lib::Ssl,
                 reason: Reason::Ssl(reason_for(&err)),

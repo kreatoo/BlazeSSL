@@ -219,6 +219,11 @@ impl ServerCertVerifier for CurrentVerifier {
         Self::get()?.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
+    fn alert_after_verify(&self) -> Option<rustls::AlertDescription> {
+        let verifier = Self::get().ok()?;
+        ServerCertVerifier::alert_after_verify(&*verifier)
+    }
+
     fn verify_tls12_signature(
         &self,
         message: &[u8],
@@ -463,6 +468,16 @@ fn offerable(
 pub(crate) fn client_config(
     ssl: &mut Ssl,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>, Vec<SignatureScheme>), Error> {
+    // A client's ClientHello would carry a registration of extension 18 that BlazeSSL does not send.
+    if ssl
+        .ctx
+        .get()
+        .custom_exts
+        .iter()
+        .any(|reg| reg.both && reg.context & crate::custom_ext::SSL_EXT_CLIENT_HELLO != 0)
+    {
+        return Err(Error::not_supported("client side of extension 18"));
+    }
     // A new handshake starts with no names from the peer.
     let old_peer_ca_names = ssl.peer_ca_names.take();
     drop(old_peer_ca_names);
@@ -519,6 +534,10 @@ pub(crate) fn client_config(
         ssl.max_cert_list,
     );
     config.alpn_protocols.clone_from(&ssl.alpn);
+    // With a CT callback the ClientHello asks for the timestamps, and this connection receives them.
+    if ssl.ct_cb.is_some() {
+        config.sct_receiver = Some(ssl.ct.clone());
+    }
     if let Some(log) = ssl.key_log() {
         config.key_log = log;
     }
@@ -723,7 +742,7 @@ impl Ssl {
                 .peer_certificates()
                 .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
                 .unwrap_or_default(),
-            verify_result: self.verify_state.result(),
+            verify_result: self.verify_state.session_result(),
             max_fragment: conn.max_fragment_length().unwrap_or(0),
         };
         self.session_state.completed |= completed;

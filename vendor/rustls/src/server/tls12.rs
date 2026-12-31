@@ -430,6 +430,30 @@ mod client_hello {
         let mut ep = hs::ExtensionProcessing::new(extra_exts);
         ep.process_common(config, cx, ocsp_response, hello, resumedata)?;
         ep.process_tls12(config, hello, using_ems);
+        // Certificate transparency. The timestamps go in a ServerHello only if the client asked for them.
+        if let (Some(source), true) = (
+            &config.sct_source,
+            hello.signed_certificate_timestamp_request.is_some(),
+        ) {
+            match source.tls12_server_hello(resumedata.is_some()) {
+                Ok(sct) => ep.extensions.signed_certificate_timestamp = sct.map(Payload::new),
+                Err(alert) => {
+                    return Err(cx.common.send_fatal_alert(
+                        alert,
+                        Error::General("custom extension callback failed".to_owned()),
+                    ));
+                }
+            }
+        }
+        // The extensions share one 16-bit length. Past it the codec would wrap, so the handshake fails.
+        let mut encoded = Vec::new();
+        Codec::encode(&*ep.extensions, &mut encoded);
+        if encoded.len() - 2 > usize::from(u16::MAX) {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::InternalError,
+                Error::General("ServerHello extensions are longer than 65535 bytes".to_owned()),
+            ));
+        }
         // A PSK session is not stored, so no ticket is issued for it, and none is acknowledged. The
         // application may also refuse a ticket, see `ServerResumption::not_resumable`.
         if suite.is_psk() || refuse_ticket {

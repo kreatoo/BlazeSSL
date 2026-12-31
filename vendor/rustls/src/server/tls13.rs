@@ -477,11 +477,31 @@ mod client_hello {
                 };
                 let client_auth = emit_certificate_req_tls13(&mut flight, &self.config)?;
 
+                // Certificate transparency: a timestamp is sent with a certificate, which the precompressed
+                // message does not have, so that message is not used when there is one.
+                let mut scts: Vec<Option<Vec<u8>>> = Vec::new();
+                if let (Some(source), true) = (
+                    &self.config.sct_source,
+                    client_hello.signed_certificate_timestamp_request.is_some(),
+                ) {
+                    for (index, cert) in server_key.get_cert().iter().enumerate() {
+                        match source.tls13_certificate(cert, index) {
+                            Ok(sct) => scts.push(sct),
+                            Err(alert) => {
+                                return Err(cx.common.send_fatal_alert(
+                                    alert,
+                                    Error::General("custom extension callback failed".to_owned()),
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 // A server never compresses on its own: only what the application compressed is sent.
                 match precompressed_for(
                     &cert_offer,
                     &self.config.cert_compressors,
-                    server_key.get_precompressed(),
+                    if scts.iter().any(Option::is_some) { &[] } else { server_key.get_precompressed() },
                     server_key.get_cert(),
                     ocsp_response,
                 ) {
@@ -494,7 +514,14 @@ mod client_hello {
                             ));
                         }
                     }
-                    None => emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response),
+                    None => {
+                        if !emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response, &scts) {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::InternalError,
+                                Error::General("certificate extensions are longer than 65535 bytes".to_owned()),
+                            ));
+                        }
+                    }
                 }
                 emit_certificate_verify_tls13(
                     &mut flight,
@@ -854,17 +881,26 @@ mod client_hello {
         Ok(true)
     }
 
+    /// Returns false when an entry's extensions are too long for their 16-bit length.
     fn emit_certificate_tls13(
         flight: &mut HandshakeFlightTls13<'_>,
         cert_chain: &[CertificateDer<'static>],
         ocsp_response: Option<&[u8]>,
-    ) {
-        let cert = HandshakeMessagePayload(HandshakePayload::CertificateTls13(
-            CertificatePayloadTls13::new(cert_chain.iter(), ocsp_response),
-        ));
+        scts: &[Option<Vec<u8>>],
+    ) -> bool {
+        let payload = CertificatePayloadTls13::new_with_sct(cert_chain.iter(), ocsp_response, scts);
+        for entry in &payload.entries {
+            let mut encoded = Vec::new();
+            Codec::encode(&entry.extensions, &mut encoded);
+            if encoded.len() - 2 > usize::from(u16::MAX) {
+                return false;
+            }
+        }
+        let cert = HandshakeMessagePayload(HandshakePayload::CertificateTls13(payload));
 
         trace!("sending certificate {cert:?}");
         flight.add(cert);
+        true
     }
 
     /// The precomputed message to send for `cert_chain`: the first algorithm that the client

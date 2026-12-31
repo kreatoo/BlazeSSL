@@ -782,6 +782,13 @@ impl CommonState {
         )
     }
 
+    /// Sends a fatal alert, and lets the handshake go on, as OpenSSL does for a failed certificate
+    /// transparency check without `SSL_VERIFY_PEER`.
+    pub(crate) fn send_alert_keep_handshake(&mut self, desc: AlertDescription) {
+        let m = Message::build_alert(AlertLevel::Fatal, desc);
+        self.send_msg(m, self.record_layer.is_encrypting());
+    }
+
     pub(crate) fn send_fatal_alert(
         &mut self,
         desc: AlertDescription,
