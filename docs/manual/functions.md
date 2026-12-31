@@ -99,10 +99,10 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_config`](https://docs.openssl.org/master/man3/SSL_CTX_config/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_ctrl`](https://docs.openssl.org/master/man3/SSL_CTX_ctrl/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
-| [`SSL_CTX_dane_clear_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_dane_mtype_set`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_dane_set_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_dane_clear_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_CTX_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_CTX_dane_mtype_set`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_CTX_dane_set_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_ech_set1_outer_alpn_protos`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_CTX_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
@@ -344,10 +344,10 @@ OpenSSL manual page for the function, where there is one.
 | `SSL_copy_session_id` | 3, 4 |  |  |  | ✅ |
 | [`SSL_ct_is_enabled`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_ctrl`](https://docs.openssl.org/master/man3/SSL_CTX_ctrl/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
-| [`SSL_dane_clear_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_dane_set_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_dane_tlsa_add`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_dane_clear_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_dane_set_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_dane_tlsa_add`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_do_handshake`](https://docs.openssl.org/master/man3/SSL_do_handshake/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_dup`](https://docs.openssl.org/master/man3/SSL_new/) | 3, 4 |  |  |  | ✅ |
 | `SSL_dup_CA_list` | 3, 4 |  |  | ✅ | ✅ |
@@ -370,9 +370,9 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_get0_alpn_selected`](https://docs.openssl.org/master/man3/SSL_CTX_set_alpn_select_cb/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_get0_client_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_get0_connection`](https://docs.openssl.org/master/man3/SSL_get0_connection/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| `SSL_get0_dane` | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_get0_dane_authority`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_get0_dane_tlsa`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| `SSL_get0_dane` | 3, 4 |  |  |  | ✅ |
+| [`SSL_get0_dane_authority`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
+| [`SSL_get0_dane_tlsa`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_domain`](https://docs.openssl.org/master/man3/SSL_new_domain/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_get0_group_name`](https://docs.openssl.org/master/man3/SSL_get0_group_name/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get0_listener`](https://docs.openssl.org/master/man3/SSL_new_listener/) | 3, 4 |  |  |  | ⚠️ [^stub] |

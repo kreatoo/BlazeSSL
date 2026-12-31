@@ -116,7 +116,7 @@ pub fn lib_and_reason(code: c_ulong) -> (c_int, c_int) {
 /// This one is not specific to TLS, see `Reason`.
 pub const INTERNAL_ERROR: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON | 259;
 
-const ERR_RFLAG_COMMON: i32 = 0x2i32 << ERR_RFLAGS_OFFSET;
+pub(crate) const ERR_RFLAG_COMMON: i32 = 0x2i32 << ERR_RFLAGS_OFFSET;
 
 /// `ERR_STRING_DATA`
 #[cfg(not(miri))]

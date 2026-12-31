@@ -36,13 +36,13 @@ Phases 0, 1 and 2 are done. Each row below is the output of `ci/test.sh` on x86-
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 109 of 109 | 79 of 79 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 112 of 112 | 89 of 89 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 112 of 112 | 89 of 89 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 112 of 112 | 89 of 89 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 112 of 112 | 89 of 89 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04. It passed 11 of 20 on Debian 13.
-The 58 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
+The 68 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -71,6 +71,7 @@ Phase 2:
 - [x] The security callback and security levels 0 to 4. At level 5, no connection is possible.
 - [x] The message callback and `SSL_trace`.
 - [x] `SSL_get_finished` and `SSL_get_peer_finished`, and the maximum fragment length.
+- [x] DANE.
 - [x] Session callbacks: sessions that may not be resumed, session IDs, and application data in tickets.
 
 ## Filling the gaps in rustls

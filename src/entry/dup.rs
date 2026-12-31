@@ -86,6 +86,13 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
     to.ca_names = ca_names;
     to.client_ca_names = client_ca_names;
 
+    // As `ssl_dane_dup`: the TLSA records are copied, and a record that fails stops the copy.
+    let owner = to.ctx.clone();
+    let dctx = owner.get().dane.ptr();
+    if !to.dane.copy_from(&from.dane, owner, dctx) {
+        return false;
+    }
+
     to.auth_keys = from.auth_keys.clone();
     to.cert_callback = from.cert_callback.clone();
     to.cert_flags = from.cert_flags;

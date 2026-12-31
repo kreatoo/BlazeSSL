@@ -98,6 +98,7 @@ mod client_hello;
 mod client_session;
 #[macro_use]
 mod constants;
+mod dane;
 mod engine;
 #[allow(
     // relax naming convention lints for openssl API
@@ -847,6 +848,8 @@ pub struct SslContext {
     password: files::Password,
     keylog_callback: entry::SSL_CTX_keylog_cb_func,
     quiet_shutdown: c_int,
+    /// The DANE settings of the context, from `SSL_CTX_dane_enable` and its relatives.
+    dane: dane::DaneCtx,
 }
 
 impl SslContext {
@@ -921,6 +924,7 @@ impl SslContext {
             password: files::Password::default(),
             keylog_callback: None,
             quiet_shutdown: 0,
+            dane: dane::DaneCtx::new(),
         }
     }
 
@@ -1246,7 +1250,7 @@ pub fn iter_alpn(mut slice: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
 ///
 /// Dropping the last one tells the application, whose callbacks may still use the object. So that
 /// has to happen while there is a reference.
-struct ContextRef(Arc<Shared<SslContext>>);
+pub(crate) struct ContextRef(Arc<Shared<SslContext>>);
 
 impl Clone for ContextRef {
     fn clone(&self) -> Self {
@@ -1419,6 +1423,8 @@ struct Ssl {
     quic: Option<quic::Quic>,
     password: files::Password,
     quiet_shutdown: c_int,
+    /// The DANE state of the connection, from `SSL_dane_enable` and its relatives.
+    pub(crate) dane: dane::SslDane,
     /// The `KeyUpdate` that `SSL_key_update` asked for, which is sent by the next operation.
     key_update: c_int,
     /// Whether rustls has a `KeyUpdate` that answers the peer, and has not written it.
@@ -1544,6 +1550,7 @@ impl Ssl {
             quic: None,
             password: inner.password,
             quiet_shutdown: inner.quiet_shutdown,
+            dane: dane::SslDane::new(inner.dane.flags()),
             key_update: connection::SSL_KEY_UPDATE_NONE,
             peer_key_update: false,
             randoms: connection::Randoms::default(),
@@ -1991,6 +1998,7 @@ impl Ssl {
             param: self.verify_param.pointer(),
             security_level: self.security_level,
             callback: self.verify_callback,
+            dane: self.dane.ptr(),
             chain_callback: ctx.chain_callback,
             sigalgs: self.sigalgs.clone(),
             client_sigalgs: self.client_sigalgs.clone(),

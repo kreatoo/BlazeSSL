@@ -398,6 +398,7 @@ fn expected_names(ssl: &Ssl, sni: Option<String>) -> Names {
         sni,
         // libcrypto only shows the first address, see below
         expected: ssl.added_ips.clone(),
+        dane: ssl.dane.fingerprint(),
         ..Names::default()
     };
     unsafe {

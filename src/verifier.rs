@@ -127,6 +127,9 @@ pub struct VerifyPolicy {
     /// Called for each certificate, and may overrule the result.
     pub callback: SSL_verify_cb,
 
+    /// The DANE state of `ssl`, which libcrypto uses when it has TLSA records. It outlives this.
+    pub dane: *mut crate::dane::SslDaneSt,
+
     /// Replaces the whole check.
     pub chain_callback: ChainCallback,
 
@@ -268,6 +271,13 @@ impl Verifier {
 
             if X509_STORE_CTX_set_ex_data(ctx.0, ssl_ex_data_index(), policy.ssl.cast()) != 1 {
                 return Err(internal());
+            }
+
+            // As `ssl_verify_internal` does: with TLSA records, libcrypto matches the chain against
+            // them, before the application's callbacks see the result.
+            if crate::dane::enabled(policy.dane) {
+                crate::dane::reset_for_verify(policy.dane);
+                crate::dane::attach(ctx.0, policy.dane);
             }
 
             let purpose = match policy.peer_is_client {

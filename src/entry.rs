@@ -1785,6 +1785,7 @@ pub mod ciphers;
 mod client_hello;
 mod config_file;
 mod ctrl;
+mod dane;
 mod dup;
 mod export;
 mod extensions;

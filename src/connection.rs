@@ -1109,8 +1109,10 @@ impl NotThreadSafe<Ssl> {
             storage.remove(session);
         }
 
-        let old = {
+        let (old, old_mcert) = {
             let mut ssl = self.get_mut();
+            // `SSL_clear` forgets the DANE result. The matched certificate is freed after the borrow.
+            let old_mcert = ssl.dane.clear_result();
             ssl.status = Status {
                 role_chosen: ssl.status.role_chosen,
                 ..Status::default()
@@ -1121,9 +1123,11 @@ impl NotThreadSafe<Ssl> {
             ssl.peer_key_update = false;
             ssl.forget_peer();
             ssl.session_state.reset(unclosed.is_some());
-            mem::replace(&mut ssl.conn, ConnState::Nothing)
+            (mem::replace(&mut ssl.conn, ConnState::Nothing), old_mcert)
         };
         drop(old);
+        // SAFETY: the matched certificate was up-referenced by libcrypto for this SSL, and is ours.
+        unsafe { openssl_sys::X509_free(old_mcert) };
         // this may call the application
         let pointer = self.get().pointer;
         client_session::deliver(pointer);

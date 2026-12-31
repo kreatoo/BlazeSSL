@@ -61,6 +61,9 @@ pub struct Names {
     pub email: Option<Vec<u8>>,
     /// From `SSL_set_hostflags`.
     pub host_flags: u32,
+    /// The TLSA records of DANE, as `SslDane::fingerprint` gives them. Empty when DANE is off, so
+    /// that a session made with other records, or without DANE, is not offered.
+    pub dane: Vec<u8>,
 }
 
 /// The fields of an `SSL_SESSION` that the server's cache does not use.

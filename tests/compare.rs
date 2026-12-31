@@ -415,6 +415,129 @@ fn extended_master_secret_is_not_claimed() {
     );
 }
 
+/// The DANE settings: the printed state, the TLSA records and the error reasons.
+#[test]
+#[ignore]
+fn dane_settings() {
+    compare_args("dane", "dane_settings", &["settings"]);
+}
+
+/// DANE handshakes on TLS 1.2, with the resumption and dup/clear cases that follow them.
+#[test]
+#[ignore]
+fn dane_handshake_tls12() {
+    compare_args("dane", "dane_handshake_tls12", &["handshake12"]);
+}
+
+/// DANE handshakes on TLS 1.3, with the resumption and dup/clear cases that follow them.
+#[test]
+#[ignore]
+fn dane_handshake_tls13() {
+    compare_args("dane", "dane_handshake_tls13", &["handshake13"]);
+}
+
+/// The layout of the DANE structs, as libcrypto reads them on 64-bit systems. The Rust constants
+/// in `src/dane.rs` must agree with this text.
+#[test]
+#[ignore]
+fn dane_layout() {
+    let program = build("dane", "dane_layout");
+    let out = output(&program, &["layout"], &library_path());
+    assert_eq!(
+        out,
+        "record size 32 usage 0 selector 1 mtype 2 data 8 dlen 16 spki 24\n\
+         ctx size 32 mdevp 0 mdord 8 mdmax 16 flags 24\n\
+         ssl size 64 dctx 0 trecs 8 certs 16 mtlsa 24 mcert 32 umask 40 mdpth 44 pdpth 48 flags 56\n"
+    );
+}
+
+/// OpenSSL's trusted-EE test of danetest.c, with a bare DANE-TA public key.
+#[test]
+#[ignore]
+fn dane_trusted_ee() {
+    compare_args(
+        "dane_tlsa",
+        "dane_tlsa_trusted",
+        &[
+            "example.com",
+            "tests/danetest.pem",
+            "tests/danetest.in",
+            "trusted",
+        ],
+    );
+}
+
+/// The data-driven test of OpenSSL's danetest.c, with its own data and the same checks.
+#[test]
+#[ignore]
+fn dane_tlsa() {
+    compare_args(
+        "dane_tlsa",
+        "dane_tlsa",
+        &["example.com", "tests/danetest.pem", "tests/danetest.in"],
+    );
+}
+
+/// Sessions across DANE settings. OpenSSL resumes these, and BlazeSSL does not, so the output is
+/// checked against BlazeSSL alone: no session is resumed when the TLSA records differ or DANE is
+/// on for one side only.
+#[test]
+#[ignore]
+fn dane_session_names() {
+    let program = build("dane", "dane_differences");
+    let out = output(&program, &["differences"], &library_path());
+    assert_eq!(out.matches("connected 1").count(), 6, "{out}");
+    assert_eq!(out.matches("reused 0").count(), 6, "{out}");
+    assert!(!out.contains("reused 1"), "{out}");
+}
+
+/// The NULL arguments of the DANE functions. OpenSSL 3.0.22 crashes on a NULL `SSL` in
+/// `SSL_dane_tlsa_add` (ssl/ssl_lib.c:1139), so these are checked against BlazeSSL alone.
+#[test]
+#[ignore]
+fn dane_nulls() {
+    let program = build("dane", "dane_nulls");
+    let out = output(&program, &["nulls"], &library_path());
+    assert_eq!(
+        out,
+        "null dane enable: 0\nnull get0: null\nnull authority: -1\nnull tlsa get0: -1\n\
+         null flags: 0\nnull clear flags: 0\nnull tlsa add: 0\n"
+    );
+}
+
+/// The SNI text for the names that rustls cannot hold. OpenSSL keeps the text as it was given
+/// (ssl/s3_lib.c, SSL_CTRL_SET_TLSEXT_HOSTNAME). BlazeSSL keeps a rustls server name, so a trailing
+/// dot is removed and a wildcard is refused. Checked against BlazeSSL alone.
+#[test]
+#[ignore]
+fn dane_names_rustls() {
+    let program = build("dane", "dane_names_rustls");
+    let out = output(&program, &["names_rustls"], &library_path());
+    assert_eq!(out, "sni: example.com\nsni: (none)\n");
+}
+
+/// Resumption with DANE on, which must resume: the same records resume, and a connection without
+/// DANE resumes the same session, so a harness that never resumes fails here.
+#[test]
+#[ignore]
+fn dane_resumption() {
+    let program = build("dane", "dane_resumption");
+    for mode in ["handshake12", "handshake13"] {
+        let out = output(&program, &[mode], &library_path());
+        let version = if mode == "handshake12" { "1.2" } else { "1.3" };
+        assert!(
+            out.contains("control without DANE: connected 1, reused 1"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "resume same records, TLS {version}: connected 1, reused 1, verify 0"
+            )),
+            "{out}"
+        );
+    }
+}
+
 /// Build `tests/{name}.c` as `output_name`, and return its path.
 fn build(name: &str, output_name: &str) -> String {
     let program = format!("{}/{output_name}", env!("CARGO_TARGET_TMPDIR"));
@@ -427,9 +550,14 @@ fn build(name: &str, output_name: &str) -> String {
         .args(["-Werror", "-Wall", "-Wextra", "-g", "-pthread", "-o"])
         .args([&program, &format!("tests/{name}.c")])
         .args(flags.split_whitespace())
-        .status()
+        .output()
         .unwrap();
-    assert!(built.success());
+    // The compiler's messages go with the failure, so that they are in the log.
+    assert!(
+        built.status.success(),
+        "cc failed for tests/{name}.c:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     program
 }
 

@@ -16,10 +16,7 @@
 # Failure values
 DTLSv1_listen -1  # doc/man3/DTLSv1_listen.pod: 0 is non-fatal retry, <0 fatal error; ssl/d1_lib.c returns -1 on failure
 SSL_CTX_set_tlsext_use_srtp 1  # doc/man3/SSL_CTX_set_tlsext_use_srtp.pod: returns 0 on success or 1 on error
-SSL_dane_tlsa_add -1  # doc/man3/SSL_CTX_dane_enable.pod: 0 means this TLSA record is unusable, which callers may skip; negative is a library failure
 SSL_ech_get1_status -103 out=2p,3p  # include/openssl/ech.h: SSL_ECH_STATUS_NOT_CONFIGURED; 0 would report a failed ECH attempt
-SSL_get0_dane_authority -1 out=2p,3p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
-SSL_get0_dane_tlsa -1 out=5p,6p  # doc/man3/SSL_CTX_dane_enable.pod: negative when DANE failed or not enabled; ssl/ssl_lib.c returns -1
 SSL_get_blocking_mode -1  # doc/man3/SSL_set_blocking_mode.pod: returns -1 on unsupported SSL object; ssl/ssl_lib.c returns -1 for non-QUIC
 SSL_get_handshake_rtt -1 out=2p  # doc/man3/SSL_get_handshake_rtt.pod: 0 means not available yet, -1 on error; ssl/ssl_lib.c returns -1, the honest failure
 SSL_get_stream_id -1  # doc/man3/SSL_get_stream_id.pod: UINT64_MAX (all bits set) for non-QUIC; valid stream IDs are below 2**62

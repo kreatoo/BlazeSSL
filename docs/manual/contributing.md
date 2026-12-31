@@ -31,6 +31,14 @@ This example shows the steps with `SSL_certs_clear`. The function is in `src/ent
 8. Run the formatters and clippy, as in the next section.
 9. Commit the change.
 
+## DANE
+
+The DANE state is in `src/dane.rs`. It uses the layout of OpenSSL's `include/internal/dane.h`, which is not public. Three places depend on it:
+
+- The `const` asserts at the top of `src/dane.rs`. They check the size and the offsets. A change fails the build.
+- `KNOWN_LIBCRYPTO_VERSIONS` in `src/dane.rs`. It is the range of libcrypto releases whose layout was checked: 3.0 to 4.1. Change it only after you check the headers of a new release. The functions that turn DANE on refuse any other release.
+- `tests/dane.c` prints the offsets of its own copy of the structs, and `dane_tlsa` runs OpenSSL's data. A layout change in OpenSSL shows there.
+
 ## Kinds of test
 
 - Unit tests. Each module has a `mod tests`. `make test` runs them.

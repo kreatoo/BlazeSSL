@@ -197,3 +197,16 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 - `SSL_check_chain` is not supported. OpenSSL's answer depends on the state of the handshake, the peer's algorithms and curves, and the purpose of each certificate. BlazeSSL cannot give that answer yet.
 - BlazeSSL does not implement the FFDHE, SM2, X448 and secp521r1 groups. OpenSSL's default list has them, and BlazeSSL does not ask the callback about them.
 - The callback is asked about each group once. OpenSSL asks about some groups more than once.
+
+## DANE
+
+- BlazeSSL checks the chain as OpenSSL does. libcrypto matches the TLSA records, through `X509_STORE_CTX_set0_dane`. BlazeSSL keeps the records in the structs of OpenSSL's `include/internal/dane.h`. `SSL_CTX_dane_enable` and `SSL_dane_enable` refuse any libcrypto outside OpenSSL 3.0 to 4.1, with an "unsupported" error. The range is one constant, in `src/dane.rs`.
+- libcrypto has a bug in its DANE check, CVE-2026-84786. A program with DANE can crash when a server's certificate is also in the trust store. OpenSSL crashes in the same place. The fix is in OpenSSL 3.5.10, 4.0.4 and 4.1.1.
+- A session is offered only for the same TLSA records. A session made without DANE, or with other records, is not offered to a connection with DANE, and a DANE session is not offered to a connection without DANE. OpenSSL offers these sessions. A resumed connection has no DANE result. `SSL_get0_dane_authority` and `SSL_get0_dane_tlsa` give -1 on it, as in OpenSSL, and the peer is not checked again. In the same way, OpenSSL does not check a resumed connection against the records.
+- `SSL_dane_enable` with a NULL name gives 1, and it sets no SNI name. With an empty name, or a name longer than 255 bytes, it gives -1.
+- The SNI text of a name that rustls cannot hold is not the one OpenSSL keeps. OpenSSL keeps the text as it was given (`ssl/s3_lib.c`, the `SSL_CTRL_SET_TLSEXT_HOSTNAME` case). rustls removes a trailing dot, and refuses a wildcard such as `*.example.com`. So `SSL_get_servername` gives `example.com` for `example.com.`, and nothing for `*.example.com`. OpenSSL 3.0 gives `*.example.com` and accepts the name. OpenSSL 4.0 refuses the name in `SSL_dane_enable`.
+- `SSL_dane_tlsa_add`, `SSL_dane_enable`, `SSL_get0_dane` and the other DANE functions accept a NULL `SSL` and give 0, -1 or NULL, as OpenSSL 3.5 and later do. OpenSSL 3.0.22 dereferences a NULL `SSL` in `SSL_dane_tlsa_add` (`ssl/ssl_lib.c:1139`).
+- `SSL_CTX_dane_mtype_set` with the full certificate (type 0) and no digest, on a context without DANE, works in BlazeSSL. OpenSSL writes through a NULL pointer there (`ssl/ssl_lib.c`, `dane_mtype_set`).
+- `SSL_set_SSL_CTX` keeps the DANE settings of the old context, while the connection has records. BlazeSSL keeps that context alive, so the settings stay valid. OpenSSL releases the old context, and its DANE pointer can then dangle.
+- A failed `SSL_dane_enable` may leave the SNI name set, as in OpenSSL.
+- The records, the certificates and the matched certificate are freed once, by `SSL_free`. `SSL_clear` frees the matched certificate, and keeps the records.

@@ -18,6 +18,18 @@ pub extern "C" fn BIO_write(_bio: *mut c_void, _data: *const c_void, len: c_int)
     len
 }
 
+/// For null only, as Miri has no function here that allocates.
+#[no_mangle]
+pub extern "C" fn CRYPTO_free(ptr: *mut c_void, _file: *const c_char, _line: c_int) {
+    assert!(ptr.is_null());
+}
+
+/// For null only, as above.
+#[no_mangle]
+pub extern "C" fn X509_free(cert: *mut c_void) {
+    assert!(cert.is_null());
+}
+
 pub struct X509_STORE(());
 
 #[no_mangle]
