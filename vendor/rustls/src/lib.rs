@@ -427,6 +427,7 @@ mod sync {
 
 #[macro_use]
 mod msgs;
+mod cert_type;
 mod common_state;
 mod msg_trace;
 pub mod compress;

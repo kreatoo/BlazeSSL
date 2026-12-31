@@ -128,9 +128,11 @@ mod key_log;
 mod miri;
 mod msg_callback;
 mod not_thread_safe;
+mod peer_sigalg;
 mod psk;
 mod quic;
 mod resumption;
+mod rpk;
 mod session;
 mod sign;
 mod ticket;
@@ -841,6 +843,7 @@ pub struct SslContext {
     sigalgs: Option<Vec<SignatureScheme>>,
     client_sigalgs: Option<Vec<SignatureScheme>>,
     client_cert_types: Option<Vec<u8>>,
+    server_cert_types: Option<Vec<u8>>,
     status_type: c_int,
     status_cb: ctrl_support::StatusCb,
     status_arg: *mut c_void,
@@ -926,6 +929,7 @@ impl SslContext {
             sigalgs: None,
             client_sigalgs: None,
             client_cert_types: None,
+            server_cert_types: None,
             status_type: -1,
             ct_cb: None,
             ct_arg: ptr::null_mut(),
@@ -1412,6 +1416,7 @@ struct Ssl {
     sigalgs: Option<Vec<SignatureScheme>>,
     client_sigalgs: Option<Vec<SignatureScheme>>,
     client_cert_types: Option<Vec<u8>>,
+    server_cert_types: Option<Vec<u8>>,
     status_type: c_int,
     msg_callback: entry::SSL_CTX_msg_cb_func,
     msg_callback_arg: *mut c_void,
@@ -1554,6 +1559,7 @@ impl Ssl {
             sigalgs: inner.sigalgs.clone(),
             client_sigalgs: inner.client_sigalgs.clone(),
             client_cert_types: inner.client_cert_types.clone(),
+            server_cert_types: inner.server_cert_types.clone(),
             status_type: if inner.ct_cb.is_some() {
                 TLSEXT_STATUSTYPE_OCSP
             } else {
@@ -1637,6 +1643,7 @@ impl Ssl {
             self.sigalgs.clone_from(&ctx.sigalgs);
             self.client_sigalgs.clone_from(&ctx.client_sigalgs);
             self.client_cert_types.clone_from(&ctx.client_cert_types);
+            self.server_cert_types.clone_from(&ctx.server_cert_types);
             self.cert_flags = ctx.cert_flags;
             self.verify_store.clone_from(&ctx.verify_store);
             self.chain_store.clone_from(&ctx.chain_store);
@@ -2071,6 +2078,12 @@ impl Ssl {
             refused_offers: self.signing_refused_schemes(),
             max_cert_list: self.max_cert_list,
             root_hint_subjects,
+            strict: self.cert_flags & conf::CERT_FLAG_TLS_STRICT != 0,
+            accepted_cert_types: if self.is_server() {
+                self.client_cert_types.clone()
+            } else {
+                self.server_cert_types.clone()
+            },
             status: (!self.is_server() && self.status_type == TLSEXT_STATUSTYPE_OCSP).then_some(
                 ctrl_support::StatusCallback {
                     cb: ctx.status_cb,
@@ -2141,7 +2154,11 @@ impl Ssl {
 
         let (config, server_name, schemes) = client_session::client_config(self)?;
         let params = self.quic.as_mut().map(quic::Quic::send_params);
-        let mut transport = client_session::offering(schemes, || match params {
+        let types = client_session::CertTypeLists {
+            server: self.server_cert_types.as_deref().map(rpk::to_rustls),
+            client: self.client_cert_types.as_deref().map(rpk::to_rustls),
+        };
+        let mut transport = client_session::offering(schemes, types, || match params {
             None => {
                 ClientConnection::new(config, server_name).map(|conn| Connection::from(conn).into())
             }
@@ -2201,6 +2218,7 @@ impl Ssl {
             self.local_sig.clone(),
         );
         policy.version = Some(self.server_version());
+        policy.send_types = self.server_cert_types.clone();
         policy.refused = self.signing_refused_schemes();
         policy.failure = self.chain_failure.clone();
         if policy.prefer_server {
@@ -2274,8 +2292,10 @@ impl Ssl {
                 has_servername_callback: self.ctx.get().servername_callback.cb.is_some(),
             });
 
+        // With raw public keys, nothing is resumed. A session would carry a key of other settings.
+        let raw_keys = self.raw_keys_configured();
         // The security callback decides about tickets. The default refuses them from level 3.
-        if self.raw_options & SSL_OP_NO_TICKET == 0 && !self.ticket_refused() {
+        if self.raw_options & SSL_OP_NO_TICKET == 0 && !self.ticket_refused() && !raw_keys {
             // As in OpenSSL, the keys and the timeout are not changed by `SSL_set_SSL_CTX`.
             let ctx = self.session_ctx.get();
             if ctx.tickets {
@@ -2289,7 +2309,10 @@ impl Ssl {
 
         config.send_tls13_tickets = self.num_tickets;
         config.ignore_client_order = self.raw_options & SSL_OP_CIPHER_SERVER_PREFERENCE != 0;
-        config.session_storage = cache.clone();
+        config.session_storage = match raw_keys {
+            true => Arc::new(rustls::server::NoServerSessionStorage {}),
+            false => cache.clone(),
+        };
         // As in OpenSSL, the callback of the `SSL` is used if it has one, else that of the `SSL_CTX`.
         let generate = self
             .generate_session_id_cb
@@ -2489,6 +2512,32 @@ impl Ssl {
             self.init_peer_cert();
         }
         self.peer_cert_chain.as_ref()
+    }
+
+    /// The RFC 7250 type of a certificate that was negotiated, for `SSL_get_negotiated_*_cert_type`:
+    /// the server's when `server` is true. X.509 while the connection is busy, and before it is made.
+    fn negotiated_cert_type(&self, server: bool) -> u8 {
+        if let ConnState::Busy = self.conn {
+            return rpk::X509_TYPE;
+        }
+        let Some(common) = self.conn() else {
+            return rpk::X509_TYPE;
+        };
+        let cert_type = match server {
+            true => common.negotiated_server_certificate_type(),
+            false => common.negotiated_client_certificate_type(),
+        };
+        match cert_type {
+            rustls::server::CertificateType::RawPublicKey => rpk::RPK_TYPE,
+            _ => rpk::X509_TYPE,
+        }
+    }
+
+    /// Whether RFC 7250 raw public keys are configured, in either direction. Resumption is off for
+    /// such connections, so that a session never carries a key of other settings.
+    pub(crate) fn raw_keys_configured(&self) -> bool {
+        rpk::includes_rpk(self.client_cert_types.as_deref())
+            || rpk::includes_rpk(self.server_cert_types.as_deref())
     }
 
     fn get_negotiated_cipher_suite_id(&self) -> Option<CipherSuite> {

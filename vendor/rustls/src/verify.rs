@@ -145,6 +145,24 @@ pub trait ServerCertVerifier: Debug + Send + Sync {
     /// This should be in priority order, with the most preferred first.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme>;
 
+    /// The certificate types that this verifier accepts for the server's certificate, most preferred
+    /// first, as the `server_certificate_type` extension lists them. `None` means that
+    /// [`ServerCertVerifier::requires_raw_public_keys`] decides, as before.
+    fn server_certificate_types(&self) -> Option<Vec<crate::enums::CertificateType>> {
+        None
+    }
+
+    /// Checks a raw public key from the server, which is its `SubjectPublicKeyInfo`. The default
+    /// checks it as [`ServerCertVerifier::verify_server_cert`] checks a certificate.
+    fn verify_server_raw_key(
+        &self,
+        spki: &CertificateDer<'_>,
+        server_name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.verify_server_cert(spki, &[], server_name, &[], now)
+    }
+
     /// Returns whether this verifier requires raw public keys as defined
     /// in [RFC 7250](https://tools.ietf.org/html/rfc7250).
     fn requires_raw_public_keys(&self) -> bool {
@@ -273,6 +291,22 @@ pub trait ClientCertVerifier: Debug + Send + Sync {
     ///
     /// This should be in priority order, with the most preferred first.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme>;
+
+    /// The certificate types that this verifier accepts for the client's certificate, most preferred
+    /// first. `None` means that [`ClientCertVerifier::requires_raw_public_keys`] decides, as before.
+    fn client_certificate_types(&self) -> Option<Vec<crate::enums::CertificateType>> {
+        None
+    }
+
+    /// Checks a raw public key from the client, which is its `SubjectPublicKeyInfo`. The default
+    /// checks it as [`ClientCertVerifier::verify_client_cert`] checks a certificate.
+    fn verify_client_raw_key(
+        &self,
+        spki: &CertificateDer<'_>,
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        self.verify_client_cert(spki, &[], now)
+    }
 
     /// Returns whether this verifier requires raw public keys as defined
     /// in [RFC 7250](https://tools.ietf.org/html/rfc7250).

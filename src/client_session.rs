@@ -39,6 +39,7 @@ use rustls::client::{
     Tls13ClientSessionValue,
 };
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::CertificateType;
 use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, NamedGroup, SignatureScheme};
 
 use crate::cache::{self, SessionStats, TimeBase};
@@ -184,13 +185,28 @@ fn working_ssl() -> Result<Arc<NotThreadSafe<Ssl>>, rustls::Error> {
 
 thread_local! {
     static NEW_CONNECTION_SCHEMES: RefCell<Option<Vec<SignatureScheme>>> = const { RefCell::new(None) };
+    static NEW_CONNECTION_CERT_TYPES: RefCell<Option<CertTypeLists>> = const { RefCell::new(None) };
 }
 
-/// Make a connection that offers these signature schemes, see `CurrentVerifier`.
-pub(crate) fn offering<T>(schemes: Vec<SignatureScheme>, make: impl FnOnce() -> T) -> T {
+/// The RFC 7250 type lists of a connection that is being made: the server's certificate types that
+/// the client accepts, and the client's certificate types that it can send.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CertTypeLists {
+    pub server: Option<Vec<CertificateType>>,
+    pub client: Option<Vec<CertificateType>>,
+}
+
+/// Make a connection that offers these signature schemes and certificate types, see `CurrentVerifier`.
+pub(crate) fn offering<T>(
+    schemes: Vec<SignatureScheme>,
+    types: CertTypeLists,
+    make: impl FnOnce() -> T,
+) -> T {
     let outer = NEW_CONNECTION_SCHEMES.with(|cell| cell.replace(Some(schemes)));
+    let outer_types = NEW_CONNECTION_CERT_TYPES.with(|cell| cell.replace(Some(types)));
     let made = make();
     NEW_CONNECTION_SCHEMES.with(|cell| cell.replace(outer));
+    NEW_CONNECTION_CERT_TYPES.with(|cell| cell.replace(outer_types));
     made
 }
 
@@ -242,6 +258,26 @@ impl ServerCertVerifier for CurrentVerifier {
         ServerCertVerifier::verify_tls13_signature(&*Self::get()?, message, cert, dss)
     }
 
+    fn server_certificate_types(&self) -> Option<Vec<CertificateType>> {
+        // The ClientHello is made while the `SSL` is borrowed, so its lists come from `offering`.
+        if let Some(lists) = NEW_CONNECTION_CERT_TYPES.with(|cell| cell.borrow().clone()) {
+            return lists.server;
+        }
+        let ssl = working_ssl().ok()?;
+        let list = ssl.get().server_cert_types.clone()?;
+        Some(crate::rpk::to_rustls(&list))
+    }
+
+    fn verify_server_raw_key(
+        &self,
+        spki: &CertificateDer<'_>,
+        server_name: &ServerName<'_>,
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        record_verified_names()?;
+        Self::get()?.verify_server_raw_key(spki, server_name, now)
+    }
+
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         // The first `ClientHello` is made while the `SSL` is borrowed.
         if let Some(schemes) = NEW_CONNECTION_SCHEMES.with(|cell| cell.borrow().clone()) {
@@ -275,6 +311,15 @@ impl ResolvesClientCert for CurrentResolver {
         root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.resolve_for_type(root_hint_subjects, sigschemes, CertificateType::X509)
+    }
+
+    fn resolve_for_type(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+        cert_type: CertificateType,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let ssl = working_ssl().ok()?;
         // OpenSSL has the server's list once the CertificateRequest is read, before any callback.
         ssl.get_mut().certreq_sigalgs =
@@ -291,11 +336,11 @@ impl ResolvesClientCert for CurrentResolver {
         // The callbacks may have changed the certificates, the security callback or the level, so
         // everything is asked again, with nothing borrowed.
         ssl.plan_client_security();
-        Self::choose(&ssl, root_hint_subjects, sigschemes).or_else(|| {
+        Self::choose(&ssl, root_hint_subjects, sigschemes, cert_type).or_else(|| {
             match ask_for_certificate(&ssl) {
                 true => {
                     ssl.plan_client_security();
-                    Self::choose(&ssl, root_hint_subjects, sigschemes)
+                    Self::choose(&ssl, root_hint_subjects, sigschemes, cert_type)
                 }
                 false => None,
             }
@@ -318,6 +363,16 @@ impl ResolvesClientCert for CurrentResolver {
     fn has_certs(&self) -> bool {
         true
     }
+
+    fn client_certificate_types(&self) -> Option<Vec<CertificateType>> {
+        // As for the server's list, the ClientHello is made while the `SSL` is borrowed.
+        if let Some(lists) = NEW_CONNECTION_CERT_TYPES.with(|cell| cell.borrow().clone()) {
+            return lists.client;
+        }
+        let ssl = working_ssl().ok()?;
+        let list = ssl.get().client_cert_types.clone()?;
+        Some(crate::rpk::to_rustls(&list))
+    }
 }
 
 impl CurrentResolver {
@@ -326,6 +381,7 @@ impl CurrentResolver {
         ssl: &NotThreadSafe<Ssl>,
         root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
+        cert_type: CertificateType,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let resolver = {
             let inner = ssl.get();
@@ -353,12 +409,13 @@ impl CurrentResolver {
                     [only] => Some(only.version),
                     _ => None,
                 });
+            policy.send_types = inner.client_cert_types.clone();
             policy.chain_store = inner.auto_chain_store();
             policy.refused = inner.signing_refused_schemes();
             policy.failure = inner.chain_failure.clone();
             inner.auth_keys.client_resolver_with(&extra_chain, policy)?
         };
-        resolver.resolve(root_hint_subjects, sigschemes)
+        resolver.resolve_for_type(root_hint_subjects, sigschemes, cert_type)
     }
 }
 
@@ -454,6 +511,7 @@ fn offerable(
 ) -> Option<ClientValue> {
     let value = session.extra.client.as_ref()?;
     let ok = session.is_resumable()
+        && session.extra.peer_rpk.is_none()
         && session.context == context
         && session.extra.names == *names
         && session.extra.version == value.version()
@@ -554,14 +612,21 @@ pub(crate) fn client_config(
         .iter()
         .map(|v| u16::from(v.version).into())
         .collect();
-    let offer = ssl.session_state.current.as_ref().and_then(|session| {
-        offerable(
-            &session.get(),
-            &ssl.session_state.sid_ctx,
-            &names,
-            &version_numbers,
-        )
-    });
+    // With raw public keys, no session is offered: its key may not match the settings of this connection.
+    let raw_keys = ssl.raw_keys_configured();
+    let offer = ssl
+        .session_state
+        .current
+        .as_ref()
+        .filter(|_| !raw_keys)
+        .and_then(|session| {
+            offerable(
+                &session.get(),
+                &ssl.session_state.sid_ctx,
+                &names,
+                &version_numbers,
+            )
+        });
 
     let offered = match offer {
         Some(_) => ssl.session_state.current.clone(),
@@ -624,6 +689,8 @@ struct Facts {
     alpn: Vec<u8>,
     certificates: Vec<Vec<u8>>,
     verify_result: c_long,
+    /// The peer's raw public key, as its SubjectPublicKeyInfo, when it sent one.
+    peer_rpk: Option<Vec<u8>>,
     /// The maximum fragment length code in force, or 0.
     max_fragment: u8,
 }
@@ -636,6 +703,11 @@ impl Facts {
         extra.alpn.clone_from(&self.alpn);
         extra.verify_result = self.verify_result;
         extra.max_fragment = self.max_fragment;
+        extra.set_peer_rpk_once(
+            self.peer_rpk
+                .as_deref()
+                .and_then(crate::evp_pkey::EvpPkey::from_public_key_info),
+        );
         session.set_peer(&self.certificates, peer_is_client);
     }
 }
@@ -742,6 +814,7 @@ impl Ssl {
                 .map(|certs| certs.iter().map(|c| c.as_ref().to_vec()).collect())
                 .unwrap_or_default(),
             verify_result: self.verify_state.session_result(),
+            peer_rpk: self.verify_state.peer_rpk_spki(),
             max_fragment: conn.max_fragment_length().unwrap_or(0),
         };
         self.session_state.completed |= completed;
@@ -754,6 +827,12 @@ impl Ssl {
             side,
         })
     }
+}
+
+/// The raw public key that the connection has from its peer, as a key for a session.
+fn peer_rpk_of(ssl: &NotThreadSafe<Ssl>) -> Option<crate::evp_pkey::EvpPkey> {
+    let spki = ssl.get().verify_state.peer_rpk_spki()?;
+    crate::evp_pkey::EvpPkey::from_public_key_info(&spki)
 }
 
 /// Make sessions of what the connection has received, and tell the application.
@@ -896,6 +975,8 @@ fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
             {
                 let mut inner = session.get_mut();
                 news.facts.describe(&mut inner, false);
+                // The key of the connection as it is now, which is what OpenSSL's session keeps.
+                inner.extra.set_peer_rpk_once(peer_rpk_of(ssl));
                 inner.extra.fresh = false;
                 inner.extra.names.clone_from(&names);
                 inner.extra.hostname = names
@@ -1020,6 +1101,12 @@ pub(crate) fn current_session(ssl: &NotThreadSafe<Ssl>) -> Option<Session> {
         return Some(shown);
     }
     let session = ssl.get().session_state.current.clone()?;
+    // The session of a handshake that has not been delivered keeps the connection's key as it is now,
+    // as OpenSSL's `s->session` does, so a handshake that failed still shows its key.
+    if session.get().extra.fresh {
+        let key = peer_rpk_of(ssl);
+        session.get_mut().extra.set_peer_rpk_once(key);
+    }
     session::ensure_ex_data(&session);
     Some(session)
 }

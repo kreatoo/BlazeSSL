@@ -38,18 +38,29 @@ impl EvpPkey {
         Self { pkey }
     }
 
-    /// Read a DER-encoded `SubjectPublicKeyInfo`.
+    /// Read a DER-encoded `SubjectPublicKeyInfo` that is the whole of `info`, as a raw public key
+    /// must be. Trailing bytes and a key without its parameters are refused, as OpenSSL refuses
+    /// them in `tls_process_rpk`. Errors that libcrypto queues are removed.
     pub fn from_public_key_info(info: &[u8]) -> Option<Self> {
         let mut start = info.as_ptr();
-        // SAFETY: libcrypto reads at most the length we give.
-        let pkey = unsafe {
-            d2i_PUBKEY(
-                ptr::null_mut(),
-                &mut start,
-                c_long::try_from(info.len()).ok()?,
-            )
-        };
-        (!pkey.is_null()).then_some(Self { pkey })
+        let length = c_long::try_from(info.len()).ok()?;
+        // SAFETY: libcrypto reads at most `length` bytes from `start`, and advances `start` past
+        // what it reads. The error queue is restored to the mark below.
+        unsafe { ERR_set_mark() };
+        let pkey = unsafe { d2i_PUBKEY(ptr::null_mut(), &mut start, length) };
+        let whole = !pkey.is_null()
+            && start as usize - info.as_ptr() as usize == info.len()
+            && unsafe { EVP_PKEY_missing_parameters(pkey) } == 0;
+        unsafe { ERR_pop_to_mark() };
+        if whole {
+            Some(Self { pkey })
+        } else {
+            if !pkey.is_null() {
+                // SAFETY: libcrypto gave us the reference, and it is not kept.
+                unsafe { EVP_PKEY_free(pkey) };
+            }
+            None
+        }
     }
 
     /// Check a signature made with `sign`.
@@ -408,6 +419,7 @@ impl Drop for SignCtx {
 extern "C" {
     fn ERR_set_mark() -> c_int;
     fn ERR_pop_to_mark() -> c_int;
+    fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> c_int;
     pub fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
     fn EVP_PKEY_get_group_name(
         pkey: *const EVP_PKEY,
@@ -510,5 +522,70 @@ mod tests {
             let key_spki = key.subject_public_key_info();
             assert_eq!(&key_spki, cert_spki.as_ref());
         }
+    }
+}
+
+#[cfg(test)]
+mod raw_key_tests {
+    use super::*;
+
+    /// P-256 with its generator point, with its parameters, as an SubjectPublicKeyInfo.
+    const SPKI: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    /// The same key without its parameters.
+    const SPKI_NO_PARAMS: &str = "304f300906072a8648ce3d0201034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    extern "C" {
+        fn ERR_peek_error() -> std::ffi::c_ulong;
+    }
+
+    fn queued() -> bool {
+        // SAFETY: no arguments.
+        unsafe { ERR_peek_error() != 0 }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn a_whole_key_is_read() {
+        // SAFETY: no arguments; clears what the other tests may have left.
+        unsafe { openssl_sys::ERR_clear_error() };
+        assert!(EvpPkey::from_public_key_info(&bytes(SPKI)).is_some());
+        assert!(!queued());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn trailing_bytes_are_refused_without_errors() {
+        // SAFETY: no arguments.
+        unsafe { openssl_sys::ERR_clear_error() };
+        let mut info = bytes(SPKI);
+        info.push(0);
+        assert!(EvpPkey::from_public_key_info(&info).is_none());
+        assert!(!queued());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn a_key_without_parameters_is_refused() {
+        // SAFETY: no arguments.
+        unsafe { openssl_sys::ERR_clear_error() };
+        assert!(EvpPkey::from_public_key_info(&bytes(SPKI_NO_PARAMS)).is_none());
+        assert!(!queued());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn garbage_is_refused_without_errors() {
+        // SAFETY: no arguments.
+        unsafe { openssl_sys::ERR_clear_error() };
+        assert!(EvpPkey::from_public_key_info(&[0x30, 0x03, 0x01, 0x02, 0x03]).is_none());
+        assert!(EvpPkey::from_public_key_info(&[]).is_none());
+        assert!(!queued());
     }
 }

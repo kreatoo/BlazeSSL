@@ -228,6 +228,13 @@ impl ExtensionProcessing {
         config: &ServerConfig,
         cx: &mut ServerContext<'_>,
     ) -> Result<(), Error> {
+        if config.cert_resolver.server_certificate_types().is_some() {
+            // Chosen by `choose_cert_types`, before the certificate was resolved.
+            if cx.common.negotiated_server_cert_type == CertificateType::RawPublicKey {
+                self.extensions.server_certificate_type = Some(CertificateType::RawPublicKey);
+            }
+            return Ok(());
+        }
         let client_supports = hello
             .server_certificate_types
             .as_deref()
@@ -249,6 +256,15 @@ impl ExtensionProcessing {
         config: &ServerConfig,
         cx: &mut ServerContext<'_>,
     ) -> Result<(), Error> {
+        if config.verifier.client_certificate_types().is_some() {
+            // Chosen by `choose_cert_types`. As OpenSSL does, the choice goes out only with a request.
+            if cx.common.negotiated_client_cert_type == CertificateType::RawPublicKey
+                && config.verifier.offer_client_auth()
+            {
+                self.extensions.client_certificate_type = Some(CertificateType::RawPublicKey);
+            }
+            return Ok(());
+        }
         let client_supports = hello
             .client_certificate_types
             .as_deref()
@@ -281,14 +297,12 @@ impl ExtensionProcessing {
             client_supports.contains(&CertificateType::X509),
         ) {
             (true, true, _) => Ok((extension_type, CertificateType::RawPublicKey)),
-            (false, _, true) => Ok((extension_type, CertificateType::X509)),
-            (false, true, false) => Err(Error::PeerIncompatible(
-                PeerIncompatible::IncorrectCertificateTypeExtension,
-            )),
+            // A server that has no list of its own ignores the client's, as OpenSSL does when
+            // `server_cert_type` is NULL. It sends X.509 and no extension.
+            (false, _, _) => return Ok(()),
             (true, false, _) => Err(Error::PeerIncompatible(
                 PeerIncompatible::IncorrectCertificateTypeExtension,
             )),
-            (false, false, false) => return Ok(()),
         };
 
         match raw_key_negotation_result {
@@ -398,6 +412,7 @@ impl ExpectClientHello {
         };
 
         cx.common.negotiated_version = Some(version);
+        choose_cert_types(&self.config, client_hello, cx)?;
 
         // We communicate to the upper layer what kind of key they should choose
         // via the sigschemes value.  Clients tend to treat this extension
@@ -427,7 +442,8 @@ impl ExpectClientHello {
                 .certificate_authority_names
                 .as_deref(),
         };
-        // Choose a certificate.
+        // Choose a certificate, of the type that was negotiated.
+        let server_cert_type = cx.common.negotiated_server_cert_type;
         let certkey = {
             let client_hello = ClientHello {
                 server_name: &cx.data.sni,
@@ -448,7 +464,7 @@ impl ExpectClientHello {
             let certkey = self
                 .config
                 .cert_resolver
-                .resolve(client_hello);
+                .resolve_for_type(client_hello, server_cert_type);
 
             // Without a certificate, a TLS1.3 handshake can still use an external PSK, which is
             // only known once the cipher suite is chosen: `CompleteClientHelloHandling` decides.
@@ -772,6 +788,57 @@ impl ExpectClientHello {
             None => Err(PeerIncompatible::NoKxGroupsInCommon),
         }
     }
+}
+
+/// Chooses the RFC 7250 certificate types, as OpenSSL does in `tls_parse_ctos_server_cert_type` and
+/// `tls_parse_ctos_client_cert_type` (`ssl/statem/extensions_srvr.c`). Only lists that the application
+/// gave are chosen here. Other types stay as they were, and `process_common` handles them. TLS 1.2 has
+/// no negotiation, so both types stay X.509 there.
+fn choose_cert_types(
+    config: &ServerConfig,
+    hello: &ClientHelloPayload,
+    cx: &mut ServerContext<'_>,
+) -> Result<(), Error> {
+    if let Some(own) = config.cert_resolver.server_certificate_types() {
+        // The server's list has the priority. A client that sent no list gets X.509.
+        let chosen = match hello.server_certificate_types.as_deref() {
+            None => CertificateType::X509,
+            Some(offered) => match crate::cert_type::reconcile(&own, offered) {
+                Some(cert_type) => cert_type,
+                None => {
+                    let err = Error::PeerIncompatible(
+                        PeerIncompatible::IncorrectCertificateTypeExtension,
+                    );
+                    return Err(cx
+                        .common
+                        .send_fatal_alert(AlertDescription::UnsupportedCertificate, err));
+                }
+            },
+        };
+        cx.common.negotiated_server_cert_type = chosen;
+    }
+
+    if let Some(own) = config.verifier.client_certificate_types() {
+        // The client's list has the priority. Without a match, the handshake fails only if the
+        // server asks for a certificate, as OpenSSL does.
+        let chosen = match hello.client_certificate_types.as_deref() {
+            None => None,
+            Some(offered) => crate::cert_type::reconcile(offered, &own),
+        };
+        let chosen = match chosen {
+            Some(cert_type) => cert_type,
+            None if config.verifier.offer_client_auth() && hello.client_certificate_types.is_some() => {
+                let err =
+                    Error::PeerIncompatible(PeerIncompatible::IncorrectCertificateTypeExtension);
+                return Err(cx
+                    .common
+                    .send_fatal_alert(AlertDescription::UnsupportedCertificate, err));
+            }
+            None => CertificateType::X509,
+        };
+        cx.common.negotiated_client_cert_type = chosen;
+    }
+    Ok(())
 }
 
 pub(super) struct PreviousClientHello {

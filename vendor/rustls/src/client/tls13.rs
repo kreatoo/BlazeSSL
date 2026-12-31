@@ -1210,6 +1210,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             &compat_sigschemes,
             Some(certreq.context.0.clone()),
             compat_compressor,
+            cx.common.negotiated_client_cert_type,
         );
         if self
             .config
@@ -1497,20 +1498,29 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
 
         let now = self.config.current_time()?;
 
-        let cert_verified = self
-            .config
-            .verifier
-            .verify_server_cert(
+        // A raw public key is one entry with no intermediates. It has no OCSP response.
+        let verified = if cx.common.negotiated_server_cert_type
+            == crate::enums::CertificateType::RawPublicKey
+        {
+            if !intermediates.is_empty() {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::BadCertificate,
+                    Error::General("raw public key with intermediate certificates".to_owned()),
+                ));
+            }
+            self.config
+                .verifier
+                .verify_server_raw_key(end_entity, &self.server_name, now)
+        } else {
+            self.config.verifier.verify_server_cert(
                 end_entity,
                 intermediates,
                 &self.server_name,
                 &self.server_cert.ocsp_response,
                 now,
             )
-            .map_err(|err| {
-                cx.common
-                    .send_cert_verify_error_alert(err)
-            })?;
+        };
+        let cert_verified = verified.map_err(|err| cx.common.send_cert_verify_error_alert(err))?;
 
         if let Some(alert) = self.config.verifier.alert_after_verify() {
             cx.common.send_alert_keep_handshake(alert);

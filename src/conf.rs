@@ -611,7 +611,7 @@ const fn server(name: &'static str, bits: u64) -> NamedOption {
 /// `SSL_OP_ALL`
 const ALL_BUGS: u64 = 1 << 31 | 1 << 11 | 1 << 6 | 1 << 4;
 /// `SSL_CERT_FLAG_TLS_STRICT`
-const CERT_FLAG_TLS_STRICT: u32 = 1;
+pub(crate) const CERT_FLAG_TLS_STRICT: u32 = 1;
 
 /// `ssl_option_list` in OpenSSL's `ssl_conf.c`.
 const OPTIONS: &[NamedOption] = &[

@@ -103,6 +103,7 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
     to.sigalgs = from.sigalgs.clone();
     to.client_sigalgs = from.client_sigalgs.clone();
     to.client_cert_types = from.client_cert_types.clone();
+    to.server_cert_types = from.server_cert_types.clone();
     to.verify_store = from.verify_store.clone();
     to.chain_store = from.chain_store.clone();
     to.added_ips = from.added_ips.clone();

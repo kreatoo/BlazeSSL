@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use openssl_sys::{ERR_clear_error, EVP_PKEY, X509};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{CertificateType, ClientHello, ResolvesServerCert};
 use rustls::sign;
 use rustls::{NamedGroup, ProtocolVersion};
 use rustls::{SignatureAlgorithm, SignatureScheme};
@@ -52,6 +52,9 @@ pub struct SigningPolicy {
     pub refused: Vec<SignatureScheme>,
     /// Set when the chosen chain was refused, so that the connection fails with the reason.
     pub failure: Arc<Mutex<Option<c_int>>>,
+    /// The RFC 7250 certificate types that we can send, in order, for this side's own certificate.
+    /// None means X.509 only, as before.
+    pub send_types: Option<Vec<u8>>,
 }
 
 impl SigningPolicy {
@@ -69,6 +72,7 @@ impl SigningPolicy {
             suites: Vec::new(),
             refused: Vec::new(),
             failure: Default::default(),
+            send_types: None,
         }
     }
 
@@ -332,6 +336,7 @@ impl CertifiedKeySet {
             if !cert.matches(key) {
                 // The application is replacing both, and the new key comes next.
                 item.key = None;
+                item.raw_spki = None;
                 item.constructed = None;
             }
             // OpenSSL does this in both cases
@@ -354,6 +359,7 @@ impl CertifiedKeySet {
         let tail = self.pending_cert_chain_tail.take();
         let item = self.item_mut(alg);
         item.adopt_chain_tail(tail);
+        item.raw_spki = Some(key.subject_public_key_info());
         item.key = Some(key);
         item.promote()
     }
@@ -386,6 +392,7 @@ impl CertifiedKeySet {
         // Replaces the whole item, which is what OpenSSL's chain and key assignments amount to.
         let mut item = KeySetItem {
             cert_end_entity: Some(CertificateDer::from(cert.der_bytes())),
+            raw_spki: Some(key.subject_public_key_info()),
             key: Some(key),
             ..KeySetItem::default()
         };
@@ -529,6 +536,9 @@ pub struct KeySetItem {
 
     /// Most recent value from `SSL_CTX_use_PrivateKey_file`
     key: Option<EvpPkey>,
+
+    /// The SubjectPublicKeyInfo of `key`, made once when the key is set, for a raw public key.
+    raw_spki: Option<Vec<u8>>,
 
     /// The key and certificate we're currently using.
     ///
@@ -675,6 +685,12 @@ struct ResolverByAlgorithm {
     policy: SigningPolicy,
     /// A server's OCSP stapling callback, if the client asked for a response.
     status: Option<StatusCallback>,
+    /// The raw public keys, one for each key that was set, with or without a certificate. A
+    /// `None` here means that raw public keys are not offered by this resolver.
+    raw: Option<Box<Self>>,
+    /// Whether this resolver is the raw one, whose candidates have a key's SubjectPublicKeyInfo as
+    /// their chain.
+    raw_mode: bool,
 }
 
 impl ResolverByAlgorithm {
@@ -683,8 +699,24 @@ impl ResolverByAlgorithm {
         extra_chain: &[CertificateDer<'static>],
         policy: SigningPolicy,
     ) -> Self {
+        // Raw public keys are made only when the application asks for them, so a connection without
+        // them does no extra work.
+        let wants_raw = crate::rpk::includes_rpk(policy.send_types.as_deref());
         let mut keys = HashMap::new();
+        let mut raw_keys = HashMap::new();
         for (alg, item) in by_algorithm.iter() {
+            if let (true, Some(key), Some(spki)) = (wants_raw, &item.key, &item.raw_spki) {
+                // A raw public key needs no certificate, and it ignores any the key has.
+                raw_keys.insert(
+                    *alg,
+                    Candidate {
+                        key: key.clone(),
+                        chain: vec![CertificateDer::from(spki.clone())],
+                        checked: Arc::new(Vec::new()),
+                        precompressed: Vec::new(),
+                    },
+                );
+            }
             let Some(constructed) = &item.constructed else {
                 continue;
             };
@@ -702,11 +734,32 @@ impl ResolverByAlgorithm {
                 },
             );
         }
+        let raw = wants_raw.then(|| {
+            Box::new(Self {
+                keys: raw_keys,
+                policy: policy.clone(),
+                status: None,
+                raw: None,
+                raw_mode: true,
+            })
+        });
         Self {
             keys,
             policy,
             status: None,
+            raw,
+            raw_mode: false,
         }
+    }
+
+    /// The raw public key resolver, if this one has keys for them.
+    fn raw_resolver(&self) -> Option<&Self> {
+        self.raw.as_deref()
+    }
+
+    /// The RFC 7250 types that this side can send, as rustls lists them.
+    fn send_types(&self) -> Option<Vec<CertificateType>> {
+        self.policy.send_types.as_deref().map(crate::rpk::to_rustls)
     }
 
     /// Choose a certificate together with the scheme to sign with, as OpenSSL does: the
@@ -732,25 +785,30 @@ impl ResolverByAlgorithm {
     /// connection fails with that reason, as OpenSSL fails at the Certificate message. The callback is
     /// asked here, where the chain is complete. rustls also comes here for a handshake that it then
     /// resumes, so this must be cheap.
+    ///
+    /// A raw public key is not asked about: OpenSSL checks the security level of a raw key only when
+    /// it verifies one, in libcrypto's `check_key_level`, and it never calls the callback for it.
     fn certified_key(
         &self,
         candidate: &Candidate,
         scheme: SignatureScheme,
     ) -> Option<sign::CertifiedKey> {
         let mut chain = candidate.chain.clone();
-        // A certificate without any configured chain gets one from the store.
-        if let (1, Some(store)) = (chain.len(), &self.policy.chain_store) {
+        // A certificate without any configured chain gets one from the store. A raw key has none.
+        if let (1, Some(store), false) = (chain.len(), &self.policy.chain_store, self.raw_mode) {
             if let Some(built) = build_chain(store, &chain[0]) {
                 chain = built;
             }
         }
-        if let Some(reason) =
-            refusal_of_chain(SslCallbackContext::ssl_ptr(), &chain, &candidate.checked)
-        {
-            if let Ok(mut failure) = self.policy.failure.lock() {
-                *failure = Some(reason);
+        if !self.raw_mode {
+            if let Some(reason) =
+                refusal_of_chain(SslCallbackContext::ssl_ptr(), &chain, &candidate.checked)
+            {
+                if let Ok(mut failure) = self.policy.failure.lock() {
+                    *failure = Some(reason);
+                }
+                return None;
             }
-            return None;
         }
         let mut key = sign::CertifiedKey::new(
             chain,
@@ -780,7 +838,36 @@ impl ResolvesClientCert for ResolverByAlgorithm {
         !self.keys.is_empty()
     }
 
+    fn client_certificate_types(&self) -> Option<Vec<CertificateType>> {
+        self.send_types()
+    }
+
+    fn resolve_for_type(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        schemes: &[SignatureScheme],
+        cert_type: CertificateType,
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        if cert_type == CertificateType::RawPublicKey {
+            return self
+                .raw_resolver()?
+                .resolve_client(root_hint_subjects, schemes);
+        }
+        self.resolve_client(root_hint_subjects, schemes)
+    }
+
     fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        schemes: &[SignatureScheme],
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        self.resolve_client(root_hint_subjects, schemes)
+    }
+}
+
+impl ResolverByAlgorithm {
+    /// The client's certificate for the schemes, from the keys with certificates.
+    fn resolve_client(
         &self,
         _root_hint_subjects: &[&[u8]],
         schemes: &[SignatureScheme],
@@ -803,6 +890,21 @@ impl ResolvesClientCert for ResolverByAlgorithm {
 }
 
 impl ResolvesServerCert for ResolverByAlgorithm {
+    fn server_certificate_types(&self) -> Option<Vec<CertificateType>> {
+        self.send_types()
+    }
+
+    fn resolve_for_type(
+        &self,
+        client_hello: ClientHello<'_>,
+        cert_type: CertificateType,
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        if cert_type == CertificateType::RawPublicKey {
+            return ResolvesServerCert::resolve(self.raw_resolver()?, client_hello);
+        }
+        ResolvesServerCert::resolve(self, client_hello)
+    }
+
     fn resolve(&self, client_hello: ClientHello) -> Option<Arc<sign::CertifiedKey>> {
         let tls13 = self.policy.version == Some(ProtocolVersion::TLSv1_3);
         let groups = client_hello.named_groups().unwrap_or_default();

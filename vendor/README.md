@@ -106,3 +106,16 @@
 
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.
+
+- `src/cert_type.rs` (new), `src/common_state.rs`, `src/verify.rs`, `src/client/{client_conn,common,hs,tls12,tls13}.rs`,
+  `src/server/{hs,server_conn,tls12,tls13}.rs`, `src/lib.rs`: raw public keys, RFC 7250, with lists of certificate types.
+  `ServerCertVerifier::server_certificate_types`, `ClientCertVerifier::client_certificate_types`,
+  `ResolvesServerCert::server_certificate_types` and `ResolvesClientCert::client_certificate_types` return the list
+  that an application configured, most preferred first, or `None`. `resolve_for_type` and `verify_*_raw_key` get the
+  negotiated type. Their defaults call `resolve`, `verify_server_cert` and `verify_client_cert`, so other users see no
+  change. The lists are reconciled as OpenSSL's `reconcile_cert_type` does it in `ssl/statem/extensions_srvr.c`: the
+  server's list has the priority for `server_certificate_type`, the client's for `client_certificate_type`.
+  `CommonState::negotiated_server_certificate_type` and `negotiated_client_certificate_type` give the result. A
+  configured list is used in TLS 1.3 and 1.2 alike. Without one, a server ignores the client's cert type extensions and
+  sends X.509, as OpenSSL does. A server used to refuse a client that offered only raw keys, and now it does not.
+  A raw key is never compressed. Nothing changes unless a list is configured.

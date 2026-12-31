@@ -1162,6 +1162,11 @@ impl NotThreadSafe<Ssl> {
             ssl.snapshot_is_final = false;
             ssl.peer_key_update = false;
             ssl.forget_peer();
+            // As `ossl_ssl_connection_reset` does: a session that `ssl_clear_bad_session` frees takes its
+            // peer's raw key with it. Any other session stays, and with it the key.
+            if unclosed.is_some() {
+                ssl.verify_state = Default::default();
+            }
             ssl.session_state.reset(unclosed.is_some());
             (mem::replace(&mut ssl.conn, ConnState::Nothing), old_mcert)
         };
@@ -1361,6 +1366,8 @@ impl NotThreadSafe<Ssl> {
         {
             let mut ssl = self.get_mut();
             if matches!(ssl.conn, ConnState::Nothing) {
+                // A new handshake starts with no peer: what the last one left is not the peer's.
+                ssl.verify_state.forget_peer();
                 match ssl.mode {
                     ConnMode::Server => ssl.conn = ConnState::Accepting(Box::default()),
                     _ => {

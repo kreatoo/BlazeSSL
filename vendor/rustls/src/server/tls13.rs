@@ -1286,13 +1286,25 @@ impl State<ServerConnectionData> for ExpectCertificate {
 
         let now = self.config.current_time()?;
 
-        self.config
-            .verifier
-            .verify_client_cert(end_entity, intermediates, now)
-            .map_err(|err| {
-                cx.common
-                    .send_cert_verify_error_alert(err)
-            })?;
+        // A raw public key is one entry with no intermediates.
+        let verified = if cx.common.negotiated_client_cert_type
+            == crate::enums::CertificateType::RawPublicKey
+        {
+            if !intermediates.is_empty() {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::BadCertificate,
+                    Error::General("raw public key with intermediate certificates".to_owned()),
+                ));
+            }
+            self.config
+                .verifier
+                .verify_client_raw_key(end_entity, now)
+        } else {
+            self.config
+                .verifier
+                .verify_client_cert(end_entity, intermediates, now)
+        };
+        verified.map_err(|err| cx.common.send_cert_verify_error_alert(err))?;
 
         Ok(Box::new(ExpectCertificateVerify {
             config: self.config,

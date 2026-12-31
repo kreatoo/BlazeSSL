@@ -96,14 +96,22 @@ impl ClientAuthDetails {
         sigschemes: &[SignatureScheme],
         auth_context_tls13: Option<Vec<u8>>,
         compressor: Option<&'static dyn compress::CertCompressor>,
+        cert_type: crate::enums::CertificateType,
     ) -> Self {
         let acceptable_issuers = canames
             .unwrap_or_default()
             .iter()
             .map(|p| p.as_ref())
             .collect::<Vec<&[u8]>>();
+        // A raw public key is never compressed, as OpenSSL does not compress it.
+        let compressor = match cert_type {
+            crate::enums::CertificateType::RawPublicKey => None,
+            _ => compressor,
+        };
 
-        if let Some(certkey) = resolver.resolve(&acceptable_issuers, sigschemes) {
+        if let Some(certkey) =
+            resolver.resolve_for_type(&acceptable_issuers, sigschemes, cert_type)
+        {
             if let Some(signer) = certkey.key.choose_scheme(sigschemes) {
                 debug!("Attempting client auth");
                 return Self::Verify {

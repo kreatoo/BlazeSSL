@@ -291,6 +291,9 @@ impl Error {
             rustls::Error::General(ref text) if text == crate::verifier::CT_FAILED => {
                 Self::queued()
             }
+            // A raw public key that libcrypto could not check. OpenSSL reports it as a failed certificate
+            // verification, which is what it reason it puts on the queue.
+            rustls::Error::Other(_) => Self::ssl(CERTIFICATE_VERIFY_FAILED),
             _ => Self {
                 lib: Lib::Ssl,
                 reason: Reason::Ssl(reason_for(&err)),

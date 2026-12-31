@@ -32,6 +32,10 @@ use crate::{quic, record_layer};
 /// Connection state common to both client and server connections.
 pub struct CommonState {
     pub(crate) negotiated_version: Option<ProtocolVersion>,
+    /// The RFC 7250 type of the server's certificate, `X509` unless raw public keys were negotiated.
+    pub(crate) negotiated_server_cert_type: crate::enums::CertificateType,
+    /// The RFC 7250 type of the client's certificate, `X509` unless raw public keys were negotiated.
+    pub(crate) negotiated_client_cert_type: crate::enums::CertificateType,
     /// The events of the message callback, while tracing is on. See `msg_trace`.
     pub(crate) message_trace: Option<Vec<crate::msg_trace::MessageEvent>>,
     pub(crate) message_trace_version: u16,
@@ -100,6 +104,8 @@ impl CommonState {
     pub(crate) fn new(side: Side) -> Self {
         Self {
             negotiated_version: None,
+            negotiated_server_cert_type: Default::default(),
+            negotiated_client_cert_type: Default::default(),
             message_trace: None,
             message_trace_version: crate::msg_trace::default_version(side),
             pending_middlebox_ccs: false,
@@ -280,6 +286,16 @@ impl CommonState {
     /// This returns `None` until the version is agreed.
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
         self.negotiated_version
+    }
+
+    /// The RFC 7250 type of the server's certificate that was negotiated: `X509`, or `RawPublicKey`.
+    pub fn negotiated_server_certificate_type(&self) -> crate::enums::CertificateType {
+        self.negotiated_server_cert_type
+    }
+
+    /// The RFC 7250 type of the client's certificate that was negotiated.
+    pub fn negotiated_client_certificate_type(&self) -> crate::enums::CertificateType {
+        self.negotiated_client_cert_type
     }
 
     /// Which kind of handshake was performed.
@@ -776,6 +792,8 @@ impl CommonState {
             match &err {
                 Error::InvalidCertificate(e) => e.clone().into(),
                 Error::PeerMisbehaved(_) => AlertDescription::IllegalParameter,
+                // A check that failed inside the library, as OpenSSL's `ssl_x509err2alert` sends.
+                Error::Other(_) => AlertDescription::InternalError,
                 _ => AlertDescription::HandshakeFailure,
             },
             err,

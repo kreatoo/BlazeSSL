@@ -68,14 +68,8 @@ mod tests {
     #[test]
     fn outputs_are_cleared() {
         let mut ticket = callback();
-        let mut len = usize::MAX;
-        _SSL_get0_client_cert_type(
-            ptr::null_mut(),
-            ptr::addr_of_mut!(ticket).cast(),
-            ptr::addr_of_mut!(len).cast(),
-        );
+        _SSL_get_stream_read_error_code(ptr::null_mut(), ptr::addr_of_mut!(ticket).cast());
         assert!(ticket.is_null());
-        assert_eq!(len, 0);
     }
 
     #[test]
@@ -87,6 +81,6 @@ mod tests {
 
     #[test]
     fn null_outputs_are_ignored() {
-        _SSL_get0_client_cert_type(ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        _SSL_get_stream_read_error_code(ptr::null_mut(), ptr::null_mut());
     }
 }

@@ -208,7 +208,7 @@ static void api_settings(void) {
   check(SSL_dane_enable(ssl2, "example.com") == 1, "enable");
   unsigned char garbage[3] = {1, 2, 3};
   unsigned char spki_garbage[4] = {0x30, 0x02, 0x01, 0x00};
-  unsigned char shadow[32];
+  unsigned char shadow[EVP_MAX_MD_SIZE];
   memset(shadow, 0x5a, sizeof(shadow));
   printf("bad usage: %d\n",
          SSL_dane_tlsa_add(ssl2, 4, 0, 0, garbage, sizeof(garbage)));
@@ -253,8 +253,12 @@ static void api_settings(void) {
     printf("spki usage %d: %d\n", usage,
            SSL_dane_tlsa_add(ssl3, usage, 1, 0, spki, (size_t)spki_len));
   }
+  unsigned char *longer = calloc(1, (size_t)len + 1);
+  check(longer != NULL, "alloc");
+  memcpy(longer, der, (size_t)len);
   printf("cert with trailing byte: %d\n",
-         SSL_dane_tlsa_add(ssl3, 1, 0, 0, der, (size_t)len + 1));
+         SSL_dane_tlsa_add(ssl3, 1, 0, 0, longer, (size_t)len + 1));
+  free(longer);
   print_last_error("trailing byte error");
   printf("digest sha256: %d\n", SSL_dane_tlsa_add(ssl3, 1, 1, 1, shadow, 32));
   printf("digest sha512: %d\n", SSL_dane_tlsa_add(ssl3, 2, 1, 2, shadow, 64));
@@ -1003,6 +1007,192 @@ static void layout(void) {
          offsetof(struct ssl_dane_st_copy, flags));
 }
 
+/*
+ * Host name checks of a DANE-EE record for an X.509 certificate, after the
+ * cases of a reviewer's program. The certificate is for right.example, and
+ * each case gives a name that does not match, or none. OpenSSL refuses a
+ * wrong name with X509_V_ERR_HOSTNAME_MISMATCH (62). The cases with a list of
+ * raw keys use SSL_add_expected_rpk, which is OpenSSL 3.2 and later.
+ */
+/* SSL_set1_host and SSL_add1_host are deprecated in OpenSSL 4.0, and these
+ * cases test them. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
+static X509 *named_cert(EVP_PKEY *key) {
+  X509 *cert = X509_new();
+  check(cert != NULL, "X509_new");
+  check(X509_set_version(cert, 2), "version");
+  check(ASN1_INTEGER_set(X509_get_serialNumber(cert), 7), "serial");
+  check(X509_gmtime_adj(X509_getm_notBefore(cert), -99) != NULL, "notBefore");
+  check(X509_gmtime_adj(X509_getm_notAfter(cert), 99999) != NULL, "notAfter");
+  check(X509_set_pubkey(cert, key), "pubkey");
+  X509_NAME *name = X509_NAME_new();
+  check(name != NULL, "name");
+  check(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"right.example", -1,
+                                   -1, 0),
+        "CN");
+  check(X509_set_subject_name(cert, name), "subject");
+  check(X509_set_issuer_name(cert, name), "issuer");
+  X509_NAME_free(name);
+  X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, NID_subject_alt_name,
+                                            "DNS:right.example");
+  check(ext != NULL, "subjectAltName");
+  check(X509_add_ext(cert, ext, -1), "add subjectAltName");
+  X509_EXTENSION_free(ext);
+  check(X509_sign(cert, key, EVP_sha256()) > 0, "sign");
+  return cert;
+}
+
+enum name_case {
+  NAME_DANE,        /* SSL_dane_enable with the wrong name */
+  NAME_ENABLE_SET1, /* SSL_dane_enable(NULL), then SSL_set1_host */
+  NAME_ENABLE_ADD1, /* SSL_dane_enable(NULL), then SSL_add1_host */
+  NAME_SET1_ENABLE, /* SSL_set1_host, then SSL_dane_enable(NULL) */
+  NAME_PARAM,       /* the parameters of the SSL */
+  NAME_CTX_PARAM,   /* the parameters of the SSL_CTX */
+  NAME_OTHER_DANE, /* a different name in SSL_dane_enable, the wrong one by set1
+                    */
+  NAME_NONE,       /* no name at all */
+  NAME_IP,         /* an IP address */
+  NAME_CASES
+};
+
+static const char *const name_labels[NAME_CASES] = {
+    "dane_enable(name)",
+    "enable(NULL)+set1_host",
+    "enable(NULL)+add1_host",
+    "set1_host+enable(NULL)",
+    "param set1_host",
+    "ctx param host",
+    "enable(right)+set1_host(wrong)",
+    "no name (control)",
+    "param ip",
+};
+
+/* types: 0 for no list, 1 for X.509 only, 2 for raw keys only with an expected
+ * key. */
+static void name_run(enum name_case how, int version, int types, X509 *cert,
+                     EVP_PKEY *key) {
+  static const char wrong[] = "wrong.example";
+  SSL_CTX *cc = SSL_CTX_new(TLS_client_method());
+  SSL_CTX *sc = SSL_CTX_new(TLS_server_method());
+  check(SSL_CTX_use_certificate(sc, cert) == 1, "server certificate");
+  check(SSL_CTX_use_PrivateKey(sc, key) == 1, "server key");
+  SSL_CTX_set_min_proto_version(cc, version);
+  SSL_CTX_set_max_proto_version(cc, version);
+  SSL_CTX_set_min_proto_version(sc, version);
+  SSL_CTX_set_max_proto_version(sc, version);
+  SSL_CTX_set_verify(cc, SSL_VERIFY_PEER, NULL);
+  check(SSL_CTX_dane_enable(cc) > 0, "context DANE");
+  if (how == NAME_CTX_PARAM) {
+    check(X509_VERIFY_PARAM_set1_host(SSL_CTX_get0_param(cc), wrong, 0) == 1,
+          "context host");
+  }
+  SSL *c = SSL_new(cc), *s = SSL_new(sc);
+  int r = 1;
+  switch (how) {
+  case NAME_DANE:
+    r = SSL_dane_enable(c, wrong);
+    break;
+  case NAME_ENABLE_SET1:
+    r = SSL_dane_enable(c, NULL);
+    r &= SSL_set1_host(c, wrong);
+    break;
+  case NAME_ENABLE_ADD1:
+    r = SSL_dane_enable(c, NULL);
+    r &= SSL_add1_host(c, wrong);
+    break;
+  case NAME_SET1_ENABLE:
+    r = SSL_set1_host(c, wrong);
+    r &= SSL_dane_enable(c, NULL);
+    break;
+  case NAME_PARAM:
+    r = SSL_dane_enable(c, NULL);
+    r &= X509_VERIFY_PARAM_set1_host(SSL_get0_param(c), wrong, 0);
+    break;
+  case NAME_CTX_PARAM:
+    r = SSL_dane_enable(c, NULL);
+    break;
+  case NAME_OTHER_DANE:
+    r = SSL_dane_enable(c, "right.example");
+    r &= SSL_set1_host(c, wrong);
+    break;
+  case NAME_NONE:
+    r = SSL_dane_enable(c, NULL);
+    break;
+  case NAME_IP:
+    r = SSL_dane_enable(c, NULL);
+    r &= X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c), "192.0.2.9");
+    break;
+  default:
+    break;
+  }
+  if (types == 2) {
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+    static const unsigned char rpk[] = {2};
+    r &= SSL_set1_server_cert_type(c, rpk, sizeof(rpk));
+    r &= SSL_add_expected_rpk(c, key);
+#endif
+  } else {
+    unsigned char *der = NULL;
+    int n = i2d_PUBKEY(key, &der);
+    r &= SSL_dane_tlsa_add(c, 3, 1, 0, der, n) == 1;
+    OPENSSL_free(der);
+    if (types == 1) {
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+      static const unsigned char x509[] = {0};
+      r &= SSL_set1_server_cert_type(c, x509, sizeof(x509));
+#endif
+    }
+  }
+
+  BIO *a, *b;
+  check(BIO_new_bio_pair(&a, 0, &b, 0), "BIO pair");
+  SSL_set_bio(c, a, a);
+  SSL_set_bio(s, b, b);
+  SSL_set_connect_state(c);
+  SSL_set_accept_state(s);
+  int x = 0, y = 0;
+  for (int i = 0; i < 12; i++) {
+    if (x != 1) {
+      x = SSL_do_handshake(c);
+    }
+    if (y != 1) {
+      y = SSL_do_handshake(s);
+    }
+  }
+  printf("%s TLS 1.%d types %d: setup %d connected %d verify %ld\n",
+         name_labels[how], version - TLS1_VERSION, types, r, x == 1,
+         SSL_get_verify_result(c));
+  ERR_clear_error();
+  SSL_free(c);
+  SSL_free(s);
+  SSL_CTX_free(cc);
+  SSL_CTX_free(sc);
+}
+
+static void names_cases(void) {
+  EVP_PKEY *key = new_key();
+  X509 *cert = named_cert(key);
+  for (int types = 0; types < 3; types++) {
+#if OPENSSL_VERSION_NUMBER < 0x30200000L
+    if (types == 2) {
+      break;
+    }
+#endif
+    for (int how = 0; how < NAME_CASES; how++) {
+      name_run((enum name_case)how, TLS1_2_VERSION, types, cert, key);
+      name_run((enum name_case)how, TLS1_3_VERSION, types, cert, key);
+    }
+  }
+  X509_free(cert);
+  EVP_PKEY_free(key);
+}
+
+#pragma GCC diagnostic pop
+
 int main(int argc, char **argv) {
   const char *which = argc > 1 ? argv[1] : "all";
   /* Unbuffered, so that the lines before a crash are kept. */
@@ -1023,6 +1213,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(which, "names_rustls") == 0) {
     names_rustls();
+  }
+  if (strcmp(which, "names_cases") == 0) {
+    names_cases();
   }
   if (strcmp(which, "layout") == 0) {
     layout();

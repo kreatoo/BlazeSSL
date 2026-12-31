@@ -1735,6 +1735,7 @@ mod names;
 mod padding;
 mod psk;
 mod resumption;
+mod rpk;
 pub(crate) mod security;
 mod sendfile;
 mod session_text;

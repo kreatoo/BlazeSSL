@@ -133,6 +133,23 @@ pub trait ResolvesServerCert: Debug + Send + Sync {
     fn only_raw_public_keys(&self) -> bool {
         false
     }
+
+    /// The certificate types this server can send, most preferred first, as the
+    /// `server_certificate_type` extension lists them. `None` means that
+    /// [`ResolvesServerCert::only_raw_public_keys`] decides, as before.
+    fn server_certificate_types(&self) -> Option<Vec<CertificateType>> {
+        None
+    }
+
+    /// Choose the certificate for the negotiated certificate type. The default ignores the type.
+    fn resolve_for_type(
+        &self,
+        client_hello: ClientHello<'_>,
+        cert_type: CertificateType,
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        let _ = cert_type;
+        self.resolve(client_hello)
+    }
 }
 
 /// A struct representing the received Client Hello

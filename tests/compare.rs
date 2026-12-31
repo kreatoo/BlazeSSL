@@ -126,6 +126,65 @@ fn rsa_pss() {
     compare("rsa_pss");
 }
 
+/// Whether the OpenSSL that the tests build against has raw public keys, which OpenSSL 3.2 added.
+fn has_raw_keys() -> bool {
+    let version = Command::new("pkg-config")
+        .args(["--modversion", "openssl"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(version.stdout).unwrap();
+    let mut parts = text
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (major, minor) >= (3, 2)
+}
+
+/// Like `compare`, but a difference prints every line that is not the same, by line number, so that
+/// one run shows all of them.
+fn compare_all_differences(name: &str) {
+    let program = build(name, name);
+    let expected = output(&program, &[], "");
+    let actual = output(&program, &[], &library_path());
+    if expected == actual {
+        return;
+    }
+    let (e, a): (Vec<&str>, Vec<&str>) = (expected.lines().collect(), actual.lines().collect());
+    // The last line of the OpenSSL output that is not indented: the scenario that the line is in.
+    let mut header = "";
+    for index in 0..e.len().max(a.len()) {
+        let (left, right) = (e.get(index), a.get(index));
+        if let Some(line) = left {
+            if !line.starts_with(' ') {
+                header = line;
+            }
+        }
+        if left != right {
+            eprintln!(
+                "line {} ({header}): OpenSSL {left:?} | BlazeSSL {right:?}",
+                index + 1
+            );
+        }
+    }
+    panic!("outputs differ");
+}
+
+#[test]
+#[ignore]
+fn rpk() {
+    if has_raw_keys() {
+        compare_all_differences("rpk");
+    } else {
+        // Before 3.2 there is nothing to compare with. BlazeSSL refuses the functions.
+        blazessl_only(
+            "rpk_old",
+            &[],
+            "present: 1 1\nset1 client: 0\nerror queued: 1\nexpected: 0\n",
+        );
+    }
+}
+
 #[test]
 #[ignore]
 fn ssl_bio() {
@@ -565,6 +624,20 @@ fn dane_settings() {
 }
 
 /// DANE handshakes on TLS 1.2, with the resumption and dup/clear cases that follow them.
+/// The signature schemes that the two sides accept, with lists that differ, over TLS 1.2 and 1.3.
+#[test]
+#[ignore]
+fn client_sigalgs() {
+    compare("client_sigalgs");
+}
+
+/// The host name checks of DANE-EE records with an X.509 certificate, and of raw keys.
+#[test]
+#[ignore]
+fn dane_names() {
+    compare_args("dane", "dane_names", &["names_cases"]);
+}
+
 #[test]
 #[ignore]
 fn dane_handshake_tls12() {

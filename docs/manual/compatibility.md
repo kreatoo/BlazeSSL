@@ -165,7 +165,7 @@ These differences apply to `SSL_set_quic_tls_cbs`:
 - The message callback gets no event for a HelloRequest that a server sends during a handshake.
 - With a message callback, BlazeSSL sends each handshake message in its own records, as OpenSSL does. Without a callback, a server can put several messages in one record. When only the peer has a callback, its record counts can differ from OpenSSL's.
 - `SSL_trace` prints the same text as OpenSSL for TLS 1.2 and TLS 1.3 messages. The text depends on the libcrypto version at run time. Before 3.5, a record header reads "Sent Record" and an extension of a compressed certificate type is printed as bytes. From 3.5 on, it reads "Sent TLS Record" and decodes those extensions. The "UNPARSABLE" spelling starts with 3.0.19, 3.3.6, 3.4.4, 3.5.5, 3.6.1 and 4.0.0. Earlier releases print "UNPARSEABLE".
-- `SSL_trace` does not print DTLS messages, because BlazeSSL has no DTLS. It does not print raw public keys, because BlazeSSL does not negotiate them.
+- `SSL_trace` does not print DTLS messages, because BlazeSSL has no DTLS. It does not decode a raw public key in a Certificate message.
 - `SSL_trace` with a zero-length inner content type prints 0 as the type. OpenSSL reads one byte past the length it is given.
 - `SSL_trace` with a NULL BIO writes nothing. OpenSSL crashes.
 - Before a cipher is chosen, the key exchange is "UNKNOWN". OpenSSL crashes when it prints a key exchange then.
@@ -262,3 +262,13 @@ The ring build (`make ENGINE=ring`) differs from the default AWS-LC build in the
 - It has no post-quantum groups. Its default groups are X25519, P-256 and P-384. OpenSSL 3.5 and later offer X25519MLKEM768 by default, so a handshake can use another group. A list with only post-quantum groups fails.
 - It cannot use an ECDSA key with P-521. Handshakes with such a key fail.
 - It cannot sign ECDSA with SHA-512 for a P-256 or P-384 key. A TLS 1.2 handshake that needs this fails.
+
+## Raw public keys
+
+BlazeSSL supports raw public keys (RFC 7250) on both sides, in TLS 1.2 and TLS 1.3. These are the differences:
+
+- On OpenSSL 3.0 and 3.1, the raw key functions refuse. They return 0 and put an error on the queue. Those releases have no `X509_STORE_CTX_init_rpk`.
+- A session that was made with a raw key is never resumed, and no session is offered while raw keys are configured. The server issues no ticket and no session ID then. OpenSSL resumes such a session and keeps the key in it.
+- A session keeps the peer's raw key in memory. `i2d_SSL_SESSION` and `d2i_SSL_SESSION` do not write it, so a session read from bytes has no key. OpenSSL writes it as `peer_rpk`.
+- While an application callback runs, `SSL_get_negotiated_client_cert_type` and `SSL_get_negotiated_server_cert_type` return 0. OpenSSL gives the chosen types.
+- After a server refuses the handshake while it accepts it, `SSL_get_negotiated_server_cert_type` returns 0. OpenSSL keeps the type it chose. The choice is made in rustls, which consumes the connection in that step, so BlazeSSL cannot read it.

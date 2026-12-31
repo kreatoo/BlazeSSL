@@ -133,6 +133,24 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
         false
     }
 
+    /// The certificate types this client can send, most preferred first, as the
+    /// `client_certificate_type` extension lists them. `None` means that
+    /// [`ResolvesClientCert::only_raw_public_keys`] decides, as before.
+    fn client_certificate_types(&self) -> Option<Vec<crate::enums::CertificateType>> {
+        None
+    }
+
+    /// Resolve the client certificate of the negotiated certificate type. The default ignores the type.
+    fn resolve_for_type(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+        cert_type: crate::enums::CertificateType,
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        let _ = cert_type;
+        self.resolve(root_hint_subjects, sigschemes)
+    }
+
     /// Return true if any certificates at all are available.
     fn has_certs(&self) -> bool;
 }

@@ -343,6 +343,14 @@ fn emit_client_hello_for_retry(
         exts.server_certificate_types = Some(vec![CertificateType::RawPublicKey]);
     }
 
+    // The lists of the verifier and the resolver, which replace the flags above.
+    if let Some(list) = config.verifier.server_certificate_types() {
+        exts.server_certificate_types = Some(list);
+    }
+    if let Some(list) = config.client_auth_cert_resolver.client_certificate_types() {
+        exts.client_certificate_types = Some(list);
+    }
+
     // If this is a second client hello we're constructing in response to an HRR, and
     // we've rejected ECH or sent GREASE ECH, then we need to carry forward the
     // exact same ECH extension we used in the first hello.
@@ -652,6 +660,15 @@ pub(super) fn process_server_cert_type_extension(
     config: &ClientConfig,
     server_cert_extension: Option<&CertificateType>,
 ) -> Result<Option<(ExtensionType, CertificateType)>, Error> {
+    if let Some(own) = config.verifier.server_certificate_types() {
+        process_listed_cert_type(
+            common,
+            &own,
+            server_cert_extension.copied(),
+            ExtensionType::ServerCertificateType,
+        )?;
+        return Ok(None);
+    }
     process_cert_type_extension(
         common,
         config
@@ -667,6 +684,15 @@ pub(super) fn process_client_cert_type_extension(
     config: &ClientConfig,
     client_cert_extension: Option<&CertificateType>,
 ) -> Result<Option<(ExtensionType, CertificateType)>, Error> {
+    if let Some(own) = config.client_auth_cert_resolver.client_certificate_types() {
+        process_listed_cert_type(
+            common,
+            &own,
+            client_cert_extension.copied(),
+            ExtensionType::ClientCertificateType,
+        )?;
+        return Ok(None);
+    }
     process_cert_type_extension(
         common,
         config
@@ -755,6 +781,26 @@ impl State<ClientConnectionData> for ExpectServerHello {
         }
 
         cx.common.negotiated_version = Some(version);
+
+        // RFC 7250 in TLS 1.2: the server's ServerHello says which types it chose, as in TLS 1.3.
+        if version == TLSv1_2 {
+            if let Some(own) = config.verifier.server_certificate_types() {
+                process_listed_cert_type(
+                    cx.common,
+                    &own,
+                    server_hello.extensions.server_certificate_type,
+                    ExtensionType::ServerCertificateType,
+                )?;
+            }
+            if let Some(own) = config.client_auth_cert_resolver.client_certificate_types() {
+                process_listed_cert_type(
+                    cx.common,
+                    &own,
+                    server_hello.extensions.client_certificate_type,
+                    ExtensionType::ClientCertificateType,
+                )?;
+            }
+        }
 
         // Certificate transparency. A TLS 1.2 server sends its timestamps in the ServerHello. The list above
         // refused them unless the ClientHello asked, and a TLS 1.3 ServerHello has none.
@@ -1080,6 +1126,31 @@ impl State<ClientConnectionData> for ExpectServerHelloOrHelloRetryRequest {
     }
 }
 
+/// The server's choice from a list that the client gave, as `tls_parse_stoc_server_cert_type` checks it:
+/// the value must be one of the client's types. Without the extension, the type is X.509.
+fn process_listed_cert_type(
+    common: &mut CommonState,
+    own: &[CertificateType],
+    chosen: Option<CertificateType>,
+    extension_type: ExtensionType,
+) -> Result<(), Error> {
+    let cert_type = match chosen {
+        None => CertificateType::X509,
+        Some(cert_type) if own.contains(&cert_type) => cert_type,
+        Some(_) => {
+            return Err(common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                Error::PeerIncompatible(PeerIncompatible::IncorrectCertificateTypeExtension),
+            ))
+        }
+    };
+    match extension_type {
+        ExtensionType::ServerCertificateType => common.negotiated_server_cert_type = cert_type,
+        _ => common.negotiated_client_cert_type = cert_type,
+    }
+    Ok(())
+}
+
 fn process_cert_type_extension(
     common: &mut CommonState,
     client_expects: bool,
@@ -1094,9 +1165,12 @@ fn process_cert_type_extension(
             AlertDescription::HandshakeFailure,
             Error::PeerIncompatible(PeerIncompatible::IncorrectCertificateTypeExtension),
         )),
-        (_, Some(CertificateType::RawPublicKey)) => {
-            unreachable!("Caught by `PeerMisbehaved::UnsolicitedEncryptedExtension`")
-        }
+        // The server chose raw keys, which this side never offered. A peer must not be able to reach a
+        // panic here, so this is an error, as the unsolicited extension check would have made it.
+        (_, Some(CertificateType::RawPublicKey)) => Err(common.send_fatal_alert(
+            AlertDescription::UnsupportedExtension,
+            PeerMisbehaved::UnsolicitedEncryptedExtension,
+        )),
         (_, _) => Ok(None),
     }
 }

@@ -80,6 +80,8 @@ pub struct SessionExtra {
     pub max_early_data: u32,
     pub peer: Option<OwnedX509>,
     pub peer_chain: Option<OwnedX509Stack>,
+    /// The raw public key of the peer, when it sent one instead of a certificate.
+    pub peer_rpk: Option<crate::evp_pkey::EvpPkey>,
     /// Made when the application first gets to see the session, because that calls it.
     pub ex_data: ExData,
     pub client: Option<ClientValue>,
@@ -116,6 +118,7 @@ impl Default for SessionExtra {
             max_early_data: 0,
             peer: None,
             peer_chain: None,
+            peer_rpk: None,
             ex_data: ExData::default(),
             client: None,
             names: Names::default(),
@@ -200,6 +203,7 @@ impl SslSession {
                 .as_ref()
                 .map(|peer| OwnedX509::new_incref(peer.borrow_ref())),
             peer_chain: extra.peer_chain.clone(),
+            peer_rpk: extra.peer_rpk.clone(),
             ex_data: ExData::default(),
             client: extra.client.clone(),
             names: extra.names.clone(),
@@ -623,6 +627,23 @@ pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
 
 extern "C" {
     fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+}
+
+impl SessionExtra {
+    /// Gives the session the peer's raw key, once. A key that is set is never replaced, because the
+    /// application may hold the pointer that `SSL_SESSION_get0_peer_rpk` gave it.
+    pub(crate) fn set_peer_rpk_once(&mut self, key: Option<crate::evp_pkey::EvpPkey>) {
+        if self.peer_rpk.is_none() {
+            self.peer_rpk = key;
+        }
+    }
+
+    /// The raw public key of the peer, or null. Borrowed from the session.
+    pub(crate) fn peer_rpk_pointer(&self) -> *mut openssl_sys::EVP_PKEY {
+        self.peer_rpk
+            .as_ref()
+            .map_or(ptr::null_mut(), |key| key.borrow_ref())
+    }
 }
 
 #[cfg(test)]
