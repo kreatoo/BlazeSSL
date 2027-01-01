@@ -103,6 +103,8 @@ mod custom_ext;
 mod constants;
 mod dane;
 mod early_data;
+#[cfg(ossl_abi = "4")]
+mod ech;
 mod engine;
 #[allow(
     // relax naming convention lints for openssl API
@@ -779,6 +781,9 @@ impl fmt::Debug for SslSession {
 /// users share it through a `Shared` cell from [`not_thread_safe`].
 pub struct SslContext {
     method: &'static SslMethod,
+    /// The Encrypted Client Hello settings that new connections copy.
+    #[cfg(ossl_abi = "4")]
+    ech: ech::client::Settings,
     ex_data: ex_data::ExData,
     versions: EnabledVersions,
     caches: cache::SessionCaches,
@@ -914,6 +919,8 @@ impl SslContext {
             security_level: DEFAULT_SECURITY_LEVEL,
             sec_cb: None,
             sec_ex: ptr::null_mut(),
+            #[cfg(ossl_abi = "4")]
+            ech: Default::default(),
             alpn: vec![],
             alpn_wire: vec![],
             alpn_callback: callbacks::AlpnCallbackConfig::default(),
@@ -1338,6 +1345,9 @@ impl RefusedSettings {
 /// [`connection`] takes the connection out of this while a call uses it.
 struct Ssl {
     ctx: ContextRef,
+    /// The Encrypted Client Hello settings of this connection, copied from the context by `SSL_new`.
+    #[cfg(ossl_abi = "4")]
+    ech: ech::client::Settings,
     /// Set from the context by `SSL_new`, and by `SSL_set_ssl_method` afterwards.
     method: &'static SslMethod,
     /// The context the `SSL` was made with. Its session cache, callbacks, counters and ticket
@@ -1504,6 +1514,8 @@ impl Ssl {
             chain_failure: Default::default(),
             sec_cb: None,
             sec_ex: ptr::null_mut(),
+            #[cfg(ossl_abi = "4")]
+            ech: Default::default(),
             ctx: ctx.clone(),
             method: inner.method,
             session_ctx: ctx.clone(),
@@ -2096,6 +2108,10 @@ impl Ssl {
             max_cert_list: self.max_cert_list,
             root_hint_subjects,
             strict: self.cert_flags & conf::CERT_FLAG_TLS_STRICT != 0,
+            #[cfg(ossl_abi = "4")]
+            only_name: ech::client::name_after_rejection(self),
+            #[cfg(not(ossl_abi = "4"))]
+            only_name: None,
             accepted_cert_types: if self.is_server() {
                 self.client_cert_types.clone()
             } else {
@@ -2113,6 +2129,11 @@ impl Ssl {
             self.verify_state.clone(),
             provider,
         ))
+    }
+
+    #[cfg(ossl_abi = "4")]
+    fn clear_sni_hostname(&mut self) {
+        self.sni_server_name = None;
     }
 
     fn set_sni_hostname(&mut self, hostname: &str) -> bool {
@@ -2170,6 +2191,14 @@ impl Ssl {
         self.refused_settings.check()?;
 
         let (config, server_name, schemes) = client_session::client_config(self)?;
+        #[cfg(ossl_abi = "4")]
+        {
+            let inner_name = self
+                .sni_server_name
+                .as_ref()
+                .map(|name| name.to_str().into_owned());
+            self.ech.begin(config.ech_mode.as_ref(), inner_name);
+        }
         // Early data is offered only after `SSL_write_early_data`, as OpenSSL offers it.
         let config = match self.early.attempted {
             true => {

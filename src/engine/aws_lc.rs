@@ -23,3 +23,9 @@ pub fn psk_cipher_suites() -> [SupportedCipherSuite; 4] {
         TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
     ]
 }
+
+/// The HPKE suites of ECH: the ones of AWS-LC, which rustls wraps.
+#[cfg(ossl_abi = "4")]
+pub fn hpke_suites() -> &'static [&'static dyn rustls::crypto::hpke::Hpke] {
+    rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES
+}

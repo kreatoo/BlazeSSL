@@ -357,6 +357,9 @@ class ElfFile:
                 self.exports.setdefault(name, []).append(version)
 
 
+# Prefixes of libcrypto functions that OpenSSL 3.0 does not have (HPKE is from OpenSSL 3.2).
+ABI4_ONLY_IMPORT_PREFIXES = ("OSSL_HPKE_",)
+
 _NUM_LINE_RE = re.compile(r"^\s*([^\s#]+)\s+(\d+)\s+([0-9_]+)\s+(\S.*?)\s*$")
 
 
@@ -432,6 +435,12 @@ def check(path, reference):
             return ["wrong SONAME: missing (expected libssl.so.3 or libssl.so.4)"]
         return ["wrong SONAME: %s (expected libssl.so.3 or libssl.so.4)" % soname]
     abi = "3" if soname.endswith(".3") else "4"
+    # libcrypto functions that OpenSSL 3.0 lacks. libssl.so.3 must not import them: the code that
+    # uses them is built only for the 4 ABI, see `ossl_abi` in build.rs.
+    if abi == "3":
+        for name, _version, _source, _binding in elf.imports:
+            if name.startswith(ABI4_ONLY_IMPORT_PREFIXES):
+                errors.append("libssl.so.3 imports %s, which OpenSSL 3.0 lacks" % name)
 
     num_path = Path(__file__).resolve().parent.parent / "abi" / ("openssl-%s.num" % abi)
     try:

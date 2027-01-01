@@ -40,7 +40,10 @@ use rustls::client::{
 };
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::CertificateType;
-use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, NamedGroup, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, HandshakeKind, NamedGroup, ProtocolVersion,
+    SignatureScheme,
+};
 
 use crate::cache::{self, SessionStats, TimeBase};
 use crate::callbacks::{self, SslCallbackContext};
@@ -610,6 +613,20 @@ pub(crate) fn client_config(
         // As in OpenSSL, when every version is refused, the client has no protocols.
         return Err(Error::ssl(crate::error::NO_PROTOCOLS_AVAILABLE));
     }
+    // Encrypted Client Hello: a configuration needs TLS 1.3, and then the connection uses TLS 1.3 only,
+    // because a TLS 1.2 handshake cannot check the offer. GREASE keeps the versions.
+    #[cfg(ossl_abi = "4")]
+    let (ech_mode, tls13_only) = {
+        let has_tls13 = versions
+            .iter()
+            .any(|v| v.version == ProtocolVersion::TLSv1_3);
+        crate::ech::client::connection_mode(ssl, has_tls13)?
+    };
+    #[cfg(not(ossl_abi = "4"))]
+    let (ech_mode, tls13_only): (Option<rustls::client::EchMode>, bool) = (None, false);
+    if tls13_only {
+        versions.retain(|v| v.version == ProtocolVersion::TLSv1_3);
+    }
     let provider = ssl.client_crypto_provider();
     // As in OpenSSL, a list with only PSK suites has no ciphers for a client without a callback.
     if provider.cipher_suites.is_empty() {
@@ -641,6 +658,7 @@ pub(crate) fn client_config(
         ssl.max_cert_list,
     );
     config.alpn_protocols.clone_from(&ssl.alpn);
+    config.ech_mode = ech_mode;
     // With a CT callback the ClientHello asks for the timestamps, and this connection receives them.
     if ssl.ct_cb.is_some() {
         config.sct_receiver = Some(ssl.ct.clone());

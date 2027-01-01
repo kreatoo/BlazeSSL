@@ -16,7 +16,6 @@
 # Failure values
 DTLSv1_listen -1  # doc/man3/DTLSv1_listen.pod: 0 is non-fatal retry, <0 fatal error; ssl/d1_lib.c returns -1 on failure
 SSL_CTX_set_tlsext_use_srtp 1  # doc/man3/SSL_CTX_set_tlsext_use_srtp.pod: returns 0 on success or 1 on error
-SSL_ech_get1_status -103 out=2p,3p  # include/openssl/ech.h: SSL_ECH_STATUS_NOT_CONFIGURED; 0 would report a failed ECH attempt
 SSL_get_blocking_mode -1  # doc/man3/SSL_set_blocking_mode.pod: returns -1 on unsupported SSL object; ssl/ssl_lib.c returns -1 for non-QUIC
 SSL_get_handshake_rtt -1 out=2p  # doc/man3/SSL_get_handshake_rtt.pod: 0 means not available yet, -1 on error; ssl/ssl_lib.c returns -1, the honest failure
 SSL_get_stream_id -1  # doc/man3/SSL_get_stream_id.pod: UINT64_MAX (all bits set) for non-QUIC; valid stream IDs are below 2**62
@@ -31,11 +30,7 @@ SSL_srp_server_param_with_username 2  # ssl/tls_srp.c returns SSL3_AL_FATAL (2) 
 SSL_stateless -1  # doc/man3/DTLSv1_listen.pod: 0 means a HelloRetryRequest was sent, -1 any other error; ssl/ssl_lib.c returns 1/0/-1
 
 # Outputs that must be cleared
-OSSL_ECHSTORE_get1_info 0 out=3p,4p,5p,6i  # outputs only: callers may read them after a failure
-OSSL_ECHSTORE_num_entries 0 out=2i  # outputs only: callers may read them after a failure
-OSSL_ECHSTORE_num_keys 0 out=2i  # outputs only: callers may read them after a failure
 SSL_CTX_get_domain_flags 0 out=2p  # outputs only: callers may read them after a failure
-SSL_ech_get1_retry_config 0 out=2p,3p  # outputs only: callers may read them after a failure
 SSL_get_all_async_fds 0 out=3p  # outputs only: callers may read them after a failure
 SSL_get_async_status 0 out=2i  # outputs only: callers may read them after a failure
 SSL_get_changed_async_fds 0 out=3p,5p  # outputs only: callers may read them after a failure

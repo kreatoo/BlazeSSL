@@ -347,7 +347,11 @@ pub struct ClientConfig {
     pub cert_compression_cache: Arc<compress::CompressionCache>,
 
     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
-    pub(super) ech_mode: Option<EchMode>,
+    ///
+    /// Set it after the builder to offer ECH or GREASE without the TLS 1.3 restriction of
+    /// [`ConfigBuilder::with_ech`]. With [`EchMode::Enable`], the caller must allow only TLS 1.3, as
+    /// `with_ech` does. See `vendor/README.md`.
+    pub ech_mode: Option<EchMode>,
 
     /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
     ///
@@ -996,6 +1000,20 @@ mod connection {
             self.inner.core.data.ech_status
         }
 
+        /// The ECH retry configurations that the server sent, as an encoded ECHConfigList, or `None`.
+        ///
+        /// They are kept after a rejected offer, and after a GREASE offer that the server answered. They
+        /// must not be used unless [`Self::ech_retry_authenticated`] is true.
+        pub fn ech_retry_configs(&self) -> Option<&[u8]> {
+            self.inner.core.data.ech_retry_configs.as_deref()
+        }
+
+        /// Whether the server that sent the retry configurations is authenticated: its certificate, its
+        /// signature and its `Finished` message are checked. Before that, anyone may have sent them.
+        pub fn ech_retry_authenticated(&self) -> bool {
+            self.inner.core.data.ech_retry_authenticated
+        }
+
         /// Returns the number of TLS1.3 tickets that have been received.
         pub fn tls13_tickets_received(&self) -> u32 {
             self.inner.tls13_tickets_received
@@ -1268,6 +1286,10 @@ impl std::error::Error for EarlyDataError {}
 pub struct ClientConnectionData {
     pub(super) early_data: EarlyData,
     pub(super) ech_status: EchStatus,
+    /// The ECH retry configurations that the server sent, as an ECHConfigList.
+    pub(super) ech_retry_configs: Option<Vec<u8>>,
+    /// Whether the handshake has reached the server's `Finished`, with every check passed.
+    pub(super) ech_retry_authenticated: bool,
 }
 
 impl ClientConnectionData {
@@ -1275,6 +1297,8 @@ impl ClientConnectionData {
         Self {
             early_data: EarlyData::new(),
             ech_status: EchStatus::NotOffered,
+            ech_retry_configs: None,
+            ech_retry_authenticated: false,
         }
     }
 }

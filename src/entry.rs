@@ -725,11 +725,17 @@ entry! {
             let ctx = ctx.get();
             (ctx.sec_cb, ctx.sec_ex)
         };
+        #[cfg(ossl_abi = "4")]
+        let ech = ctx.get().ech.clone();
         let out = to_arc_mut_ptr(NotThreadSafe::new(crate::Ssl::new(ContextRef(ctx))));
         if let Some(new) = clone_arc(out as *const SSL) {
             let mut new = new.get_mut();
             new.sec_cb = sec_cb;
             new.sec_ex = sec_ex;
+            #[cfg(ossl_abi = "4")]
+            {
+                new.ech = ech;
+            }
         }
         let Some(ex_data) = ExData::new_ssl(out) else {
             _SSL_free(out);
@@ -1724,6 +1730,8 @@ mod custom_ext;
 mod dane;
 mod dup;
 mod early_data;
+#[cfg(ossl_abi = "4")]
+mod ech;
 mod export;
 mod extensions;
 mod files;

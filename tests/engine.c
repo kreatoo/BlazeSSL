@@ -101,6 +101,49 @@ static int connects(const char *kind, int max_version, const char *sigalgs) {
   return ok;
 }
 
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+#include <openssl/ech.h>
+/* Whether a client with an ECH configuration writes a ClientHello. OpenSSL
+ * does; BlazeSSL does when its crypto engine has the HPKE suites, and refuses
+ * the offer otherwise. */
+static int ech_offered(void) {
+  OSSL_ECHSTORE *es = OSSL_ECHSTORE_new(NULL, NULL);
+  OSSL_HPKE_SUITE suite = {0x0020, 0x0001, 0x0001};
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  SSL *ssl = NULL;
+  BIO *rbio = BIO_new(BIO_s_mem());
+  BIO *wbio = BIO_new(BIO_s_mem());
+  int offered = 0;
+  if (es != NULL && ctx != NULL && rbio != NULL && wbio != NULL &&
+      OSSL_ECHSTORE_new_config(es, OSSL_ECH_CURRENT_VERSION, 0, "example.com",
+                               suite) == 1 &&
+      SSL_CTX_set1_echstore(ctx, es) == 1) {
+    ssl = SSL_new(ctx);
+    if (ssl != NULL) {
+      SSL_set_tlsext_host_name(ssl, "inner.example");
+      SSL_set_bio(ssl, rbio, wbio);
+      SSL_set_connect_state(ssl);
+      SSL_do_handshake(ssl);
+      offered = BIO_ctrl_pending(wbio) > 0;
+      rbio = NULL;
+      wbio = NULL;
+    }
+  }
+  if (ssl != NULL)
+    SSL_free(ssl);
+  if (rbio != NULL)
+    BIO_free(rbio);
+  if (wbio != NULL)
+    BIO_free(wbio);
+  OSSL_ECHSTORE_free(es);
+  SSL_CTX_free(ctx);
+  ERR_clear_error();
+  return offered;
+}
+#else
+static int ech_offered(void) { return 0; }
+#endif
+
 static void capabilities(void) {
   /* OpenSSL 3.5 and later know the hybrid group, and BlazeSSL knows it when its
    * engine has it. */
@@ -115,6 +158,7 @@ static void capabilities(void) {
          connects("ecdsa-p521", 0, NULL) ? "yes" : "no");
   printf("capability ecdsa-sha512 %s\n",
          connects("ecdsa-p256", TLS1_2_VERSION, "ECDSA+SHA512") ? "yes" : "no");
+  printf("capability ech %s\n", ech_offered() ? "yes" : "no");
 }
 
 static void connection(const char *name, int version, const char *groups_client,

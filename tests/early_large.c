@@ -256,6 +256,40 @@ static void stops_reading(SSL_CTX *cc, SSL_CTX *sc) {
   SSL_free(s);
 }
 
+/* Neither SSL_set_connect_state nor SSL_set_accept_state is called: the early
+ * data functions choose the side, if the method has only one. */
+static void no_state(SSL_CTX *cc, SSL_CTX *sc) {
+  SSL_CTX *both = SSL_CTX_new(TLS_method());
+  SSL_SESSION *sess = session(cc, sc);
+  SSL *c = SSL_new(cc), *s = SSL_new(sc), *b = SSL_new(both);
+  BIO *cb, *sb;
+  unsigned char buf[64];
+  size_t written = 0, n = 0;
+  printf("without SSL_set_connect_state\n");
+  check(BIO_new_bio_pair(&cb, 0, &sb, 0) == 1, "BIO pair");
+  SSL_set_bio(c, cb, cb);
+  SSL_set_bio(s, sb, sb);
+  check(SSL_set_session(c, sess) == 1, "set session");
+  SSL_SESSION_free(sess);
+  int rc = SSL_read_early_data(c, buf, sizeof(buf), &n);
+  printf("  read on a client: %d, reason %d\n", rc,
+         ERR_GET_REASON(ERR_peek_last_error()));
+  ERR_clear_error();
+  rc = SSL_write_early_data(b, "early", 5, &written);
+  printf("  write with TLS_method: %d, reason %d\n", rc,
+         ERR_GET_REASON(ERR_peek_last_error()));
+  ERR_clear_error();
+  rc = SSL_write_early_data(c, "early", 5, &written);
+  printf("  write: %d\n", rc);
+  rc = SSL_read_early_data(s, buf, sizeof(buf), &n);
+  printf("  read: %d, %d bytes\n", rc, (int)n);
+  ERR_clear_error();
+  SSL_free(b);
+  SSL_free(c);
+  SSL_free(s);
+  SSL_CTX_free(both);
+}
+
 /* `small` runs the cases where OpenSSL fails: it counts a record against the
  * limit again for each retry. */
 int main(int argc, char **argv) {
@@ -272,6 +306,7 @@ int main(int argc, char **argv) {
     large(cc, sc, 4 * LARGE);
     too_much(cc, sc);
     stops_reading(cc, sc);
+    no_state(cc, sc);
   }
   SSL_SESSION_free(saved);
   SSL_CTX_free(cc);

@@ -360,6 +360,17 @@ fn emit_client_hello_for_retry(
         }
     }
 
+    // After a rejection by a HelloRetryRequest, this hello is for the public server and in clear: it
+    // has the outer ALPN list, and not the ticket of the hidden server.
+    if cx.data.ech_status == EchStatus::Rejected {
+        input.resuming = None;
+        if let Some(EchMode::Enable(ech_config)) = &config.ech_mode {
+            if let Some(protocols) = &ech_config.outer_alpn {
+                exts.protocols = Some(protocols.clone());
+            }
+        }
+    }
+
     // Do we have a SessionID or ticket cached for this host?
     let tls13_session = prepare_resumption(&input.resuming, &mut exts, suite, cx, config);
 

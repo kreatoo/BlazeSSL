@@ -31,3 +31,9 @@ pub fn psk_cipher_suites() -> [SupportedCipherSuite; 4] {
         TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
     ]
 }
+
+/// ring has no HPKE, so Encrypted Client Hello is refused with this engine.
+#[cfg(ossl_abi = "4")]
+pub fn hpke_suites() -> &'static [&'static dyn rustls::crypto::hpke::Hpke] {
+    &[]
+}

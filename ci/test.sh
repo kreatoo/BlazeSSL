@@ -73,7 +73,8 @@ if ! "$container" run --rm -i \
     -e ENGINE="$engine" \
     "$image" \
     sh -eu -c '
-      tar -xf - -C /src
+      # With new times (-m), so that cargo and make never take an older build for this source.
+      tar -xmf - -C /src
       exec 0</dev/null
       cd /src
 

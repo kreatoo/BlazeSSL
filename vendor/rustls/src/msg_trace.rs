@@ -97,7 +97,9 @@ impl CommonState {
     fn trace_queued_records(&mut self) {
         // Once the records are encrypted, a queued one is not a plaintext message. OpenSSL reports
         // them as they were written, which this cannot tell, so none are reported then.
-        if self.record_layer.is_encrypting() {
+        // A client that sends early data encrypts from the start. Its ClientHello is queued still, and
+        // in plaintext.
+        if self.record_layer.is_encrypting() && !self.early_traffic {
             return;
         }
         let mut queued = Vec::new();
@@ -105,6 +107,9 @@ impl CommonState {
             queued.push(record);
         }
         for record in &queued {
+            if record.first() == Some(&23) {
+                continue;
+            }
             self.trace_queued_record(record);
         }
         for record in queued {
@@ -184,6 +189,8 @@ impl CommonState {
         }
         let inner = match self.negotiated_version {
             Some(ProtocolVersion::TLSv1_3) => Some(message.typ),
+            // Early data is TLS 1.3, and comes before the version is negotiated.
+            None if self.early_traffic => Some(message.typ),
             _ => None,
         };
         let suite = self.suite.map(|suite| suite.suite());

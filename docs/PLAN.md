@@ -36,13 +36,13 @@ Phases 0, 1 and 2 are done. Each row below is the output of `ci/test.sh` on x86-
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 155 of 155 | 118 of 118 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 155 of 155 | 118 of 118 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 155 of 155 | 118 of 118 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 155 of 155 | 118 of 118 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 155 of 155 | 122 of 122 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 155 of 155 | 122 of 122 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 167 of 167 | 122 of 122 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 167 of 167 | 122 of 122 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04. It passed 11 of 20 on Debian 13.
-The 97 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
+The 101 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -76,6 +76,7 @@ Phase 2:
 - [x] Certificate Transparency on the client, and the server's extension for it.
 - [x] Raw public keys.
 - [x] Early data.
+- [x] Encrypted Client Hello for clients, in `libssl.so.4`.
 - [x] Session callbacks: sessions that may not be resumed, session IDs, and application data in tickets.
 
 ## Filling the gaps in rustls

@@ -110,6 +110,31 @@ An application with its own session cache must help. Its get callback must give 
 
 `SSL_OP_NO_ANTI_REPLAY` turns this protection off.
 
+## Encrypted Client Hello
+
+A client offers Encrypted Client Hello (ECH) when it has an ECHConfigList for the server. The list comes from the `ech` parameter of the server's HTTPS DNS record, in base64, or in binary. Give it to the connection in one of two ways.
+
+```c
+/* The list, as it is. OpenSSL accepts base64 or binary here. */
+SSL_set1_ech_config_list(ssl, ecl, ecl_len);
+
+/* Or a store, which can also come from a PEM file with OSSL_ECHSTORE_read_pem. */
+OSSL_ECHSTORE *es = OSSL_ECHSTORE_new(NULL, NULL);
+OSSL_ECHSTORE_read_echconfiglist(es, bio);
+SSL_CTX_set1_echstore(ctx, es);
+OSSL_ECHSTORE_free(es);
+```
+
+Set the inner name with `SSL_set_tlsext_host_name` as usual. It is the name that is encrypted. The handshake is TLS 1.3 only.
+
+The connection fails before it sends anything if ECH cannot be used. This is so with an empty store, without TLS 1.3, or if no configuration has a suite that BlazeSSL has. The inner name is never sent in clear then.
+
+After the handshake, `SSL_ech_get1_status` says what happened. `SSL_ECH_STATUS_SUCCESS` (1) means the server accepted the offer. `SSL_ECH_STATUS_FAILED_ECH` (-105) means the server rejected it, and `SSL_ech_get1_retry_config` gives the configurations to retry with. BlazeSSL gives them only if the server has proved that it is the public name. If you use `SSL_CTX_set_cert_verify_callback`, your callback must check the public name after a rejection. Free the names that the call gives with `OPENSSL_free`.
+
+To hide that the client uses ECH at all, set `SSL_OP_ECH_GREASE`. A connection without a configuration then sends a GREASE extension. If the status is `SSL_ECH_STATUS_GREASE_ECH` (3), the server sent configurations. Do not use them: RFC 9849 tells a client to ignore them. Get the configurations from DNS. Choose the GREASE suite with `SSL_ech_set1_grease_suite`, or keep the default.
+
+A server cannot use ECH with BlazeSSL. Do not give a server a store, and do not expect a server to decrypt the inner name. See [compatibility](https://kreatoo.github.io/BlazeSSL/ssl/manual/compatibility/index.html) for the refused functions.
+
 ## Build notes
 
 `.cargo/config.toml` sets `AWS_LC_SYS_NO_JITTER_ENTROPY=1`. Cargo reads this file only when it runs in the repository. Without the setting, each new process loses about 30 ms in its first connection. `build.rs` prints a warning when the variable is not set.

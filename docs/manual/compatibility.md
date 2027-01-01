@@ -282,3 +282,19 @@ BlazeSSL supports raw public keys (RFC 7250) on both sides, in TLS 1.2 and TLS 1
 - A session keeps the peer's raw key in memory. `i2d_SSL_SESSION` and `d2i_SSL_SESSION` do not write it, so a session read from bytes has no key. OpenSSL writes it as `peer_rpk`.
 - While an application callback runs, `SSL_get_negotiated_client_cert_type` and `SSL_get_negotiated_server_cert_type` return 0. OpenSSL gives the chosen types.
 - After a server refuses the handshake while it accepts it, `SSL_get_negotiated_server_cert_type` returns 0. OpenSSL keeps the type it chose. The choice is made in rustls, which consumes the connection in that step, so BlazeSSL cannot read it.
+
+## Encrypted Client Hello
+
+Only `libssl.so.4` has Encrypted Client Hello (ECH). BlazeSSL has the client side.
+
+- A server cannot use ECH. `SSL_CTX_set1_echstore`, `SSL_set1_echstore` and `SSL_set1_ech_config_list` return 0 with an error there. If the context got a store before it was known to be a server, the handshake fails.
+- A connection with a configuration uses TLS 1.3 only. If TLS 1.3 is switched off, it fails before it sends anything. OpenSSL fails after the handshake.
+- A connection with an empty store fails before it sends anything. OpenSSL sends the inner name in clear.
+- After `SSL_clear`, the next connection of the `SSL` uses ECH too. With OpenSSL 4.0.4, that connection fails.
+- After a rejection, the public name counts for this connection only. OpenSSL leaves it in the verify parameters of the `SSL`.
+- With `SSL_VERIFY_NONE`, there are no retry configurations if the check of the certificate failed. This also counts for GREASE. OpenSSL gives them.
+- A request for no outer server name is refused. `SSL_ech_set_grease_type` is refused.
+- ECH does not work with an external pre-shared key or with QUIC. These connections fail.
+- BlazeSSL skips a configuration that has the same extension twice. OpenSSL uses it.
+- If a server rejects ECH and chooses a protocol from the outer ALPN list, BlazeSSL gives the retry configurations. OpenSSL 4.0.4 fails with a decode error.
+- The ring engine has no ECH. A connection with a configuration fails. `SSL_OP_ECH_GREASE` sends nothing.

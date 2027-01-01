@@ -30,18 +30,18 @@ OpenSSL manual page for the function, where there is one.
 | `ERR_load_SSL_strings` [^deprecatedin_3_0] | 3, 4 |  |  |  | ✅ |
 | [`OPENSSL_cipher_name`](https://docs.openssl.org/master/man3/SSL_CIPHER_get_name/) | 3, 4 |  |  |  | ✅ |
 | [`OPENSSL_init_ssl`](https://docs.openssl.org/master/man3/OPENSSL_init_ssl/) | 3, 4 | ✅ | ✅ |  | ✅ |
-| [`OSSL_ECHSTORE_downselect`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_flush_keys`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_free`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_get1_info`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_new`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_new_config`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_num_entries`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_num_keys`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_read_echconfiglist`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_read_pem`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_set1_key_and_read_pem`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`OSSL_ECHSTORE_write_pem`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`OSSL_ECHSTORE_downselect`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_flush_keys`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_free`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_get1_info`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_new`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_new_config`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_num_entries`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_num_keys`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_read_echconfiglist`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_read_pem`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_set1_key_and_read_pem`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`OSSL_ECHSTORE_write_pem`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`OSSL_QUIC_client_method`](https://docs.openssl.org/master/man3/OSSL_QUIC_client_method/) [^quic] | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`OSSL_QUIC_client_thread_method`](https://docs.openssl.org/master/man3/OSSL_QUIC_client_method/) [^quic] | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`OSSL_QUIC_method`](https://docs.openssl.org/master/man3/OSSL_QUIC_client_method/) [^quic] | 4 |  |  |  | ⚠️ [^stub] |
@@ -103,8 +103,8 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_dane_enable`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_dane_mtype_set`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_dane_set_flags`](https://docs.openssl.org/master/man3/SSL_CTX_dane_enable/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_ech_set1_outer_alpn_protos`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_CTX_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_ech_set1_outer_alpn_protos`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_CTX_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`SSL_CTX_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_flush_sessions`](https://docs.openssl.org/master/man3/SSL_CTX_flush_sessions/) [^deprecatedin_3_4] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_flush_sessions_ex`](https://docs.openssl.org/master/man3/SSL_CTX_flush_sessions/) | 3, 4 |  |  |  | ✅ |
@@ -119,7 +119,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_get0_security_ex_data`](https://docs.openssl.org/master/man3/SSL_CTX_set_security_level/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get0_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_get1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_get1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`SSL_CTX_get_cert_store`](https://docs.openssl.org/master/man3/SSL_CTX_set_cert_store/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_CTX_get_ciphers`](https://docs.openssl.org/master/man3/SSL_get_ciphers/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_get_client_CA_list`](https://docs.openssl.org/master/man3/SSL_CTX_set0_CA_list/) | 3, 4 |  | ✅ | ✅ | ✅ |
@@ -168,7 +168,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_CTX_set1_cert_store`](https://docs.openssl.org/master/man3/SSL_CTX_set_cert_store/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_client_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_CTX_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_param`](https://docs.openssl.org/master/man3/SSL_CTX_get0_param/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set1_server_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_allow_early_data_cb`](https://docs.openssl.org/master/man3/SSL_read_early_data/) | 3, 4 |  |  |  | ✅ |
@@ -351,13 +351,13 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_do_handshake`](https://docs.openssl.org/master/man3/SSL_do_handshake/) | 3, 4 |  | ✅ | ✅ | ✅ |
 | [`SSL_dup`](https://docs.openssl.org/master/man3/SSL_new/) | 3, 4 |  |  |  | ✅ |
 | `SSL_dup_CA_list` | 3, 4 |  |  | ✅ | ✅ |
-| [`SSL_ech_get1_retry_config`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_ech_get1_status`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_ech_set1_grease_suite`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_ech_set1_outer_alpn_protos`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_ech_set1_outer_server_name`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_ech_set1_server_names`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_ech_get1_retry_config`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_ech_get1_status`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_ech_set1_grease_suite`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_ech_set1_outer_alpn_protos`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_ech_set1_outer_server_name`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_ech_set1_server_names`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_ech_set_callback`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`SSL_ech_set_grease_type`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_enable_ct`](https://docs.openssl.org/master/man3/SSL_CTX_set_ct_validation_callback/) [^ct] | 3, 4 |  |  |  | ✅ |
 | [`SSL_export_keying_material`](https://docs.openssl.org/master/man3/SSL_export_keying_material/) | 3, 4 |  |  |  | ✅ |
@@ -390,7 +390,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_get0_verified_chain`](https://docs.openssl.org/master/man3/SSL_get_peer_cert_chain/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_get1_builtin_sigalgs`](https://docs.openssl.org/master/man3/SSL_get1_builtin_sigalgs/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_get1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
-| [`SSL_get1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_get1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`SSL_get1_peer_certificate`](https://docs.openssl.org/master/man3/SSL_get_peer_certificate/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
 | [`SSL_get1_session`](https://docs.openssl.org/master/man3/SSL_get_session/) | 3, 4 |  | ✅ |  | ✅ |
 | [`SSL_get1_supported_ciphers`](https://docs.openssl.org/master/man3/SSL_get_ciphers/) | 3, 4 |  |  |  | ✅ |
@@ -533,8 +533,8 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_set1_client_cert_type`](https://docs.openssl.org/master/man3/SSL_set1_server_cert_type/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set1_compressed_cert`](https://docs.openssl.org/master/man3/SSL_CTX_set1_cert_comp_preference/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set1_dnsname`](https://docs.openssl.org/master/man3/SSL_set1_host/) | 4 |  |  |  | ✅ |
-| [`SSL_set1_ech_config_list`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
-| [`SSL_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set1_ech_config_list`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
+| [`SSL_set1_echstore`](https://docs.openssl.org/master/man3/SSL_set1_echstore/) [^ech] | 4 |  |  |  | ✅ |
 | [`SSL_set1_host`](https://docs.openssl.org/master/man3/SSL_set1_host/) [^deprecatedin_4_0] | 3, 4 |  |  |  | ✅ |
 | [`SSL_set1_initial_peer_addr`](https://docs.openssl.org/master/man3/SSL_set1_initial_peer_addr/) | 3, 4 |  |  |  | ⚠️ [^stub] |
 | [`SSL_set1_ipaddr`](https://docs.openssl.org/master/man3/SSL_set1_host/) | 4 |  |  |  | ✅ |

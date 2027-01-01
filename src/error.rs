@@ -51,6 +51,8 @@ pub const HTTP_REQUEST: c_int = 156;
 pub const LENGTH_MISMATCH: c_int = 159;
 pub const NO_CERTIFICATE_ASSIGNED: c_int = 177;
 pub const NO_CIPHERS_AVAILABLE: c_int = 181;
+/// `SSL_R_ECH_REQUIRED`: the server rejected our Encrypted Client Hello.
+pub const ECH_REQUIRED: c_int = 424;
 pub const NO_SUITABLE_GROUPS: c_int = 295;
 /// `ERR_R_INTERNAL_ERROR` with its flags, which OpenSSL raises for a refused first message.
 pub const ERR_R_INTERNAL_ERROR: c_int = 0x000C_0103;
@@ -431,6 +433,7 @@ fn reason_for(err: &rustls::Error) -> c_int {
             PeerIncompatible::NoCertificateRequestSignatureSchemesInCommon
             | PeerIncompatible::NoSignatureSchemesInCommon => NO_SUITABLE_SIGNATURE_ALGORITHM,
             PeerIncompatible::SignatureAlgorithmsExtensionRequired => MISSING_SIGALGS_EXTENSION,
+            PeerIncompatible::ServerRejectedEncryptedClientHello(_) => ECH_REQUIRED,
             PeerIncompatible::ExtendedMasterSecretExtensionRequired => INCONSISTENT_EXTMS,
             _ => BAD_EXTENSION,
         },

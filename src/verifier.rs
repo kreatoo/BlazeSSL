@@ -8,6 +8,7 @@ use core::ffi::{c_int, c_void};
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use openssl_sys::{
@@ -286,6 +287,10 @@ pub struct VerifyPolicy {
     /// the client's certificate types, and for a client, the server's. None leaves X.509 alone.
     pub accepted_cert_types: Option<Vec<u8>>,
 
+    /// The name that the certificate must have instead of the names in `param`, after a server rejected
+    /// Encrypted Client Hello.
+    pub only_name: Option<CString>,
+
     /// `SSL_CERT_FLAG_TLS_STRICT`: a SHA-1 signature is refused unless the list names it.
     pub strict: bool,
 }
@@ -485,6 +490,11 @@ impl Verifier {
             // Anything the application set on the connection wins over those defaults.
             if X509_VERIFY_PARAM_set1(param, policy.param) != 1 {
                 return Err(internal());
+            }
+            if let Some(name) = &policy.only_name {
+                if openssl_sys::X509_VERIFY_PARAM_set1_host(param, name.as_ptr(), 0) != 1 {
+                    return Err(internal());
+                }
             }
 
             if policy.callback.is_some() {

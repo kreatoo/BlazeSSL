@@ -1,7 +1,9 @@
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::iter;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use pki_types::{DnsName, EchConfigListBytes, ServerName};
 use subtle::ConstantTimeEq;
@@ -18,6 +20,7 @@ use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, HpkeKem};
 use crate::msgs::handshake::{
     ClientExtensions, ClientHelloPayload, EchConfigContents, EchConfigPayload, Encoding,
+    ProtocolName,
     EncryptedClientHello, EncryptedClientHelloOuter, HandshakeMessagePayload, HandshakePayload,
     HelloRetryRequest, HpkeKeyConfig, HpkeSymmetricCipherSuite, PresharedKeyBinder,
     PresharedKeyOffer, Random, ServerHelloPayload, ServerNamePayload,
@@ -80,6 +83,46 @@ pub struct EchConfig {
     /// An HPKE instance corresponding to a suite from the `config` we have selected as
     /// a compatible choice.
     pub(crate) suite: &'static dyn Hpke,
+
+    /// The outer server name that the application chose, instead of the public name.
+    pub(crate) outer_name_override: Option<DnsName<'static>>,
+
+    /// The outer ALPN protocols that the application chose, instead of the inner list.
+    pub(crate) outer_alpn: Option<Vec<ProtocolName>>,
+
+    /// Whether the config ID is replaced by a random one that differs from the configured ID.
+    pub(crate) random_config_id: bool,
+
+    /// Set when the server rejects the offer, so that the application's verifier sees it before the
+    /// certificate is checked.
+    pub(crate) rejected_flag: Option<Arc<AtomicBool>>,
+}
+
+impl EchConfig {
+    /// Use `name` as the outer server name, instead of the public name of the configuration.
+    pub fn with_outer_name(mut self, name: DnsName<'static>) -> Self {
+        self.outer_name_override = Some(name);
+        self
+    }
+
+    /// Send `protocols` in the outer hello. The inner hello keeps the ALPN list of the client.
+    pub fn with_outer_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
+        self.outer_alpn = Some(protocols.into_iter().map(ProtocolName::from).collect());
+        self
+    }
+
+    /// Set `flag` when the server rejects the offer. The application's verifier reads it, and checks the
+    /// certificate against the outer name, as OpenSSL does.
+    pub fn with_rejection_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.rejected_flag = Some(flag);
+        self
+    }
+
+    /// Send a random config ID, which differs from the one of the configuration.
+    pub fn with_random_config_id(mut self) -> Self {
+        self.random_config_id = true;
+        self
+    }
 }
 
 impl EchConfig {
@@ -150,12 +193,28 @@ impl EchConfig {
                     return Ok(Self {
                         config: config.clone(),
                         suite: *hpke,
+                        outer_name_override: None,
+                        outer_alpn: None,
+                        random_config_id: false,
+                        rejected_flag: None,
                     });
                 }
             }
         }
 
         Err(EncryptedClientHelloError::NoCompatibleConfig.into())
+    }
+
+    /// The outer server name: the one that the application chose, or else the public name of the
+    /// selected ECHConfig.
+    pub fn outer_name(&self) -> &str {
+        if let Some(name) = &self.outer_name_override {
+            return name.as_ref();
+        }
+        match &self.config {
+            EchConfigPayload::V18(contents) => contents.public_name.as_ref(),
+            EchConfigPayload::Unknown { .. } => "",
+        }
     }
 
     pub(super) fn state(
@@ -244,6 +303,10 @@ impl EchGreaseConfig {
                     extensions: Vec::default(),
                 }),
                 suite: self.suite,
+                outer_name_override: None,
+                outer_alpn: None,
+                random_config_id: false,
+                rejected_flag: None,
             },
             inner_name,
             false,
@@ -292,11 +355,46 @@ pub enum EchStatus {
     Rejected,
 }
 
+/// The encoded ECHConfigList of retry configurations, with its two-octet length, as the server sent them.
+pub(crate) fn encode_retry_configs(configs: &[EchConfigPayload]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for config in configs {
+        config.encode(&mut body);
+    }
+    let mut out = Vec::with_capacity(body.len() + 2);
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Set the rejection flag, when there is one.
+fn mark_flag(flag: &Option<Arc<AtomicBool>>) {
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A config ID that differs from `id`, which OpenSSL's SSL_OP_ECH_IGNORE_CID picks at random.
+fn different_config_id(id: u8, secure_random: &'static dyn SecureRandom) -> Result<u8, Error> {
+    let mut candidate = [0u8; 1];
+    for _ in 0..1000 {
+        secure_random.fill(&mut candidate)?;
+        if candidate[0] != id {
+            return Ok(candidate[0]);
+        }
+    }
+    Ok(id)
+}
+
 /// Contextual data for a TLS client handshake that has offered encrypted client hello (ECH).
 pub(crate) struct EchState {
     // The public DNS name from the ECH configuration we've chosen - this is included as the SNI
     // value for the "outer" client hello. It can only be a DnsName, not an IP address.
     pub(crate) outer_name: DnsName<'static>,
+    // The outer ALPN protocols that the application chose, if any.
+    outer_alpn: Option<Vec<ProtocolName>>,
+    // Set when the server rejects the offer, see `EchConfig::with_rejection_flag`.
+    rejected_flag: Option<Arc<AtomicBool>>,
     // If we're resuming in the inner hello, this is the early key schedule to use for encrypting
     // early data if the ECH offer is accepted.
     pub(crate) early_data_key_schedule: Option<KeyScheduleEarly>,
@@ -345,6 +443,10 @@ impl EchState {
             unreachable!("ECH config version mismatch");
         };
         let key_config = &config_contents.key_config;
+        let config_id = match config.random_config_id {
+            true => different_config_id(key_config.config_id, secure_random)?,
+            false => key_config.config_id,
+        };
 
         // Encapsulate a secret for the server's public key, and set up a sender context
         // we can use to seal messages.
@@ -362,9 +464,14 @@ impl EchState {
         Ok(Self {
             secure_random,
             sender,
-            config_id: key_config.config_id,
+            config_id,
             inner_name,
-            outer_name: config_contents.public_name.clone(),
+            outer_name: config
+                .outer_name_override
+                .clone()
+                .unwrap_or_else(|| config_contents.public_name.clone()),
+            outer_alpn: config.outer_alpn.clone(),
+            rejected_flag: config.rejected_flag.clone(),
             maximum_name_length: config_contents.maximum_name_length,
             cipher_suite: config.suite.suite().sym,
             enc,
@@ -398,6 +505,15 @@ impl EchState {
 
         // Construct the encoded inner hello and update the transcript.
         let encoded_inner_hello = self.encode_inner_hello(&outer_hello, retry_req, resuming);
+
+        // The outer hello carries the outer ALPN list, when the application chose one.
+        if let Some(protocols) = &self.outer_alpn {
+            outer_hello.extensions.protocols = Some(protocols.clone());
+        }
+
+        // The outer hello has no early_data extension: the inner hello has it, and OpenSSL sends it in
+        // the outer hello only when the inner one was rejected (ssl/statem/extensions_clnt.c).
+        outer_hello.extensions.early_data_request = None;
 
         // Complete the ClientHelloOuterAAD with an ech extension, the payload should be a placeholder
         // of size L, all zeroes. L == length of encrypting encoded client hello inner w/ the selected
@@ -450,6 +566,11 @@ impl EchState {
     }
 
     /// Confirm whether an ECH offer was accepted based on examining the server hello.
+    /// Note that the server rejected the offer, for the application's verifier.
+    fn mark_rejected(&self) {
+        mark_flag(&self.rejected_flag);
+    }
+
     pub(crate) fn confirm_acceptance(
         self,
         ks: &mut KeyScheduleHandshakeStart,
@@ -459,10 +580,12 @@ impl EchState {
         server_name: &mut ServerName<'static>,
         common: &mut CommonState,
     ) -> Result<Option<EchAccepted>, Error> {
+        let rejected_flag = self.rejected_flag.clone();
         // After a rejecting hello retry request the handshake continues with the outer hello
         // without consulting the server hello, see RFC 9849 section 6.1.6.
         if self.accepted_by_hello_retry_request == Some(false) {
             trace!("ECH rejected by server in hello retry request");
+            self.mark_rejected();
             *server_name = ServerName::DnsName(self.outer_name);
             return Ok(None);
         }
@@ -509,6 +632,7 @@ impl EchState {
                 )),
             false => {
                 trace!("ECH rejected by server");
+                mark_flag(&rejected_flag);
 
                 // "If the server rejects ECH, the client proceeds with the handshake, authenticating
                 // for ECHConfig.contents.public_name"
@@ -531,6 +655,7 @@ impl EchState {
             // If none is found, the server has implicitly rejected ECH.
             None => {
                 self.accepted_by_hello_retry_request = Some(false);
+                self.mark_rejected();
                 return Ok(false);
             }
             // Otherwise, if it has a length other than 8, the client aborts the
@@ -571,6 +696,9 @@ impl EchState {
             }
         };
         self.accepted_by_hello_retry_request = Some(accepted);
+        if !accepted {
+            self.mark_rejected();
+        }
         Ok(accepted)
     }
 
@@ -668,7 +796,9 @@ impl EchState {
 
             // Compressed extensions need to be put aside to include in one contiguous block.
             // Uncompressed extensions get added directly to the inner hello.
-            if ext.ech_compress() {
+            // An ALPN list that differs in the outer hello is not compressed: the inner hello has its own.
+            let alpn_differs = ext == ExtensionType::ALProtocolNegotiation && self.outer_alpn.is_some();
+            if ext.ech_compress() && !alpn_differs {
                 compressed_exts.push(ext);
             }
 

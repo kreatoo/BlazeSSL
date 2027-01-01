@@ -104,6 +104,19 @@
 - `src/client/client_conn.rs`, `src/client/builder.rs`, `src/client/hs.rs`, `src/client/tls13.rs`, `src/server/server_conn.rs`, `src/server/builder.rs`, `src/server/tls12.rs`, `src/server/tls13.rs`, `src/msgs/handshake.rs`, `src/msgs/handshake_test.rs`, `src/lib.rs`: the `signed_certificate_timestamp` extension (RFC 6962), for `SSL_set_ct_validation_callback` and `SSL_CTX_add_custom_ext` with type 18. `ClientConfig::sct_receiver` is `None` by default. When it is set, the ClientHello asks for the timestamps, and each one that the server sends (in a TLS 1.2 ServerHello, or in a TLS 1.3 Certificate entry) goes to `SctReceiver::received`. A TLS 1.3 EncryptedExtensions with the extension is refused, as OpenSSL refuses it. A timestamp that arrives without a receiver is refused as unsolicited. `ServerConfig::sct_source` is `None` by default. When it is set and the ClientHello asked, `ServerSctSource` gives the extension for a TLS 1.2 ServerHello (not on resumption when asked to skip it) and for each certificate of a TLS 1.3 Certificate. A certificate with a timestamp is not sent in a precompressed message. The extension's payloads are kept as raw bytes. Nothing changes unless one of the two is set. The TLS 1.2 ServerHello and each TLS 1.3 Certificate entry must fit their 16-bit extension length, or the handshake fails with `internal_error`: `src/server/tls12.rs` and `src/server/tls13.rs` (`emit_certificate_tls13`) check the encoded size, where the codec would otherwise wrap it.
 - `src/verify.rs`, `src/common_state.rs`, `src/client/tls12.rs`, `src/client/tls13.rs`: `ServerCertVerifier::alert_after_verify`, which is `None` by default. After the certificate is accepted, a verifier can ask for a fatal alert, which is sent while the handshake goes on, as OpenSSL sends it for a failed certificate transparency check without `SSL_VERIFY_PEER`. `CommonState::send_alert_keep_handshake` writes it. Nothing changes unless a verifier returns an alert.
 
+- `src/client/client_conn.rs`, `src/client/tls13.rs`, `src/client/ech.rs`: Encrypted Client Hello for BlazeSSL, for
+  `SSL_set1_echstore`, `SSL_ech_get1_status` and `SSL_ech_get1_retry_config`. `ClientConfig::ech_mode` is public, so that
+  an application can set a mode after the builder, which does not restrict the connection to TLS 1.3 for GREASE, as
+  `ConfigBuilder::with_ech` does. `ClientConnection::ech_retry_configs` gives the retry configurations that the server
+  sent, as an encoded ECHConfigList. They are kept when a rejected offer or a GREASE offer gets
+  them. `ClientConnection::ech_retry_authenticated` says whether the server is authenticated up to its `Finished`, and
+  they must not be used before. A server that rejects an offer cannot resume, and may choose from the outer ALPN list. `EchConfig::public_name` gives the public name of the selected
+  configuration, and `EchConfig::outer_name` gives the outer server name, which is the one that the application set or
+  else the public name. `EchConfig::with_outer_name` sets it, and the certificate of a rejected offer is checked against
+  it. `EchConfig::with_outer_alpn` sets an outer ALPN list, and the inner hello then keeps its own list, which is not
+  compressed. `EchConfig::with_random_config_id` sends a random config ID that differs from the configured one.
+  `encode_retry_configs` encodes the list. Nothing changes unless a mode is set.
+
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.
 

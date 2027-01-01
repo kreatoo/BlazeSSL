@@ -744,9 +744,14 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
             exts.max_fragment_length,
             resumed,
         )?;
+        // After a rejection, the server has chosen from the outer hello.
+        let outer_alpn = match (&self.config.ech_mode, cx.data.ech_status) {
+            (Some(ech::EchMode::Enable(config)), EchStatus::Rejected) => config.outer_alpn.as_ref(),
+            _ => None,
+        };
         hs::process_alpn_protocol(
             cx.common,
-            &self.hello.alpn_protocols,
+            outer_alpn.unwrap_or(&self.hello.alpn_protocols),
             exts.selected_protocol
                 .as_ref()
                 .map(|protocol| protocol.as_ref()),
@@ -764,6 +769,17 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         )?;
 
         let ech_retry_configs = match (cx.data.ech_status, &exts.encrypted_client_hello_ack) {
+            // A GREASE offer that the server answered with retry configurations. The handshake goes on.
+            (EchStatus::Grease, Some(ext)) => {
+                cx.data.ech_retry_configs = Some(ech::encode_retry_configs(&ext.retry_configs));
+                None
+            }
+            // Kept now, so that it is known that there are some. Nobody may use them before the server
+            // is authenticated: see `ClientConnection::ech_retry_authenticated`.
+            (EchStatus::Rejected, Some(ext)) => {
+                cx.data.ech_retry_configs = Some(ech::encode_retry_configs(&ext.retry_configs));
+                Some(ext.retry_configs.to_vec())
+            }
             // If we didn't offer ECH, or ECH was accepted, but the server sent an ECH encrypted
             // extension with retry configs, we must error.
             (EchStatus::NotOffered | EchStatus::Accepted, Some(_)) => {
@@ -795,6 +811,15 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                         .missing_extension(PeerMisbehaved::MissingQuicTransportParameters));
                 }
             }
+        }
+
+        // The outer hello has no real ticket, so a server that rejects cannot resume. A resumed
+        // handshake would skip the check of its certificate.
+        if cx.data.ech_status == EchStatus::Rejected && self.resuming_session.is_some() {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                PeerMisbehaved::SelectedInvalidPsk,
+            ));
         }
 
         match self.resuming_session {
@@ -1801,6 +1826,7 @@ impl State<ClientConnectionData> for ExpectFinished {
         // did not accept our ECH offer. This must happen before the connection is made available
         // for application data, since the server has only been authenticated for the ECH config's
         // `public_name`.
+        cx.data.ech_retry_authenticated = true;
         if cx.data.ech_status == EchStatus::Rejected {
             return Err(ech::fatal_alert_required(st.ech_retry_configs, cx.common));
         }

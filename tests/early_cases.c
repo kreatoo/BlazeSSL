@@ -402,6 +402,58 @@ static void hello_retry(const char *title, SSL_CTX *cc, SSL_CTX *sc,
 
 /* The server's early write after it has read its early data: 0.5-RTT. The
  * client reads it. */
+/* The message callback of a client that sends early data. */
+static void print_message(int write_p, int version, int type, const void *buf,
+                          size_t len, SSL *ssl, void *arg) {
+  (void)ssl;
+  (void)arg;
+  printf("  %s %04x type %d, first byte %d%s\n", write_p ? "out" : "in",
+         version, type, len > 0 ? ((const unsigned char *)buf)[0] : -1,
+         type == SSL3_RT_HEADER ? "" : ", message");
+}
+
+static void messages(SSL_CTX *cc, SSL_CTX *sc, SSL_SESSION *sess) {
+  SSL *c, *s;
+  size_t written = 0;
+  SSL_SESSION *use = copy_session(sess);
+  printf("messages of a client with early data\n");
+  connect_pair(cc, sc, &c, &s);
+  check(SSL_set_session(c, use) == 1, "set session");
+  SSL_SESSION_free(use);
+  SSL_set_msg_callback(c, print_message);
+  printf("  write: %d\n", SSL_write_early_data(c, "early", 5, &written));
+  SSL_free(c);
+  SSL_free(s);
+}
+
+/* The peer is not a TLS server. After the failure, no more early data goes out.
+ */
+static void after_failure(SSL_CTX *cc, SSL_CTX *sc, SSL_SESSION *sess) {
+  SSL *c = SSL_new(cc);
+  BIO *r = BIO_new(BIO_s_mem()), *w = BIO_new(BIO_s_mem());
+  SSL_SESSION *use = copy_session(sess);
+  size_t written = 0;
+  (void)sc;
+  printf("early data after a failure\n");
+  SSL_set_bio(c, r, w);
+  SSL_set_connect_state(c);
+  check(SSL_set_session(c, use) == 1, "set session");
+  SSL_SESSION_free(use);
+  printf("  write: %d\n", SSL_write_early_data(c, "early", 5, &written));
+  BIO_puts(r, "HTTP/1.1 400 Bad Request\r\n\r\n");
+  {
+    int hs = SSL_do_handshake(c);
+    printf("  handshake: %d, error %d, reason %d\n", hs, SSL_get_error(c, hs),
+           ERR_GET_REASON(ERR_peek_error()));
+  }
+  ERR_clear_error();
+  (void)BIO_reset(w);
+  int rc = SSL_write_early_data(c, "secret", 6, &written);
+  printf("  write again: %d, %d bytes went out\n", rc, (int)BIO_pending(w));
+  ERR_clear_error();
+  SSL_free(c);
+}
+
 static void half_rtt(SSL_CTX *cc, SSL_CTX *sc, SSL_SESSION *sess) {
   SSL *c, *s;
   int cd = 0, sd = 0, i, rc, wrote = 0;
@@ -541,6 +593,14 @@ int main(void) {
 
   sess = full(cc, sc, NULL);
   half_rtt(cc, sc, sess);
+  SSL_SESSION_free(sess);
+
+  sess = full(cc, sc, NULL);
+  messages(cc, sc, sess);
+  SSL_SESSION_free(sess);
+
+  sess = full(cc, sc, NULL);
+  after_failure(cc, sc, sess);
   SSL_SESSION_free(sess);
 
   /* A server that takes P-256 only, so that a client that offers X25519 gets a

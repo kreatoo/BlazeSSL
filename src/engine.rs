@@ -18,6 +18,7 @@
 //! - `GROUPS`: its key exchange groups.
 //! - `RECORD_PADDING`: whether its TLS 1.3 encrypters write `OutboundPlainMessage::padding`. The vendored
 //!   rustls sets that padding for block sizes and for the padding callback, see `vendor/README.md`.
+//! - `hpke_suites()`: its HPKE suites, for Encrypted Client Hello. It may have none.
 //!
 //! An engine must have these, or the library does not work with the peers that OpenSSL works with:
 //!
@@ -40,6 +41,8 @@
 //!   Keys and certificates that need it are not usable with this engine. ring cannot use ECDSA with P-521.
 //! - An engine may sign only with some digests for a key. ring cannot sign ECDSA with SHA-512 for a P-256
 //!   or P-384 key, so a TLS 1.2 handshake that needs that fails with it.
+//! - Without HPKE suites, Encrypted Client Hello is refused with "not supported", and GREASE is sent only
+//!   when the application chose a suite that the engine has. The option alone sends nothing then.
 //! - Without `RECORD_PADDING`, `SSL_set_block_padding`, `SSL_CTX_set_block_padding` and the record
 //!   padding callbacks are refused, with "not supported" on the error queue. A block size of 0 or 1 is
 //!   still accepted, because it means no padding.
@@ -100,6 +103,12 @@ pub fn group(name: NamedGroup) -> Option<&'static dyn SupportedKxGroup> {
         .iter()
         .copied()
         .find(|group| group.name() == name)
+}
+
+/// The HPKE suites that Encrypted Client Hello uses. An engine may have none, and then ECH is refused.
+#[cfg(ossl_abi = "4")]
+pub fn hpke_suites() -> &'static [&'static dyn rustls::crypto::hpke::Hpke] {
+    backend::hpke_suites()
 }
 
 /// Whether the engine's TLS 1.3 encrypters write record padding.

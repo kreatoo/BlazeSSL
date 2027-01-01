@@ -72,6 +72,64 @@ fn load_keys() {
     compare("load_keys");
 }
 
+/// Encrypted Client Hello: the OSSL_ECHSTORE functions and the client settings that match OpenSSL's.
+/// The outputs must be the same. OpenSSL 3 has no ECH, and then both print one line.
+#[test]
+#[ignore]
+fn ech_store() {
+    compare("ech_store");
+}
+
+/// The parts of Encrypted Client Hello that BlazeSSL refuses. OpenSSL does them, so only BlazeSSL
+/// runs. Each refusal is 0 with the reason shown, and changes nothing.
+#[test]
+#[ignore]
+fn ech_refused() {
+    let program = build("ech_refused", "ech_refused");
+    let out = output(&program, &[], &library_path());
+    if openssl_version() < (4, 0) {
+        assert_eq!(out, "skipped: ECH is in OpenSSL 4 only\n");
+        return;
+    }
+    for line in [
+        "server ctx set1_echstore 0 reason 524556",
+        "server ssl set1_echstore 0 reason 524556",
+        "server ssl set1_ech_config_list 0 reason 524556",
+        "server ctx null clears 1",
+        "server status -103",
+        "server names (null) (null)",
+        "generic ctx set1_echstore 1",
+        "accept queued 0 reason 524556",
+        "accept wrote 0",
+        "outer name 1 reason 0",
+        "servername after refused names set",
+        "no_outer 0 reason 524556",
+        "outer name only 1 reason 0",
+        "no outer only 0 reason 524556",
+        "outer alpn 1 reason 0",
+        "outer alpn empty 0 reason 786690",
+        "ctx outer alpn 1 reason 0",
+        "grease type 0 reason 524556",
+        "callback cleared, queued 0",
+        "callback set 0 reason 0",
+        "ctx callback set 0 reason 0",
+        "status -103 names (null)",
+        "tls12 only -1 reason 524556",
+        "tls12 only -1 error 1 wrote 7",
+        "empty store -1 wrote 7",
+        "empty store -1 reason 524556",
+    ] {
+        assert!(
+            out.lines().any(|l| l == line),
+            "missing {line:?} in:\n{out}"
+        );
+    }
+    assert!(
+        out.lines().any(|l| l.starts_with("accept -1 error")),
+        "{out}"
+    );
+}
+
 #[test]
 #[ignore]
 fn quic() {
@@ -1123,4 +1181,325 @@ fn ct_null_extension() {
     let program = build("ct", "ct_null_extension");
     let out = output(&program, &["null_extension"], &library_path());
     assert_eq!(out, "null extension: failed\nserver ext calls: 1\n");
+}
+
+/// Encrypted Client Hello from BlazeSSL and from OpenSSL, to `openssl s_server` with an ECH key. The
+/// server is the same in both runs of a case, so the outputs must be the same. OpenSSL 3 has no ECH.
+#[test]
+#[ignore]
+fn ech_client() {
+    if openssl_version() < (4, 0) {
+        println!("skipped ech_client: ECH is in OpenSSL 4 only");
+        return;
+    }
+    if engine_gaps().split(',').any(|gap| gap == "ech") {
+        println!("skipped ech_client: the crypto engine lacks ech, which OpenSSL has");
+        return;
+    }
+    let program = build("ech_client", "ech_client");
+    let key = format!("{}/ech_key.pem", env!("CARGO_TARGET_TMPDIR"));
+    let made = Command::new(&program)
+        .args(["keygen", &key])
+        .env("LD_LIBRARY_PATH", "")
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "keygen failed");
+
+    // Each case: the server's extra arguments, whether the server has the ECH key, and the lines
+    // that BlazeSSL must print, as OpenSSL's rules give them. Both outputs must be the same.
+    let cases: [(&str, &[&str], bool, &[&str]); 13] = [
+        (
+            "accepted",
+            &[],
+            true,
+            &[
+                "status 1",
+                "inner localhost",
+                "outer localhost",
+                "verify 0",
+                "retry 1 0",
+            ],
+        ),
+        (
+            "rejected",
+            &[],
+            true,
+            &[
+                "status -105",
+                "inner localhost",
+                "outer localhost",
+                "verify 0",
+            ],
+        ),
+        (
+            "rejected_outer_name",
+            &[],
+            true,
+            &["status -106", "retry 0 0"],
+        ),
+        // The application checks no name. The public name counts all the same: otherwise anyone with
+        // a trusted certificate could hand out retry configurations, and read the inner name.
+        (
+            "rejected_no_host",
+            &[],
+            true,
+            &["status -106", "verify 62", "retry 0 0"],
+        ),
+        (
+            "callback",
+            &[],
+            true,
+            &["callback, text 1, status 1", "status 1"],
+        ),
+        ("callback_rejected", &[], true, &["status -105"]),
+        // OpenSSL has the same error twice on its queue.
+        (
+            "own_callback_refuses",
+            &[],
+            true,
+            &["connect -1 error 1, called 1"],
+        ),
+        // The server chooses from the outer list. OpenSSL 4.0.4 fails then, with a bad extension.
+        (
+            "own_outer_alpn_rejected",
+            &["-alpn", "open"],
+            true,
+            &["outer alpn 1", "status -105"],
+        ),
+        // BlazeSSL alone: OpenSSL cannot connect again after SSL_clear. The names of the application
+        // count again, and the certificate does not have them.
+        (
+            "own_clear_after_rejection",
+            &[],
+            true,
+            &[
+                "first status -105",
+                "connect -1 error 1, called 0",
+                "verify 62",
+            ],
+        ),
+        (
+            "grease",
+            &[],
+            true,
+            &["status 3", "inner (null)", "outer (null)", "verify 0"],
+        ),
+        (
+            "hrr",
+            &["-groups", "P-256"],
+            true,
+            &[
+                "status 1",
+                "inner localhost",
+                "outer localhost",
+                "verify 0",
+                "retry 1 0",
+            ],
+        ),
+        (
+            "wrong_inner",
+            &[],
+            true,
+            &["status -102", "inner other.example", "outer localhost"],
+        ),
+        (
+            "no_ech_server",
+            &[],
+            false,
+            &["status 0", "inner localhost", "outer localhost"],
+        ),
+    ];
+    let mut report = String::new();
+    for (case, extra, server_has_key, expected) in cases {
+        let (openssl, openssl_server) = ech_case(&program, case, extra, server_has_key, &key, "");
+        let (blazessl, _) = ech_case(&program, case, extra, server_has_key, &key, &library_path());
+        let mut problems = Vec::new();
+        if openssl != blazessl && !case.starts_with("own_") {
+            problems.push("the outputs differ".to_string());
+        }
+        for line in expected {
+            if !blazessl.lines().any(|l| l == *line) {
+                problems.push(format!("missing {line:?}"));
+            }
+        }
+        if (case == "rejected" || case == "grease")
+            && !blazessl
+                .lines()
+                .any(|l| l.starts_with("retry 1 ") && !l.ends_with(" 0"))
+        {
+            problems.push("no retry configurations".to_string());
+        }
+        if !problems.is_empty() {
+            report.push_str(&format!(
+                "== case {case}: {}\n-- OpenSSL client:\n{openssl}-- BlazeSSL client:\n{blazessl}-- OpenSSL server:\n{openssl_server}\n",
+                problems.join(", ")
+            ));
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// One case: start `openssl s_server`, run the client with `library_path`. Returns the client's
+/// output, and the server's output (its last lines).
+fn ech_case(
+    program: &str,
+    case: &str,
+    extra: &[&str],
+    server_has_key: bool,
+    key: &str,
+    library_path: &str,
+) -> (String, String) {
+    let port = next_port();
+    let accept = format!("127.0.0.1:{port}");
+    let mut server = vec![
+        "s_server",
+        "-cert",
+        "test-ca/rsa/end.cert",
+        "-cert_chain",
+        "test-ca/rsa/inter.cert",
+        "-key",
+        "test-ca/rsa/end.key",
+        "-accept",
+        accept.as_str(),
+        // Without `-quiet`, `s_server` reads stdin, and stops at its end.
+        "-quiet",
+    ];
+    if server_has_key {
+        server.extend(["-ech_key", key]);
+    }
+    server.extend(extra);
+    let child = Command::new("openssl")
+        .args(&server)
+        .env("LD_LIBRARY_PATH", "")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to start openssl s_server");
+    let mut server = child;
+    // The server starts in well under a second. It is not probed, because a probe that closes at
+    // once may end `s_server`.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let output = Command::new(program)
+        .args(["connect", &port.to_string(), case, key])
+        .env("LD_LIBRARY_PATH", library_path)
+        .output()
+        .expect("failed to run ech_client");
+    let _ = server.kill();
+    let served = server.wait_with_output().map_or_else(
+        |_| String::new(),
+        |out| {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(12)..].join("\n") + "\n"
+        },
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && !stdout.is_empty(),
+        "{case} failed with {}, stdout {stdout:?}, stderr {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (stdout, served)
+}
+
+/// A port for a server, which is not used by another case of this run.
+fn next_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(6555);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Where Encrypted Client Hello shows the inner name on the wire, for many ways of using it. Each
+/// case runs against `openssl s_server` with the ECH key, and the BlazeSSL and OpenSSL outputs must
+/// be the same. `plain` is a control: without ECH the inner name is in clear, and must be seen.
+#[test]
+#[ignore]
+fn ech_leaks() {
+    if openssl_version() < (4, 0) {
+        println!("skipped ech_leaks: ECH is in OpenSSL 4 only");
+        return;
+    }
+    if engine_gaps().split(',').any(|gap| gap == "ech") {
+        println!("skipped ech_leaks: the crypto engine lacks ech, which OpenSSL has");
+        return;
+    }
+    let program = build("ech_leaks", "ech_leaks");
+    let key = format!("{}/ech_leaks_key.pem", env!("CARGO_TARGET_TMPDIR"));
+    let made = Command::new(build("ech_client", "ech_client"))
+        .args(["keygen", &key])
+        .env("LD_LIBRARY_PATH", "")
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "keygen failed");
+
+    // Each case: the server's extra arguments.
+    let cases: [(&str, &[&str]); 16] = [
+        ("accepted", &[]),
+        ("rejected", &[]),
+        ("grease", &[]),
+        ("hrr", &["-groups", "P-256"]),
+        ("hrr_rejected", &["-groups", "P-256"]),
+        ("ignore_cid", &[]),
+        ("resume_ech", &[]),
+        ("resume_plain_to_ech", &[]),
+        ("resume_ech_to_plain", &[]),
+        ("early_ech", &["-early_data"]),
+        ("early_rejected", &["-early_data"]),
+        ("clear_reuse", &[]),
+        ("dup", &[]),
+        ("tls12_enabled", &[]),
+        ("tls12_server", &["-tls1_2"]),
+        ("plain", &[]),
+    ];
+    let mut problems = String::new();
+    for (case, extra) in cases {
+        let (openssl, _) = ech_case(&program, case, extra, true, &key, "");
+        let (blazessl, _) = ech_case(&program, case, extra, true, &key, &library_path());
+        // OpenSSL cannot connect again with ECH after SSL_clear.
+        let same = match case {
+            "clear_reuse" => blazessl.contains("after SSL_clear: connect ok status 1 "),
+            // The hello after a HelloRetryRequest that rejects is in clear. OpenSSL has a
+            // pre_shared_key in it, and fails without retry configurations.
+            "hrr_rejected" => {
+                blazessl.contains("connect failed status -105 ")
+                    && blazessl.contains("hellos 2, ticket in the second 0, hidden protocol 0")
+            }
+            _ => openssl == blazessl,
+        };
+        if !same {
+            problems.push_str(&format!(
+                "== case {case}: the outputs differ\n-- OpenSSL:\n{openssl}-- BlazeSSL:\n{blazessl}"
+            ));
+        }
+        for line in blazessl.lines() {
+            let leaked = line.contains("inner in clear yes");
+            let allowed = match case {
+                "plain" => true,
+                "resume_plain_to_ech" => line.starts_with("first:"),
+                "resume_ech_to_plain" => line.starts_with("resumed:"),
+                // GREASE has no configuration, so there is nothing to hide the name with.
+                "grease" => true,
+                _ => false,
+            };
+            if leaked && !allowed {
+                problems.push_str(&format!(
+                    "== case {case}: the inner name is in clear: {line}\n"
+                ));
+            }
+        }
+        if case == "plain" && !blazessl.lines().any(|l| l.contains("inner in clear yes")) {
+            problems.push_str("== the control case does not show the inner name\n");
+        }
+        if case == "ignore_cid" && !blazessl.contains("outer id configured no") {
+            problems.push_str("== ignore_cid: the outer config ID is the configured one\n");
+        }
+        if case == "accepted" && !blazessl.contains("outer id configured yes") {
+            problems.push_str("== accepted: the outer config ID is not the configured one\n");
+        }
+    }
+    assert!(problems.is_empty(), "{problems}");
 }

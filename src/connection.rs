@@ -456,6 +456,16 @@ impl<'a> Io<'a> {
 
     /// What the handshake decided while rustls processed messages, and rustls cannot be told.
     fn check_handshake(&mut self) -> Result<(), Stop> {
+        #[cfg(ossl_abi = "4")]
+        if self.ssl.get().ech.attempt.is_some() {
+            let ssl = self.ssl;
+            if let Some(conn) = self.established() {
+                crate::ech::client::observe(&mut ssl.get_mut(), conn);
+            }
+            if !crate::ech::client::tell_application(ssl) {
+                return Err(self.abort(error::ERR_R_INTERNAL_ERROR));
+            }
+        }
         let (conn, _) = self.both()?;
         let kind = conn.handshake_kind();
         // The client's check of the suite that the server chose, as OpenSSL does it.
@@ -635,7 +645,14 @@ impl<'a> Io<'a> {
 impl Io<'_> {
     /// Put the connection and the `BIO` back into the `SSL`.
     fn put_back(&mut self) {
-        let mut inner = self.ssl.get_mut();
+        let ssl = self.ssl;
+        let mut inner = ssl.get_mut();
+        #[cfg(ossl_abi = "4")]
+        if inner.ech.attempt.is_some() {
+            if let Some(conn) = self.established() {
+                crate::ech::client::observe(&mut inner, conn);
+            }
+        }
         inner.conn = mem::replace(&mut self.conn, ConnState::Nothing);
         // Only a `KeyUpdate` can change after the handshake. This runs for each read and write.
         if inner.snapshot_is_final {
@@ -878,6 +895,9 @@ impl NotThreadSafe<Ssl> {
     }
 
     fn read_early_step(&self, buffer: &mut [u8]) -> Result<EarlyStep, Stop> {
+        if self.get().status.failed {
+            return Err(Stop::Return(-1));
+        }
         self.check_read_early()?;
         if let Err(stop) = self.prepare_handshake().and_then(|()| self.answer_hello()) {
             let mut ssl = self.get_mut();
@@ -944,11 +964,15 @@ impl NotThreadSafe<Ssl> {
     /// The checks of `SSL_read_early_data` that need no data from the connection.
     fn check_read_early(&self) -> Result<(), Stop> {
         let (state, before) = {
-            let ssl = self.get();
-            if !ssl.status.role_chosen || !ssl.is_server() {
+            let mut ssl = self.get_mut();
+            if !ssl.is_server_like() {
                 return Err(Stop::Refused(Error::ssl(
                     error::SHOULD_NOT_HAVE_BEEN_CALLED,
                 )));
+            }
+            // OpenSSL calls `SSL_accept`, which makes this a server.
+            if !ssl.status.role_chosen {
+                ssl.set_server_mode();
             }
             if ssl.quic.is_some() {
                 return Err(Stop::Refused(Error::not_supported(
@@ -981,7 +1005,22 @@ impl NotThreadSafe<Ssl> {
     }
 
     fn write_early_step(&self, data: &[u8]) -> Result<(), Stop> {
-        self.check_role()?;
+        // Nothing more is sent on a connection that failed.
+        if self.get().status.failed {
+            return Err(Stop::Return(-1));
+        }
+        {
+            let mut ssl = self.get_mut();
+            if !ssl.status.role_chosen {
+                if ssl.is_server_like() {
+                    return Err(Stop::Refused(Error::ssl(
+                        error::SHOULD_NOT_HAVE_BEEN_CALLED,
+                    )));
+                }
+                // OpenSSL calls `SSL_connect`, which makes this a client.
+                ssl.set_client_mode();
+            }
+        }
         let (state, moving) = {
             let ssl = self.get();
             if ssl.quic.is_some() {
@@ -1431,6 +1470,8 @@ impl NotThreadSafe<Ssl> {
                 ssl.verify_state = Default::default();
             }
             ssl.session_state.reset(unclosed.is_some());
+            #[cfg(ossl_abi = "4")]
+            ssl.ech.clear_connection();
             (mem::replace(&mut ssl.conn, ConnState::Nothing), old_mcert)
         };
         drop(old);
@@ -1649,6 +1690,12 @@ impl NotThreadSafe<Ssl> {
                 // A new handshake starts with no peer: what the last one left is not the peer's.
                 ssl.verify_state.forget_peer();
                 match ssl.mode {
+                    #[cfg(ossl_abi = "4")]
+                    ConnMode::Server if ssl.ech.store.is_some() => {
+                        return Err(Stop::broken(Error::not_supported(
+                            "ECH on a server: this library has only the client side",
+                        )));
+                    }
                     ConnMode::Server => ssl.conn = ConnState::Accepting(Box::default()),
                     _ => {
                         if let Err(error) = ssl.init_client_conn() {
