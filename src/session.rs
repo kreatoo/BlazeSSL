@@ -201,10 +201,10 @@ impl SslSession {
             ticket_lifetime_hint: extra.ticket_lifetime_hint,
             alpn: extra.alpn.clone(),
             max_early_data: extra.max_early_data,
-            peer: extra
-                .peer
-                .as_ref()
-                .map(|peer| OwnedX509::new_incref(peer.borrow_ref())),
+            peer: extra.peer.as_ref().map(|peer| {
+                // SAFETY: `peer` is a certificate that we hold, so its pointer is valid here.
+                unsafe { OwnedX509::new_incref(peer.borrow_ref()) }
+            }),
             peer_chain: extra.peer_chain.clone(),
             peer_rpk: extra.peer_rpk.clone(),
             ex_data: ExData::default(),
@@ -254,7 +254,9 @@ pub(crate) fn ensure_ex_data(session: &Arc<Shared<SslSession>>) -> bool {
     if session.get().extra.ex_data.is_initialised() {
         return true;
     }
-    let Some(ex_data) = ExData::new_ssl_session(Arc::as_ptr(session) as *mut c_void) else {
+    // SAFETY: the pointer is to `session`, which holds the ExData, so it is valid while that is.
+    let owner = Arc::as_ptr(session) as *mut c_void;
+    let Some(ex_data) = (unsafe { ExData::new_ssl_session(owner) }) else {
         return false;
     };
     let spare = {

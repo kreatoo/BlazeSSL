@@ -118,7 +118,8 @@ entry! {
 entry! {
     pub fn _SSL_CTX_set0_ctlog_store(ctx: *mut SSL_CTX, logs: *mut c_void) {
         // The store is taken even when there is no context, so that it is freed.
-        let store = ct::CtlogStore::from_raw(logs);
+        // SAFETY: the C caller gives `logs` to us, and the store frees it when dropped.
+        let store = unsafe { ct::CtlogStore::from_raw(logs) };
         if let Some(ctx) = clone_arc(ctx) {
             ctx.get_mut().ctlog = Arc::new(store);
         }

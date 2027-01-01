@@ -43,7 +43,11 @@ impl CtlogStore {
     }
 
     /// Takes ownership of `store`, which `SSL_CTX_set0_ctlog_store` gives.
-    pub fn from_raw(store: *mut c_void) -> Self {
+    ///
+    /// # Safety
+    /// `store` is null, or a `CTLOG_STORE` that nothing else frees. It is freed once, when this is
+    /// dropped.
+    pub unsafe fn from_raw(store: *mut c_void) -> Self {
         Self(store)
     }
 

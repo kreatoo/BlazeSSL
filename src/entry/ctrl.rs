@@ -229,13 +229,22 @@ fn group_from_ec_key(parg: *mut c_void) -> Result<&'static dyn SupportedKxGroup,
     ctrl_support::group_from_nid(nid)
 }
 
-fn set_verify_store(slot: &mut Option<OwnedX509Store>, parg: *mut c_void, up_ref: bool) -> c_long {
+/// # Safety
+/// `parg` is null, or an `X509_STORE` that the caller keeps if `up_ref` is set, and gives to us
+/// if it is not.
+unsafe fn set_verify_store(
+    slot: &mut Option<OwnedX509Store>,
+    parg: *mut c_void,
+    up_ref: bool,
+) -> c_long {
     if parg.is_null() {
         *slot = None;
     } else if up_ref {
-        *slot = Some(OwnedX509Store::new_incref(parg as *mut X509_STORE));
+        // SAFETY: `parg` is not null here, and the caller keeps its reference.
+        *slot = Some(unsafe { OwnedX509Store::new_incref(parg as *mut X509_STORE) });
     } else {
-        *slot = Some(OwnedX509Store::new(parg as *mut X509_STORE));
+        // SAFETY: `parg` is not null here, and the caller gives us its reference.
+        *slot = Some(unsafe { OwnedX509Store::new(parg as *mut X509_STORE) });
     }
     1
 }
@@ -248,27 +257,40 @@ fn get_key_store(slot: &Option<OwnedX509Store>, parg: *mut c_void) -> c_long {
     write_ptr(parg, value) as c_long
 }
 
-fn chain_tail_from_stack(parg: *mut c_void, up_ref: bool) -> Vec<CertificateDer<'static>> {
+/// # Safety
+/// `parg` is not null. It is a stack that the caller keeps if `up_ref` is set, and gives to us
+/// if it is not.
+unsafe fn chain_tail_from_stack(parg: *mut c_void, up_ref: bool) -> Vec<CertificateDer<'static>> {
     // `new_copy` uprefs the items and duplicates the stack; `new` adopts
     // ownership. Both convert to DER and then drop our stack reference, which
     // is what set1_chain (copies) and set0_chain (takes ownership) need.
     let stack = if up_ref {
-        OwnedX509Stack::new_copy(parg as *mut stack_st_X509)
+        // SAFETY: `parg` is not null, and the caller keeps the stack.
+        unsafe { OwnedX509Stack::new_copy(parg as *mut stack_st_X509) }
     } else {
-        OwnedX509Stack::new(parg as *mut stack_st_X509)
+        // SAFETY: `parg` is not null, and the caller gives the stack to us.
+        unsafe { OwnedX509Stack::new(parg as *mut stack_st_X509) }
     };
     stack.to_rustls()
 }
 
-fn x509_der_from_ptr(parg: *mut c_void, donate: bool) -> Result<CertificateDer<'static>, Error> {
+/// # Safety
+/// `parg` is null, or an `X509` that the caller gives to us if `donate` is set, and keeps if it is
+/// not.
+unsafe fn x509_der_from_ptr(
+    parg: *mut c_void,
+    donate: bool,
+) -> Result<CertificateDer<'static>, Error> {
     if parg.is_null() {
         return Err(Error::null_pointer());
     }
     let x509 = if donate {
+        // SAFETY: `parg` is not null here, and the caller gives us its reference.
         // Takes ownership of the caller's reference.
-        OwnedX509::new(parg as *mut X509)
+        unsafe { OwnedX509::new(parg as *mut X509) }
     } else {
-        OwnedX509::new_incref(parg as *mut X509)
+        // SAFETY: `parg` is not null here, and the caller keeps its reference.
+        unsafe { OwnedX509::new_incref(parg as *mut X509) }
     };
     Ok(CertificateDer::from(x509.der_bytes()))
 }
@@ -631,11 +653,13 @@ entry! {
                 .into(),
             SSL_CTRL_SET_VERIFY_CERT_STORE => {
                 let mut c = ctx.get_mut();
-                set_verify_store(&mut c.verify_store, parg, larg != 0)
+                // SAFETY: `parg` is null or an X509_STORE, as `SSL_CTX_ctrl` passes it here.
+                unsafe { set_verify_store(&mut c.verify_store, parg, larg != 0) }
             }
             SSL_CTRL_SET_CHAIN_CERT_STORE => {
                 let mut c = ctx.get_mut();
-                set_verify_store(&mut c.chain_store, parg, larg != 0)
+                // SAFETY: `parg` is null or an X509_STORE, as `SSL_CTX_ctrl` passes it here.
+                unsafe { set_verify_store(&mut c.chain_store, parg, larg != 0) }
             }
             SSL_CTRL_GET_VERIFY_CERT_STORE => get_key_store(&ctx.get().verify_store, parg),
             SSL_CTRL_GET_CHAIN_CERT_STORE => get_key_store(&ctx.get().chain_store, parg),
@@ -673,7 +697,8 @@ entry! {
                         Err(e) => e.raise().into(),
                     }
                 } else {
-                    let chain = chain_tail_from_stack(parg, larg != 0);
+                    // SAFETY: `parg` is not null here, and it is the stack the C caller passes.
+                    let chain = unsafe { chain_tail_from_stack(parg, larg != 0) };
                     let ders: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
                     if let Err(e) =
                         security::check_ca(security::LoadTarget::Ctx(raw_ctx.cast_const()), &ders)
@@ -687,7 +712,8 @@ entry! {
                 }
             }
             SSL_CTRL_CHAIN_CERT => {
-                let der = match x509_der_from_ptr(parg, larg == 0) {
+                // SAFETY: `parg` is null, or an X509 that the C caller passes for this control.
+                let der = match unsafe { x509_der_from_ptr(parg, larg == 0) } {
                     Ok(der) => der,
                     Err(e) => return e.raise().into(),
                 };
@@ -710,7 +736,8 @@ entry! {
                 if parg.is_null() {
                     return 0;
                 }
-                let x509 = OwnedX509::new_incref(parg as *mut X509);
+                // SAFETY: `parg` is not null (checked above), and the caller keeps its reference.
+                let x509 = unsafe { OwnedX509::new_incref(parg as *mut X509) };
                 ctx.get_mut()
                     .auth_keys
                     .select_current_cert(&x509.der_bytes()) as c_long
@@ -1033,7 +1060,8 @@ entry! {
                         Err(e) => e.raise().into(),
                     }
                 } else {
-                    let chain = chain_tail_from_stack(parg, larg != 0);
+                    // SAFETY: `parg` is not null here, and it is the stack the C caller passes.
+                    let chain = unsafe { chain_tail_from_stack(parg, larg != 0) };
                     let ders: Vec<&[u8]> = chain.iter().map(|c| c.as_ref()).collect();
                     if let Err(e) =
                         security::check_ca(security::LoadTarget::Ssl(raw_ssl.cast_const()), &ders)
@@ -1047,7 +1075,8 @@ entry! {
                 }
             }
             SSL_CTRL_CHAIN_CERT => {
-                let der = match x509_der_from_ptr(parg, larg == 0) {
+                // SAFETY: `parg` is null, or an X509 that the C caller passes for this control.
+                let der = match unsafe { x509_der_from_ptr(parg, larg == 0) } {
                     Ok(der) => der,
                     Err(e) => return e.raise().into(),
                 };
@@ -1070,7 +1099,8 @@ entry! {
                 if parg.is_null() {
                     return 0;
                 }
-                let x509 = OwnedX509::new_incref(parg as *mut X509);
+                // SAFETY: `parg` is not null (checked above), and the caller keeps its reference.
+                let x509 = unsafe { OwnedX509::new_incref(parg as *mut X509) };
                 ssl.get_mut()
                     .auth_keys
                     .select_current_cert(&x509.der_bytes()) as c_long
@@ -1252,11 +1282,13 @@ entry! {
             }
             SSL_CTRL_SET_VERIFY_CERT_STORE => {
                 let mut s = ssl.get_mut();
-                set_verify_store(&mut s.verify_store, parg, larg != 0)
+                // SAFETY: `parg` is null or an X509_STORE, as `SSL_ctrl` passes it here.
+                unsafe { set_verify_store(&mut s.verify_store, parg, larg != 0) }
             }
             SSL_CTRL_SET_CHAIN_CERT_STORE => {
                 let mut s = ssl.get_mut();
-                set_verify_store(&mut s.chain_store, parg, larg != 0)
+                // SAFETY: `parg` is null or an X509_STORE, as `SSL_ctrl` passes it here.
+                unsafe { set_verify_store(&mut s.chain_store, parg, larg != 0) }
             }
             SSL_CTRL_GET_VERIFY_CERT_STORE => get_key_store(&ssl.get().verify_store, parg),
             SSL_CTRL_GET_CHAIN_CERT_STORE => get_key_store(&ssl.get().chain_store, parg),

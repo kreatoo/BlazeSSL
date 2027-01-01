@@ -89,7 +89,8 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
     // As `ssl_dane_dup`: the TLSA records are copied, and a record that fails stops the copy.
     let owner = to.ctx.clone();
     let dctx = owner.get().dane.ptr();
-    if !to.dane.copy_from(&from.dane, owner, dctx) {
+    // SAFETY: `dctx` is the DANE context of `owner`, which `copy_from` keeps while the copy lives.
+    if !unsafe { to.dane.copy_from(&from.dane, owner, dctx) } {
         return false;
     }
 
@@ -124,7 +125,8 @@ fn copy_settings(from: &Ssl, to: &mut Ssl) -> bool {
 /// `dup_ca_names`: a copy of a list of names, or nothing if there is no list. None if it failed.
 fn dup_names(names: &Option<OwnedX509NameStack>) -> Option<Option<OwnedX509NameStack>> {
     match names {
-        Some(names) => OwnedX509NameStack::new_dup(names.pointer()).map(Some),
+        // SAFETY: `names` is a live stack that `from` holds, and it lives for the call.
+        Some(names) => unsafe { OwnedX509NameStack::new_dup(names.pointer()) }.map(Some),
         None => Some(None),
     }
 }

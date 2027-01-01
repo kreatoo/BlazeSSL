@@ -62,8 +62,9 @@ pub unsafe fn generate(
             propq,
         )
     };
-    // The new reference from libcrypto, which nothing else keeps.
-    let key = (!key.is_null()).then(|| EvpPkey::from_donated(key))?;
+    // SAFETY: `key` is not null, as `then` checks. It is the new reference from libcrypto, which
+    // nothing else keeps.
+    let key = (!key.is_null()).then(|| unsafe { EvpPkey::from_donated(key) })?;
     if made != 1 {
         // `key` is freed here.
         return None;
@@ -105,8 +106,8 @@ pub unsafe fn key_from_pem(
     };
     // SAFETY: the BIO is ours, and is freed once.
     unsafe { BIO_free_all(bio) };
-    // A new reference from libcrypto, or null.
-    (!found.is_null()).then(|| EvpPkey::from_donated(found))
+    // SAFETY: `found` is not null, as `then` checks, and it is a new reference from libcrypto.
+    (!found.is_null()).then(|| unsafe { EvpPkey::from_donated(found) })
 }
 
 /// The encoded public key, as `EVP_PKEY_get1_encoded_public_key` gives it. None if there is none.

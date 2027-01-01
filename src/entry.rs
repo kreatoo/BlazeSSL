@@ -204,7 +204,8 @@ entry! {
     pub fn _SSL_CTX_new(meth: *const SSL_METHOD) -> *mut SSL_CTX {
         let method = try_ref_from_ptr!(meth);
         let out: *mut SSL_CTX = to_arc_mut_ptr(Shared::new(crate::SslContext::new(method)));
-        let Some(ex_data) = ExData::new_ssl_ctx(out) else {
+        // SAFETY: `out` is the context made above, and it is valid until it is freed.
+        let Some(ex_data) = (unsafe { ExData::new_ssl_ctx(out) }) else {
             _SSL_CTX_free(out);
             return Error::bad_data("ex_data construction failed")
                 .raise()
@@ -344,7 +345,10 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_set1_param(ctx: *mut SSL_CTX, param: *mut X509_VERIFY_PARAM) -> c_int {
-        try_clone_arc!(ctx).get().verify_param.copy_from(param) as c_int
+        let ctx = try_clone_arc!(ctx);
+        // SAFETY: `param` is null or a valid parameter set, as the C caller gives it.
+        let ok = unsafe { ctx.get().verify_param.copy_from(param) };
+        ok as c_int
     }
 }
 
@@ -368,7 +372,9 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_set_cert_store(ctx: *mut SSL_CTX, store: *mut X509_STORE) {
-        try_clone_arc!(ctx).get_mut().set_x509_store(store);
+        let ctx = try_clone_arc!(ctx);
+        // SAFETY: the C caller gives `store` to the context, as `SSL_CTX_set_cert_store` takes it.
+        unsafe { ctx.get_mut().set_x509_store(store) };
     }
 }
 
@@ -376,9 +382,11 @@ entry! {
     pub fn _SSL_CTX_set1_cert_store(ctx: *mut SSL_CTX, store: *mut X509_STORE) {
         let ctx = try_clone_arc!(ctx);
         if store.is_null() {
-            ctx.get_mut().set_x509_store(store);
+            // SAFETY: `store` is null, which `set_x509_store` accepts.
+            unsafe { ctx.get_mut().set_x509_store(store) };
         } else {
-            ctx.get_mut().cert_store = OwnedX509Store::new_incref(store);
+            // SAFETY: `store` is not null here, and the caller keeps its reference.
+            ctx.get_mut().cert_store = unsafe { OwnedX509Store::new_incref(store) };
         }
     }
 }
@@ -530,7 +538,8 @@ entry! {
             return Error::null_pointer().raise().into();
         }
 
-        let x509 = OwnedX509::new_incref(x);
+        // SAFETY: `x` is not null (checked above), and the caller keeps its reference.
+        let x509 = unsafe { OwnedX509::new_incref(x) };
         let ee = CertificateDer::from(x509.der_bytes());
         if let Err(err) = security::check_certs(
             security::LoadTarget::Ctx(raw.cast_const()),
@@ -555,7 +564,8 @@ entry! {
             return Error::null_pointer().raise().into();
         }
 
-        let pkey = EvpPkey::new_incref(pkey);
+        // SAFETY: `pkey` is not null (checked above), and the caller keeps its reference.
+        let pkey = unsafe { EvpPkey::new_incref(pkey) };
 
         let result = ctx.get_mut().commit_private_key(pkey);
         match result {
@@ -738,7 +748,8 @@ entry! {
                 new.ech = ech;
             }
         }
-        let Some(ex_data) = ExData::new_ssl(out) else {
+        // SAFETY: `out` is the SSL made above, and it is valid until it is freed.
+        let Some(ex_data) = (unsafe { ExData::new_ssl(out) }) else {
             _SSL_free(out);
             return ptr::null_mut();
         };
@@ -940,7 +951,9 @@ entry! {
 
 entry! {
     pub fn _SSL_set_bio(ssl: *mut SSL, rbio: *mut BIO, wbio: *mut BIO) {
-        try_clone_arc!(ssl).set_bio_pair(Some(rbio), Some(wbio));
+        let ssl = try_clone_arc!(ssl);
+        // SAFETY: `rbio` and `wbio` are null or the C caller's BIOs, as `SSL_set_bio` takes them.
+        unsafe { ssl.set_bio_pair(Some(rbio), Some(wbio)) };
     }
 }
 
@@ -950,7 +963,8 @@ entry! {
         if rbio.is_null() {
             return;
         }
-        ssl.set_bio_pair(Some(rbio), None);
+        // SAFETY: `rbio` is not null (checked above), and the caller gives it to us.
+        unsafe { ssl.set_bio_pair(Some(rbio), None) };
     }
 }
 
@@ -960,7 +974,8 @@ entry! {
         if wbio.is_null() {
             return;
         }
-        ssl.set_bio_pair(None, Some(wbio));
+        // SAFETY: `wbio` is not null (checked above), and the caller gives it to us.
+        unsafe { ssl.set_bio_pair(None, Some(wbio)) };
     }
 }
 
@@ -1362,7 +1377,8 @@ entry! {
             return Error::null_pointer().raise().into();
         }
 
-        let x509 = OwnedX509::new_incref(x);
+        // SAFETY: `x` is not null (checked above), and the caller keeps its reference.
+        let x509 = unsafe { OwnedX509::new_incref(x) };
         let ee = CertificateDer::from(x509.der_bytes());
         if let Err(err) = security::check_certs(
             security::LoadTarget::Ssl(raw.cast_const()),
@@ -1387,7 +1403,8 @@ entry! {
             return Error::null_pointer().raise().into();
         }
 
-        let pkey = EvpPkey::new_incref(pkey);
+        // SAFETY: `pkey` is not null (checked above), and the caller keeps its reference.
+        let pkey = unsafe { EvpPkey::new_incref(pkey) };
 
         let result = ssl.get_mut().commit_private_key(pkey);
         match result {
@@ -1451,7 +1468,10 @@ entry! {
 
 entry! {
     pub fn _SSL_set1_param(ssl: *mut SSL, param: *mut X509_VERIFY_PARAM) -> c_int {
-        try_clone_arc!(ssl).get().verify_param.copy_from(param) as c_int
+        let ssl = try_clone_arc!(ssl);
+        // SAFETY: `param` is null or a valid parameter set, as the C caller gives it.
+        let ok = unsafe { ssl.get().verify_param.copy_from(param) };
+        ok as c_int
     }
 }
 

@@ -92,15 +92,22 @@ pub fn certificate(
         ),
         _ => return Err(Error::ssl(error::BAD_SSL_FILETYPE)),
     };
-    der(cert).ok_or_else(|| Error::ssl(error::from_lib(lib)))
+    // SAFETY: `cert` is null, or the new reference that libcrypto read from the file.
+    unsafe { der(cert) }.ok_or_else(|| Error::ssl(error::from_lib(lib)))
 }
 
 /// Take over a certificate.
-fn der(cert: *mut X509) -> Option<CertificateDer<'static>> {
+///
+/// # Safety
+/// `cert` is null, or a certificate with one reference, which this takes over.
+unsafe fn der(cert: *mut X509) -> Option<CertificateDer<'static>> {
     if cert.is_null() {
         return None;
     }
-    Some(CertificateDer::from(OwnedX509::new(cert).der_bytes()))
+    // SAFETY: `cert` is not null, and it is the reference that this takes over.
+    Some(CertificateDer::from(
+        unsafe { OwnedX509::new(cert) }.der_bytes(),
+    ))
 }
 
 /// A certificate and those that issued it.
@@ -128,7 +135,8 @@ pub fn certificate_chain(
                 password.userdata,
             )
         };
-        match der(cert) {
+        // SAFETY: `cert` is null, or the new reference that libcrypto read from the file.
+        match unsafe { der(cert) } {
             Some(cert) => chain.push(cert),
             None => break,
         }
@@ -167,7 +175,8 @@ pub fn private_key(path: &CStr, file_type: c_int, password: Password) -> Result<
     };
     match key.is_null() {
         true => Err(Error::ssl(error::from_lib(lib))),
-        false => Ok(EvpPkey::from_donated(key)),
+        // SAFETY: `key` is not null, as checked above, and d2i gave a new reference to it.
+        false => Ok(unsafe { EvpPkey::from_donated(key) }),
     }
 }
 
@@ -176,13 +185,20 @@ const EVP_PKEY_RSA: c_int = 6;
 
 /// A certificate from DER, as `SSL_use_certificate_ASN1` reads it. The length is the caller's, so
 /// libcrypto decides what is wrong with it.
-pub fn certificate_asn1(data: *const u8, len: c_long) -> Result<CertificateDer<'static>, Error> {
+///
+/// # Safety
+/// `data` is null, or points to at least `len` readable bytes for the call.
+pub unsafe fn certificate_asn1(
+    data: *const u8,
+    len: c_long,
+) -> Result<CertificateDer<'static>, Error> {
     if data.is_null() {
         return Err(Error::null_pointer());
     }
     let mut p = data;
     let cert = unsafe { d2i_X509(ptr::null_mut(), &mut p, len) };
-    der(cert).ok_or_else(|| Error::ssl(error::from_lib(error::LIB_ASN1)))
+    // SAFETY: `cert` is null, or the new reference that d2i gave.
+    unsafe { der(cert) }.ok_or_else(|| Error::ssl(error::from_lib(error::LIB_ASN1)))
 }
 
 /// The arguments of `SSL_CTX_use_cert_and_key`, which libssl keeps: the certificate and chain
@@ -194,7 +210,10 @@ pub type CertAndKey = (
     Option<Vec<CertificateDer<'static>>>,
 );
 
-pub fn cert_and_key_args(
+/// # Safety
+/// `cert` and `key` are each null or a valid object, and `chain` is null or a valid stack of valid
+/// certificates, all valid for the call. Each one that is not null gets one more reference here.
+pub unsafe fn cert_and_key_args(
     cert: *mut X509,
     key: *mut EVP_PKEY,
     chain: *const stack_st_X509,
@@ -202,14 +221,24 @@ pub fn cert_and_key_args(
     if cert.is_null() {
         return Err(Error::ssl(error::EE_KEY_TOO_SMALL));
     }
-    let cert = OwnedX509::new_incref(cert);
-    let key = (!key.is_null()).then(|| EvpPkey::new_incref(key));
-    let chain = (!chain.is_null()).then(|| OwnedX509Stack::new_copy(chain).to_rustls());
+    // SAFETY: `cert` is not null, as checked above, and it is valid.
+    let cert = unsafe { OwnedX509::new_incref(cert) };
+    // SAFETY: `key` is not null, as `then` checks, and it is valid.
+    let key = (!key.is_null()).then(|| unsafe { EvpPkey::new_incref(key) });
+    // SAFETY: `chain` is not null, as `then` checks, and it is valid.
+    let chain = (!chain.is_null()).then(|| unsafe { OwnedX509Stack::new_copy(chain) }.to_rustls());
     Ok((cert, key, chain))
 }
 
 /// A private key of `key_type` from DER, as `SSL_use_PrivateKey_ASN1` reads it.
-pub fn private_key_asn1(key_type: c_int, data: *const u8, len: c_long) -> Result<EvpPkey, Error> {
+///
+/// # Safety
+/// `data` is null, or points to at least `len` readable bytes for the call.
+pub unsafe fn private_key_asn1(
+    key_type: c_int,
+    data: *const u8,
+    len: c_long,
+) -> Result<EvpPkey, Error> {
     if data.is_null() {
         return Err(Error::null_pointer());
     }
@@ -226,14 +255,18 @@ pub fn private_key_asn1(key_type: c_int, data: *const u8, len: c_long) -> Result
     };
     match key.is_null() {
         true => Err(Error::ssl(error::from_lib(error::LIB_ASN1))),
-        false => Ok(EvpPkey::from_donated(key)),
+        // SAFETY: `key` is not null, as checked above, and d2i gave a new reference to it.
+        false => Ok(unsafe { EvpPkey::from_donated(key) }),
     }
 }
 
 /// An RSA key of its own, which the caller keeps, as `EVP_PKEY_assign_RSA` makes it.
 ///
 /// This takes a reference to `rsa`, so that the caller still owns what it had.
-pub fn key_from_rsa(rsa: *mut RSA) -> Result<EvpPkey, Error> {
+///
+/// # Safety
+/// `rsa` is null, or a valid RSA that stays valid for the call.
+pub unsafe fn key_from_rsa(rsa: *mut RSA) -> Result<EvpPkey, Error> {
     if rsa.is_null() {
         return Err(Error::null_pointer());
     }
@@ -252,25 +285,35 @@ pub fn key_from_rsa(rsa: *mut RSA) -> Result<EvpPkey, Error> {
         }
         return Err(Error::queued());
     }
-    Ok(EvpPkey::from_donated(pkey))
+    // SAFETY: `pkey` is new and not null, as checked above, and its one reference is the one taken.
+    Ok(unsafe { EvpPkey::from_donated(pkey) })
 }
 
 /// An RSA private key from DER, as `SSL_use_RSAPrivateKey_ASN1` reads it.
-pub fn rsa_key_asn1(data: *const u8, len: c_long) -> Result<EvpPkey, Error> {
+///
+/// # Safety
+/// `data` is null, or points to at least `len` readable bytes for the call.
+pub unsafe fn rsa_key_asn1(data: *const u8, len: c_long) -> Result<EvpPkey, Error> {
     if data.is_null() {
         return Err(Error::null_pointer());
     }
     let mut p = data;
     let rsa = unsafe { d2i_RSAPrivateKey(ptr::null_mut(), &mut p, len) };
-    rsa_key_owned(rsa, error::LIB_ASN1)
+    // SAFETY: `rsa` is null, or the new reference that d2i gave.
+    unsafe { rsa_key_owned(rsa, error::LIB_ASN1) }
 }
 
 /// The key of an RSA object that was read, which is freed here whatever happens.
-fn rsa_key_owned(rsa: *mut RSA, lib: c_int) -> Result<EvpPkey, Error> {
+///
+/// # Safety
+/// `rsa` is null, or an RSA with one reference, which this takes over and frees.
+unsafe fn rsa_key_owned(rsa: *mut RSA, lib: c_int) -> Result<EvpPkey, Error> {
     if rsa.is_null() {
         return Err(Error::ssl(error::from_lib(lib)));
     }
-    let key = key_from_rsa(rsa);
+    // SAFETY: `rsa` is not null, as checked above. `key_from_rsa` takes its own reference, and the
+    // free below drops the one that this function owns.
+    let key = unsafe { key_from_rsa(rsa) };
     unsafe { RSA_free(rsa) };
     key
 }
@@ -300,5 +343,6 @@ pub fn rsa_private_key(
         ),
         _ => return Err(Error::ssl(error::BAD_SSL_FILETYPE)),
     };
-    rsa_key_owned(rsa, lib)
+    // SAFETY: `rsa` is null, or the new reference that libcrypto read from the file.
+    unsafe { rsa_key_owned(rsa, lib) }
 }

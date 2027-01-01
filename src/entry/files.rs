@@ -177,7 +177,8 @@ entry! {
         len: c_long,
     ) -> c_int {
         let object = try_clone_arc!(object);
-        let result = files::private_key_asn1(key_type, der, len)
+        // SAFETY: `der` is null, or points to `len` readable bytes, as OpenSSL requires.
+        let result = unsafe { files::private_key_asn1(key_type, der, len) }
             .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -191,7 +192,8 @@ entry! {
         len: c_long,
     ) -> c_int {
         let object = try_clone_arc!(object);
-        let result = files::private_key_asn1(key_type, der, len)
+        // SAFETY: `der` is null, or points to `len` readable bytes, as OpenSSL requires.
+        let result = unsafe { files::private_key_asn1(key_type, der, len) }
             .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
@@ -207,7 +209,8 @@ entry! {
     ) -> c_int {
         let raw = object;
         let object = try_clone_arc!(object);
-        let result = files::certificate_asn1(der, c_long::from(len))
+        // SAFETY: `der` is null, or points to `len` readable bytes, as OpenSSL requires.
+        let result = unsafe { files::certificate_asn1(der, c_long::from(len)) }
             .and_then(|cert| {
                 security::check_certs(
                     security::LoadTarget::Ctx(raw.cast_const()),
@@ -224,7 +227,8 @@ entry! {
     pub fn _SSL_use_certificate_ASN1(object: *mut SSL, der: *const c_uchar, len: c_int) -> c_int {
         let raw = object;
         let object = try_clone_arc!(object);
-        let result = files::certificate_asn1(der, c_long::from(len))
+        // SAFETY: `der` is null, or points to `len` readable bytes, as OpenSSL requires.
+        let result = unsafe { files::certificate_asn1(der, c_long::from(len)) }
             .and_then(|cert| {
                 security::check_certs(
                     security::LoadTarget::Ssl(raw.cast_const()),
@@ -240,8 +244,9 @@ entry! {
 entry! {
     pub fn _SSL_CTX_use_RSAPrivateKey(object: *mut SSL_CTX, rsa: *mut RSA) -> c_int {
         let object = try_clone_arc!(object);
-        let result =
-            files::key_from_rsa(rsa).and_then(|key| object.get_mut().commit_private_key(key));
+        // SAFETY: `rsa` is null, or an RSA key that the C caller keeps valid for the call.
+        let result = unsafe { files::key_from_rsa(rsa) }
+            .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
 }
@@ -249,8 +254,9 @@ entry! {
 entry! {
     pub fn _SSL_use_RSAPrivateKey(object: *mut SSL, rsa: *mut RSA) -> c_int {
         let object = try_clone_arc!(object);
-        let result =
-            files::key_from_rsa(rsa).and_then(|key| object.get_mut().commit_private_key(key));
+        // SAFETY: `rsa` is null, or an RSA key that the C caller keeps valid for the call.
+        let result = unsafe { files::key_from_rsa(rsa) }
+            .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
 }
@@ -262,8 +268,9 @@ entry! {
         len: c_long,
     ) -> c_int {
         let object = try_clone_arc!(object);
-        let result =
-            files::rsa_key_asn1(der, len).and_then(|key| object.get_mut().commit_private_key(key));
+        // SAFETY: `der` is null, or points to `len` readable bytes, as OpenSSL requires.
+        let result = unsafe { files::rsa_key_asn1(der, len) }
+            .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
 }
@@ -275,8 +282,9 @@ entry! {
         len: c_long,
     ) -> c_int {
         let object = try_clone_arc!(object);
-        let result =
-            files::rsa_key_asn1(der, len).and_then(|key| object.get_mut().commit_private_key(key));
+        // SAFETY: `der` is null, or points to `len` readable bytes, as OpenSSL requires.
+        let result = unsafe { files::rsa_key_asn1(der, len) }
+            .and_then(|key| object.get_mut().commit_private_key(key));
         result.map_or_else(|err| err.raise().into(), |()| C_INT_SUCCESS)
     }
 }
@@ -321,7 +329,9 @@ entry! {
     ) -> c_int {
         let raw = object;
         let object = try_clone_arc!(object);
-        let result = files::cert_and_key_args(x509, pkey, chain).and_then(|(cert, key, chain)| {
+        // SAFETY: `x509`, `pkey` and `chain` are as OpenSSL gives them, and live for the call.
+        let args = unsafe { files::cert_and_key_args(x509, pkey, chain) };
+        let result = args.and_then(|(cert, key, chain)| {
             {
                 let cert_der = cert.der_bytes();
                 let mut ders: Vec<&[u8]> = vec![&cert_der];
@@ -347,7 +357,9 @@ entry! {
     ) -> c_int {
         let raw = object;
         let object = try_clone_arc!(object);
-        let result = files::cert_and_key_args(x509, pkey, chain).and_then(|(cert, key, chain)| {
+        // SAFETY: `x509`, `pkey` and `chain` are as OpenSSL gives them, and live for the call.
+        let args = unsafe { files::cert_and_key_args(x509, pkey, chain) };
+        let result = args.and_then(|(cert, key, chain)| {
             {
                 let cert_der = cert.der_bytes();
                 let mut ders: Vec<&[u8]> = vec![&cert_der];

@@ -96,12 +96,19 @@ impl OwnedX509Stack {
     }
 
     /// Make one by adopting ownership of an existing pointer.
-    pub fn new(raw: *mut stack_st_X509) -> Self {
+    ///
+    /// # Safety
+    /// `raw` is null, or a stack whose items each hold one reference, which this takes over.
+    /// Nothing else frees the stack.
+    pub unsafe fn new(raw: *mut stack_st_X509) -> Self {
         Self { raw }
     }
 
     /// Make one by copying existing stack.
-    pub fn new_copy(other: *const stack_st_X509) -> Self {
+    ///
+    /// # Safety
+    /// `other` is null, or a live stack whose items are live certificates.
+    pub unsafe fn new_copy(other: *const stack_st_X509) -> Self {
         let mut ret = Self::empty();
 
         let len = match unsafe { OPENSSL_sk_num(other as *const OPENSSL_STACK) } {
@@ -114,7 +121,9 @@ impl OwnedX509Stack {
                 OPENSSL_sk_value(other as *const OPENSSL_STACK, index as c_int) as *mut X509
             };
             // item_ptr belongs to caller.
-            let item = OwnedX509::new(item_ptr);
+            // SAFETY: `item_ptr` is a live certificate in `other`. The `up_ref` below gives
+            // back the reference that `item` drops.
+            let item = unsafe { OwnedX509::new(item_ptr) };
             // item belongs to `OwnedX509` -- ensure caller's ref is not stolen
             item.up_ref();
             // `ret` takes its own ref
@@ -179,7 +188,9 @@ impl OwnedX509Stack {
     pub fn item(&self, index: usize) -> OwnedX509 {
         let donate = self.borrowed_item(index);
         unsafe { X509_up_ref(donate) };
-        OwnedX509::new(donate)
+        // SAFETY: callers pass an `index` below `len()`, so `donate` is a live certificate of the
+        // stack. The reference taken above is the one that the new `OwnedX509` takes over.
+        unsafe { OwnedX509::new(donate) }
     }
 
     /// Plain, borrowed pointer to the item at `index`.
@@ -243,7 +254,11 @@ impl OwnedX509NameStack {
     }
 
     /// Make one by adopting ownership of an existing pointer.
-    pub fn new(raw: *mut stack_st_X509_NAME) -> Self {
+    ///
+    /// # Safety
+    /// `raw` is null, or a stack whose names each hold one reference, which this takes over.
+    /// Nothing else frees the stack.
+    pub unsafe fn new(raw: *mut stack_st_X509_NAME) -> Self {
         Self { raw }
     }
 
@@ -251,7 +266,10 @@ impl OwnedX509NameStack {
     ///
     /// A null input gives an empty stack.  Returns `None` if a name could not
     /// be duplicated or added.
-    pub fn new_dup(other: *const stack_st_X509_NAME) -> Option<Self> {
+    ///
+    /// # Safety
+    /// `other` is null, or a live stack of live names.
+    pub unsafe fn new_dup(other: *const stack_st_X509_NAME) -> Option<Self> {
         let ret = Self::empty();
         if ret.raw.is_null() {
             return None;
@@ -442,12 +460,19 @@ impl OwnedX509 {
     }
 
     /// Create a new one, from a (donated) existing ref.
-    pub fn new(raw: *mut X509) -> Self {
+    ///
+    /// # Safety
+    /// `raw` is null, or a certificate with one reference, which this takes over. Nothing else
+    /// frees that reference.
+    pub unsafe fn new(raw: *mut X509) -> Self {
         Self { raw }
     }
 
     /// Create a new one, by incrementing an existing ref.
-    pub fn new_incref(raw: *mut X509) -> Self {
+    ///
+    /// # Safety
+    /// `raw` is a valid certificate that is not null, and it stays valid for the call.
+    pub unsafe fn new_incref(raw: *mut X509) -> Self {
         debug_assert!(!raw.is_null());
         unsafe { X509_up_ref(raw) };
         Self { raw }
@@ -493,7 +518,8 @@ impl OwnedX509 {
         // SAFETY: `X509_get0_pubkey` returns borrow of X509's public key ref.
         // `EvpPkey::new_incref` obtains its own ref.
         let key = unsafe { X509_get0_pubkey(self.raw) };
-        (!key.is_null()).then(|| EvpPkey::new_incref(key))
+        // SAFETY: `key` is not null, as `then` checks, and it is valid while `self` is.
+        (!key.is_null()).then(|| unsafe { EvpPkey::new_incref(key) })
     }
 
     /// Whether `key` belongs to this certificate. If not, the reason is on the error queue.
@@ -537,12 +563,18 @@ pub struct OwnedX509Store {
 
 impl OwnedX509Store {
     /// Create a new one, from a (donated) existing ref.
-    pub fn new(store: *mut X509_STORE) -> Self {
+    ///
+    /// # Safety
+    /// `store` is null, or an `X509_STORE` with one reference, which this takes over.
+    pub unsafe fn new(store: *mut X509_STORE) -> Self {
         Self { raw: store }
     }
 
     /// Create a new one, by incrementing an existing ref.
-    pub fn new_incref(store: *mut X509_STORE) -> Self {
+    ///
+    /// # Safety
+    /// `store` is a valid `X509_STORE` that is not null, and it stays valid for the call.
+    pub unsafe fn new_incref(store: *mut X509_STORE) -> Self {
         unsafe { X509_STORE_up_ref(store) };
         Self { raw: store }
     }
@@ -661,7 +693,10 @@ impl OwnedVerifyParam {
     }
 
     /// Take over every setting that is set in `other`.
-    pub fn copy_from(&self, other: *const X509_VERIFY_PARAM) -> bool {
+    ///
+    /// # Safety
+    /// `other` is null, which changes nothing, or a valid parameter set that lives for the call.
+    pub unsafe fn copy_from(&self, other: *const X509_VERIFY_PARAM) -> bool {
         unsafe { X509_VERIFY_PARAM_set1(self.raw, other) == 1 }
     }
 

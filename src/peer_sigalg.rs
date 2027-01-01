@@ -115,9 +115,13 @@ mod tests {
     const ECDSA_SHA1: u16 = 0x0203;
 
     /// A key from OpenSSL, owned by the returned value.
-    fn generated(pointer: *mut types::EVP_PKEY) -> EvpPkey {
+    ///
+    /// # Safety
+    /// `pointer` is a new key that the caller gives to us.
+    unsafe fn generated(pointer: *mut types::EVP_PKEY) -> EvpPkey {
         assert!(!pointer.is_null(), "key generation");
-        EvpPkey::from_donated(pointer)
+        // SAFETY: `pointer` is not null (asserted above), and the caller gives it to us.
+        unsafe { EvpPkey::from_donated(pointer) }
     }
 
     /// The DER length of the element that starts at `at`, and the offset of its content.
@@ -218,14 +222,20 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
     fn real_keys_and_signatures() {
-        let rsa = generated(evp_pkey::generate(
-            types::EVP_PKEY_RSA,
-            KeyParams::RsaBits(2048),
-        ));
-        let ec = generated(evp_pkey::generate(
-            types::EVP_PKEY_EC,
-            KeyParams::Curve(types::NID_X9_62_prime256v1),
-        ));
+        // SAFETY: `generate` gives a new key, which `generated` takes over.
+        let rsa = unsafe {
+            generated(evp_pkey::generate(
+                types::EVP_PKEY_RSA,
+                KeyParams::RsaBits(2048),
+            ))
+        };
+        // SAFETY: `generate` gives a new key, which `generated` takes over.
+        let ec = unsafe {
+            generated(evp_pkey::generate(
+                types::EVP_PKEY_EC,
+                KeyParams::Curve(types::NID_X9_62_prime256v1),
+            ))
+        };
         let rsa_spki = rsa.subject_public_key_info();
         let pss = EvpPkey::from_public_key_info(&rsa_pss_spki(&rsa_spki))
             .expect("an RSA-PSS key from the RSA key's bits");

@@ -26,7 +26,11 @@ pub struct ExData {
 
 impl ExData {
     /// Makes a new CRYPTO_EX_DATA for an SSL object.
-    pub fn new_ssl(ssl: *mut SSL) -> Option<Self> {
+    ///
+    /// # Safety
+    /// `ssl` is a live `SSL`, which stays at this address until this `ExData` is dropped. The
+    /// drop frees the data with it.
+    pub unsafe fn new_ssl(ssl: *mut SSL) -> Option<Self> {
         let mut ex_data = CRYPTO_EX_DATA::default();
         let owner = ssl as *mut c_void;
         let ty = CRYPTO_EX_INDEX_SSL;
@@ -39,7 +43,11 @@ impl ExData {
     }
 
     /// Makes a new CRYPTO_EX_DATA for an SSL_SESSION object, which `owner` points to.
-    pub fn new_ssl_session(owner: *mut c_void) -> Option<Self> {
+    ///
+    /// # Safety
+    /// `owner` is a live object, which stays at this address until this `ExData` is dropped. The
+    /// drop frees the data with it.
+    pub unsafe fn new_ssl_session(owner: *mut c_void) -> Option<Self> {
         let mut ex_data = CRYPTO_EX_DATA::default();
         let ty = CRYPTO_EX_INDEX_SSL_SESSION;
         let rc = unsafe { CRYPTO_new_ex_data(ty, owner, &mut ex_data) };
@@ -102,7 +110,11 @@ impl ExData {
     }
 
     /// Makes a new CRYPTO_EX_DATA for an SSL_CTX object.
-    pub fn new_ssl_ctx(ctx: *mut SSL_CTX) -> Option<Self> {
+    ///
+    /// # Safety
+    /// `ctx` is a live `SSL_CTX`, which stays at this address until this `ExData` is dropped. The
+    /// drop frees the data with it.
+    pub unsafe fn new_ssl_ctx(ctx: *mut SSL_CTX) -> Option<Self> {
         let mut ex_data = CRYPTO_EX_DATA::default();
         let owner = ctx as *mut c_void;
         let ty = CRYPTO_EX_INDEX_SSL_CTX;

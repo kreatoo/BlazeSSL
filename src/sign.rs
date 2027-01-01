@@ -1109,7 +1109,8 @@ mod pss_tests {
     #[test]
     fn rsa_pss_keys_have_their_own_place() {
         let key = evp_pkey::generate(types::EVP_PKEY_RSA_PSS, KeyParams::Default);
-        let key = EvpPkey::new_incref(key);
+        // SAFETY: `key` is a new key from `generate`, and it is valid.
+        let key = unsafe { EvpPkey::new_incref(key) };
         assert_eq!(key.algorithm(), SignatureAlgorithm::RSA);
         let mut keys = CertifiedKeySet::default();
         keys.commit_private_key(key.clone()).unwrap();

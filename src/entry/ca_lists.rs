@@ -55,13 +55,18 @@ unsafe fn raise_sys_dir_error(errno: c_int, dir: *const c_char) {
     raise(ERR_LIB_SSL, ERR_R_SYS_LIB);
 }
 
-fn replace_list(
+/// Puts `name_list` in place of `field`, and returns the old list.
+///
+/// # Safety
+/// `name_list` is null, or a stack of names that the caller gives to us.
+unsafe fn replace_list(
     field: &mut Option<OwnedX509NameStack>,
     name_list: *mut stack_st_X509_NAME,
 ) -> Option<OwnedX509NameStack> {
     let new = match name_list.is_null() {
         true => None,
-        false => Some(OwnedX509NameStack::new(name_list)),
+        // SAFETY: `name_list` is not null here, and the caller gives it to us.
+        false => Some(unsafe { OwnedX509NameStack::new(name_list) }),
     };
     mem::replace(field, new)
 }
@@ -352,7 +357,8 @@ entry! {
         let ctx = try_clone_arc!(ctx);
         let old = {
             let mut inner = ctx.get_mut();
-            replace_list(&mut inner.client_ca_names, name_list)
+            // SAFETY: the C caller gives `name_list` to us, as this entry point takes it.
+            unsafe { replace_list(&mut inner.client_ca_names, name_list) }
         };
         drop(old);
     }
@@ -363,7 +369,8 @@ entry! {
         let ssl = try_clone_arc!(ssl);
         let old = {
             let mut inner = ssl.get_mut();
-            replace_list(&mut inner.client_ca_names, name_list)
+            // SAFETY: the C caller gives `name_list` to us, as this entry point takes it.
+            unsafe { replace_list(&mut inner.client_ca_names, name_list) }
         };
         drop(old);
     }
@@ -440,7 +447,8 @@ entry! {
 
 entry! {
     pub fn _SSL_dup_CA_list(sk: *const stack_st_X509_NAME) -> *mut stack_st_X509_NAME {
-        match OwnedX509NameStack::new_dup(sk) {
+        // SAFETY: `sk` is null, or a stack that the C caller keeps valid for the call.
+        match unsafe { OwnedX509NameStack::new_dup(sk) } {
             Some(list) => list.into_raw(),
             None => ptr::null_mut(),
         }
@@ -545,7 +553,8 @@ entry! {
         let ctx = try_clone_arc!(ctx);
         let old = {
             let mut inner = ctx.get_mut();
-            replace_list(&mut inner.ca_names, name_list)
+            // SAFETY: the C caller gives `name_list` to us, as this entry point takes it.
+            unsafe { replace_list(&mut inner.ca_names, name_list) }
         };
         drop(old);
     }
@@ -556,7 +565,8 @@ entry! {
         let ssl = try_clone_arc!(ssl);
         let old = {
             let mut inner = ssl.get_mut();
-            replace_list(&mut inner.ca_names, name_list)
+            // SAFETY: the C caller gives `name_list` to us, as this entry point takes it.
+            unsafe { replace_list(&mut inner.ca_names, name_list) }
         };
         drop(old);
     }

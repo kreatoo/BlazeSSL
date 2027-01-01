@@ -28,14 +28,21 @@ impl EvpPkey {
     /// Use a pre-existing private key, incrementing ownership.
     ///
     /// `pkey` continues to belong to the caller.
-    pub fn new_incref(pkey: *mut EVP_PKEY) -> Self {
+    ///
+    /// # Safety
+    /// `pkey` is a valid key that is not null, and it stays valid for the call.
+    pub unsafe fn new_incref(pkey: *mut EVP_PKEY) -> Self {
         debug_assert!(!pkey.is_null());
         unsafe { EVP_PKEY_up_ref(pkey) };
         Self { pkey }
     }
 
     /// Take over the caller's reference.
-    pub fn from_donated(pkey: *mut EVP_PKEY) -> Self {
+    ///
+    /// # Safety
+    /// `pkey` is a valid key that is not null, and the reference that the caller gives is one that
+    /// nothing else frees.
+    pub unsafe fn from_donated(pkey: *mut EVP_PKEY) -> Self {
         debug_assert!(!pkey.is_null());
         Self { pkey }
     }

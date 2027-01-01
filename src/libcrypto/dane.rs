@@ -654,8 +654,11 @@ impl SslDane {
 
     /// Starts DANE for this connection, with the settings of `owner`. Returns false if the state
     /// could not be made.
-    pub fn start(&mut self, owner: crate::ContextRef, dctx: *mut DaneCtxSt) -> bool {
-        // SAFETY: the state lives as long as `self`.
+    ///
+    /// # Safety
+    /// `dctx` points to the settings of `owner`, and it stays live while this state uses it.
+    pub unsafe fn start(&mut self, owner: crate::ContextRef, dctx: *mut DaneCtxSt) -> bool {
+        // SAFETY: the state lives as long as `self`, and `dctx` is as the caller promises.
         let started = unsafe { start(self.ptr(), dctx) };
         if started {
             self.owner = Some(owner);
@@ -671,13 +674,16 @@ impl SslDane {
     }
 
     /// `ssl_dane_dup`. Makes this state a copy of `from`, with the settings of `owner`.
-    pub fn copy_from(
+    ///
+    /// # Safety
+    /// `dctx` points to the settings of `owner`, and it stays live while this state uses it.
+    pub unsafe fn copy_from(
         &mut self,
         from: &Self,
         owner: crate::ContextRef,
         dctx: *mut DaneCtxSt,
     ) -> bool {
-        // SAFETY: both states live as long as their owners.
+        // SAFETY: both states live as long as their owners, and `dctx` is as the caller promises.
         let copied = unsafe { copy(from.ptr(), self.ptr(), dctx) };
         if copied {
             self.owner = Some(owner);

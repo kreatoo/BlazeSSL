@@ -123,7 +123,8 @@ impl<'a> StoreCtx<'a> {
     pub fn chain(&self) -> Option<OwnedX509Stack> {
         // SAFETY: the context is ours. The list that it gives is ours to free.
         let raw = unsafe { X509_STORE_CTX_get1_chain(self.raw) };
-        (!raw.is_null()).then(|| OwnedX509Stack::new(raw))
+        // SAFETY: `raw` is not null, as `then` checks, and it is the list that is ours to free.
+        (!raw.is_null()).then(|| unsafe { OwnedX509Stack::new(raw) })
     }
 
     /// Lets DANE take part in the check. See [`dane::attach`].

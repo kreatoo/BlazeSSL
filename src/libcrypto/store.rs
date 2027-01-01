@@ -119,7 +119,8 @@ pub unsafe fn raise_dir_read(lib: c_int, errno: c_int, dir: *const c_char) {
 pub unsafe fn new_cert(libctx: *mut c_void, propq: *const c_char) -> Option<OwnedX509> {
     // SAFETY: the arguments are as the caller promises.
     let raw = unsafe { X509_new_ex(libctx, propq) };
-    (!raw.is_null()).then(|| OwnedX509::new(raw))
+    // SAFETY: `raw` is not null, as `then` checks, and it is the new reference from `X509_new_ex`.
+    (!raw.is_null()).then(|| unsafe { OwnedX509::new(raw) })
 }
 
 /// Why a PEM file could not be opened for reading.
@@ -154,7 +155,8 @@ impl CertFile {
         // SAFETY: no arguments.
         let bio = unsafe { BIO_new(BIO_s_file()) };
         if bio.is_null() {
-            drop(OwnedX509::new(cert));
+            // SAFETY: `cert` is null, or the reference that was moved out of the argument above.
+            drop(unsafe { OwnedX509::new(cert) });
             return Err(OpenError::NoBio);
         }
         // SAFETY: `bio` is new, and `path` is a string, which libcrypto reads to open the file.
@@ -169,7 +171,8 @@ impl CertFile {
         if set <= 0 {
             // SAFETY: `bio` is ours, and is freed once.
             unsafe { BIO_free(bio) };
-            drop(OwnedX509::new(cert));
+            // SAFETY: `cert` is null, or the reference that was moved out of the argument above.
+            drop(unsafe { OwnedX509::new(cert) });
             return Err(OpenError::File);
         }
         Ok(Self { bio, cert })
@@ -188,7 +191,8 @@ impl Drop for CertFile {
     fn drop(&mut self) {
         // SAFETY: the BIO is ours, and is freed once.
         unsafe { BIO_free(self.bio) };
-        drop(OwnedX509::new(self.cert));
+        // SAFETY: `self.cert` is null, or the last certificate that this reader owns.
+        drop(unsafe { OwnedX509::new(self.cert) });
     }
 }
 

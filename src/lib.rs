@@ -1110,10 +1110,15 @@ impl SslContext {
         self.cert_store.pointer()
     }
 
-    fn set_x509_store(&mut self, store: *mut X509_STORE) {
+    /// Uses `store` as the certificate store, or none if it is null.
+    ///
+    /// # Safety
+    /// `store` is null, or a store that the caller gives to us.
+    unsafe fn set_x509_store(&mut self, store: *mut X509_STORE) {
         self.cert_store = match store.is_null() {
             true => OwnedX509Store::default(),
-            false => OwnedX509Store::new(store),
+            // SAFETY: `store` is not null here, and the caller gives it to us.
+            false => unsafe { OwnedX509Store::new(store) },
         };
     }
 

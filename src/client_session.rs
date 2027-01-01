@@ -491,6 +491,7 @@ fn ask_for_certificate(ssl: &NotThreadSafe<Ssl>) -> bool {
             && !key.is_null()
             && _SSL_use_certificate(pointer, cert) == 1
             && _SSL_use_PrivateKey(pointer, key) == 1;
+        // SAFETY: the callback gave us `cert` and `key`, which are ours to free.
         drop(OwnedX509::new(cert));
         drop((!key.is_null()).then(|| EvpPkey::from_donated(key)));
         used

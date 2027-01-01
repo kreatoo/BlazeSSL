@@ -57,8 +57,15 @@ pub struct Key(EvpPkey);
 
 impl Key {
     /// A new reference to a key that the application holds, or `None` for NULL.
-    pub fn new_incref(pkey: *mut EVP_PKEY) -> Option<Self> {
-        (!pkey.is_null()).then(|| Self(EvpPkey::new_incref(pkey)))
+    ///
+    /// # Safety
+    /// `pkey` is null, or a key that the caller keeps valid for the call.
+    pub unsafe fn new_incref(pkey: *mut EVP_PKEY) -> Option<Self> {
+        if pkey.is_null() {
+            return None;
+        }
+        // SAFETY: `pkey` is not null here, and the caller keeps it valid.
+        Some(Self(unsafe { EvpPkey::new_incref(pkey) }))
     }
 
     /// The encoded public key, as `EVP_PKEY_get1_encoded_public_key` gives it: the raw key for X25519,

@@ -120,7 +120,8 @@ entry! {
             return -1;
         }
         let mut guard = ssl.get_mut();
-        match guard.dane.start(owner, dctx) {
+        // SAFETY: `dctx` is the DANE context of `owner`, which `start` keeps while the state lives.
+        match unsafe { guard.dane.start(owner, dctx) } {
             true => 1,
             false => 0,
         }

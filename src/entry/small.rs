@@ -15,19 +15,22 @@ entry! {
 
 entry! {
     pub fn _SSL_get_fd(ssl: *const SSL) -> c_int {
-        crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio())
+        // SAFETY: the read BIO is null or one that the SSL holds, and the SSL is alive here.
+        unsafe { crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio()) }
     }
 }
 
 entry! {
     pub fn _SSL_get_rfd(ssl: *const SSL) -> c_int {
-        crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio())
+        // SAFETY: the read BIO is null or one that the SSL holds, and the SSL is alive here.
+        unsafe { crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio()) }
     }
 }
 
 entry! {
     pub fn _SSL_get_wfd(ssl: *const SSL) -> c_int {
-        crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_wbio())
+        // SAFETY: the write BIO is null or one that the SSL holds, and the SSL is alive here.
+        unsafe { crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_wbio()) }
     }
 }
 
@@ -35,11 +38,13 @@ entry! {
     pub fn _SSL_set_rfd(ssl: *mut SSL, fd: c_int) -> c_int {
         let ssl = try_clone_arc!(ssl);
         let other = ssl.get().get_wbio();
-        let bio = crate::libcrypto::bio::for_descriptor(fd, other);
+        // SAFETY: `other` is null or a BIO that the SSL holds, and the SSL is alive here.
+        let bio = unsafe { crate::libcrypto::bio::for_descriptor(fd, other) };
         if bio.is_null() {
             return 0;
         }
-        ssl.set_bio_pair(Some(bio), None);
+        // SAFETY: `bio` is not null (checked above), and it is ours to give to the SSL.
+        unsafe { ssl.set_bio_pair(Some(bio), None) };
         C_INT_SUCCESS
     }
 }
@@ -48,11 +53,13 @@ entry! {
     pub fn _SSL_set_wfd(ssl: *mut SSL, fd: c_int) -> c_int {
         let ssl = try_clone_arc!(ssl);
         let other = ssl.get().get_rbio();
-        let bio = crate::libcrypto::bio::for_descriptor(fd, other);
+        // SAFETY: `other` is null or a BIO that the SSL holds, and the SSL is alive here.
+        let bio = unsafe { crate::libcrypto::bio::for_descriptor(fd, other) };
         if bio.is_null() {
             return 0;
         }
-        ssl.set_bio_pair(None, Some(bio));
+        // SAFETY: `bio` is not null (checked above), and it is ours to give to the SSL.
+        unsafe { ssl.set_bio_pair(None, Some(bio)) };
         C_INT_SUCCESS
     }
 }
@@ -121,25 +128,30 @@ entry! {
 // Parameters for finite-field DHE. There are no such cipher suites here, and OpenSSL ignores the
 // parameters too when none is enabled, so these succeed. Programs set them without being asked.
 
-fn take_dh_parameters(key: *mut EVP_PKEY) -> c_int {
+/// # Safety
+/// `key` is null, or a key that the caller gives to us.
+unsafe fn take_dh_parameters(key: *mut EVP_PKEY) -> c_int {
     if key.is_null() {
         return Error::null_pointer().raise().into();
     }
-    drop(EvpPkey::from_donated(key));
+    // SAFETY: `key` is not null here, and the caller gives it to us.
+    drop(unsafe { EvpPkey::from_donated(key) });
     C_INT_SUCCESS
 }
 
 entry! {
     pub fn _SSL_CTX_set0_tmp_dh_pkey(ctx: *mut SSL_CTX, key: *mut EVP_PKEY) -> c_int {
         let _ctx = try_clone_arc!(ctx);
-        take_dh_parameters(key)
+        // SAFETY: the C caller gives `key` to us, as `SSL_CTX_set0_tmp_dh_pkey` takes it.
+        unsafe { take_dh_parameters(key) }
     }
 }
 
 entry! {
     pub fn _SSL_set0_tmp_dh_pkey(ssl: *mut SSL, key: *mut EVP_PKEY) -> c_int {
         let _ssl = try_clone_arc!(ssl);
-        take_dh_parameters(key)
+        // SAFETY: the C caller gives `key` to us, as `SSL_set0_tmp_dh_pkey` takes it.
+        unsafe { take_dh_parameters(key) }
     }
 }
 

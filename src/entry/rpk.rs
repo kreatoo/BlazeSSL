@@ -218,7 +218,8 @@ entry! {
         let Some(ssl) = clone_arc(ssl) else {
             return 0;
         };
-        let spki = EvpPkey::new_incref(rpk_key).subject_public_key_info();
+        // SAFETY: `rpk_key` is not null (checked above), and the caller keeps its reference.
+        let spki = unsafe { EvpPkey::new_incref(rpk_key) }.subject_public_key_info();
         if spki.is_empty() {
             return 0;
         }

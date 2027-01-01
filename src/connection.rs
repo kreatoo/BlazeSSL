@@ -691,7 +691,10 @@ impl NotThreadSafe<Ssl> {
     }
 
     /// Set one or both of the `BIO`s, with the ownership rules of `SSL_set_bio`.
-    pub fn set_bio_pair(&self, rbio: Option<*mut BIO>, wbio: Option<*mut BIO>) {
+    ///
+    /// # Safety
+    /// Each `Some` pointer is null, or a valid `BIO` that the caller gives to this SSL.
+    pub unsafe fn set_bio_pair(&self, rbio: Option<*mut BIO>, wbio: Option<*mut BIO>) {
         let (current, busy) = {
             let mut ssl = self.get_mut();
             let busy = match ssl.conn {
@@ -703,16 +706,21 @@ impl NotThreadSafe<Ssl> {
 
         let bio = match current {
             Some(mut bio) => {
-                bio.update(rbio, wbio);
+                // SAFETY: `rbio` and `wbio` are as the caller of `set_bio_pair` gives them.
+                unsafe { bio.update(rbio, wbio) };
                 bio
             }
             // This is a callback, and `Io` has the `Bio`.
             None if !busy.0.is_null() && !busy.1.is_null() => {
-                let mut bio = Bio::share(busy.0, busy.1);
-                bio.update(rbio, wbio);
+                // SAFETY: `busy` holds this SSL's BIOs from the callback, which are not null
+                // and stay valid while it is busy.
+                let mut bio = unsafe { Bio::share(busy.0, busy.1) };
+                // SAFETY: as for the arm above.
+                unsafe { bio.update(rbio, wbio) };
                 bio
             }
-            None => Bio::new_pair(rbio, wbio),
+            // SAFETY: as for the first arm.
+            None => unsafe { Bio::new_pair(rbio, wbio) },
         };
         self.get_mut().bio = Some(bio);
     }
@@ -1479,7 +1487,8 @@ impl NotThreadSafe<Ssl> {
         };
         drop(old);
         // The matched certificate was up-referenced by libcrypto for this SSL, and is ours.
-        drop(OwnedX509::new(old_mcert));
+        // SAFETY: that reference is ours, and `X509_free` accepts null.
+        drop(unsafe { OwnedX509::new(old_mcert) });
         // this may call the application
         let pointer = self.get().pointer;
         client_session::deliver(pointer);
@@ -2032,7 +2041,8 @@ impl NotThreadSafe<Ssl> {
             ssl.clear_options(SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
         }
         // nothing uses these, but applications look for them
-        self.set_bio(Bio::new_pair(None, None));
+        // SAFETY: both are None, so no pointer comes from the caller.
+        self.set_bio(unsafe { Bio::new_pair(None, None) });
         Ok(())
     }
 

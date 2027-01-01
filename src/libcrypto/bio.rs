@@ -58,10 +58,14 @@ impl Bio {
     /// Use a pair of raw BIO pointers.
     ///
     /// Absent pointers are silently replaced with a `BIO_s_null()`.
-    /// `Some(ptr::null_mut())` is illegal.
+    /// `Some(ptr::null_mut())` leaves that side without a BIO, as `SSL_set_bio` does.
     ///
     /// The caller donates their references, using the rules for `update()`.
-    pub fn new_pair(rbio: Option<*mut BIO>, wbio: Option<*mut BIO>) -> Self {
+    ///
+    /// # Safety
+    /// Each `Some` pointer is null or a valid BIO. The caller donates a reference to
+    /// it, as `update()` says.
+    pub unsafe fn new_pair(rbio: Option<*mut BIO>, wbio: Option<*mut BIO>) -> Self {
         let null_2 = unsafe { BIO_new(BIO_s_null()) };
         unsafe { BIO_up_ref(null_2) };
         let mut ret = Self {
@@ -71,12 +75,17 @@ impl Bio {
             unflushed: false,
             errno: 0,
         };
-        ret.update(rbio, wbio);
+        // SAFETY: the pointers are as the caller of `new_pair` promises.
+        unsafe { ret.update(rbio, wbio) };
         ret
     }
 
     /// Another owner of the BIOs that some `Bio` has, from `borrow_read` and `borrow_write`.
-    pub fn share(read: *mut BIO, write: *mut BIO) -> Self {
+    ///
+    /// # Safety
+    /// `read` and `write` are each null or a valid BIO. Each one that is not null gets one more
+    /// reference, which this `Bio` frees on drop.
+    pub unsafe fn share(read: *mut BIO, write: *mut BIO) -> Self {
         for bio in [read, write] {
             if !bio.is_null() {
                 unsafe { BIO_up_ref(bio) };
@@ -104,7 +113,10 @@ impl Bio {
 
     /// Update this object with a pair of raw BIO pointers.
     ///
-    pub fn update(&mut self, rbio: Option<*mut BIO>, wbio: Option<*mut BIO>) {
+    /// # Safety
+    /// Each `Some` pointer is null or a valid BIO. The references that the caller gives
+    /// are taken as the rules in the body say.
+    pub unsafe fn update(&mut self, rbio: Option<*mut BIO>, wbio: Option<*mut BIO>) {
         match (rbio, wbio) {
             (Some(rbio), Some(wbio)) => {
                 // See `SSL_set_bio` for the overcomplex ownership rules when both
@@ -197,7 +209,7 @@ impl Bio {
     /// Frees the old `write` if needed.
     /// Consumes the `wbio` reference unconditionally.
     ///
-    /// `wbio` must be non-NULL.
+    /// `wbio` is null or a valid BIO. Without a BIO, a write fails.
     fn set_write(&mut self, wbio: *mut BIO) {
         if !ptr::eq(wbio, self.write) {
             unsafe { BIO_free_all(self.write) };
@@ -212,7 +224,7 @@ impl Bio {
     /// Frees the old `read` if needed.
     /// Consumes the `rbio` reference unconditionally.
     ///
-    /// `rbio` must be non-NULL.
+    /// `rbio` is null or a valid BIO. Without a BIO, a read fails.
     fn set_read(&mut self, rbio: *mut BIO) {
         if !ptr::eq(rbio, self.read) {
             unsafe { BIO_free_all(self.read) };
@@ -466,7 +478,10 @@ impl Drop for Bio {
 const TYPE_SOCKET: c_int = 5 | 0x0400 | 0x0100;
 
 /// The file descriptor of a `BIO`, or of one that it filters, or else -1.
-pub fn descriptor(bio: *mut BIO) -> c_int {
+///
+/// # Safety
+/// `bio` is null, or a valid BIO that lives for the call.
+pub unsafe fn descriptor(bio: *mut BIO) -> c_int {
     const TYPE_DESCRIPTOR: c_int = 0x0100;
     if bio.is_null() {
         return -1;
@@ -485,7 +500,11 @@ fn get_fd(bio: *mut BIO) -> c_int {
 }
 
 /// A `BIO` for this file descriptor, which the caller owns. This is `other` if that has it already.
-pub fn for_descriptor(fd: c_int, other: *mut BIO) -> *mut BIO {
+///
+/// # Safety
+/// `other` is null, or a valid BIO that lives for the call. If it is returned, its reference count
+/// goes up, and the caller owns the result.
+pub unsafe fn for_descriptor(fd: c_int, other: *mut BIO) -> *mut BIO {
     const BIO_C_SET_FD: c_int = 104;
     unsafe {
         if !other.is_null() && BIO_method_type(other) == TYPE_SOCKET && get_fd(other) == fd {

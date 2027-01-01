@@ -52,8 +52,12 @@ fn bio_bytes(bio: *mut BIO) -> Vec<u8> {
 }
 
 /// A new reference to `pkey`, or `None` for NULL.
-fn key_of(pkey: *mut EVP_PKEY) -> Option<store::Key> {
-    store::Key::new_incref(pkey)
+///
+/// # Safety
+/// `pkey` is null, or a key that the caller keeps valid for the call.
+unsafe fn key_of(pkey: *mut EVP_PKEY) -> Option<store::Key> {
+    // SAFETY: as the caller promises, `pkey` is null or valid for the call.
+    unsafe { store::Key::new_incref(pkey) }
 }
 
 // --- the store ---
@@ -189,7 +193,8 @@ entry! {
             Error::null_pointer().raise();
             return 0;
         };
-        let key = key_of(priv_key);
+        // SAFETY: `priv_key` is null, or a key that the C caller keeps valid for this call.
+        let key = unsafe { key_of(priv_key) };
         c_int::from(es.read_pem_with_key(input, key.as_ref(), for_retry != 0))
     }
 }
