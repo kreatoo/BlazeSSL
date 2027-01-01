@@ -16,27 +16,28 @@ use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use libc::time_t;
-use openssl_sys::{
-    stack_st_SSL_CIPHER, stack_st_X509, stack_st_void, NID_undef, OPENSSL_malloc,
-    TLSEXT_NAMETYPE_host_name, EVP_PKEY, OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP,
-    SSL_ERROR_SSL, X509, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM,
+use crate::constants::SSL_ERROR_SSL;
+use crate::libcrypto::types::{
+    stack_st_SSL_CIPHER, stack_st_X509, stack_st_void, NID_undef, TLSEXT_NAMETYPE_host_name, BIO,
+    EVP_PKEY, OPENSSL_NPN_NEGOTIATED, OPENSSL_NPN_NO_OVERLAP, X509, X509_STORE, X509_STORE_CTX,
+    X509_VERIFY_PARAM,
 };
+use libc::time_t;
 use rustls::pki_types::CertificateDer;
 
-use crate::bio::{Bio, BIO};
 use crate::constants::{named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid};
 use crate::error::{self, ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
-use crate::evp_pkey::EvpPkey;
-use crate::ex_data::ExData;
 use crate::ffi::{
     clone_arc, cstr_from_ptr, donated_arc, free_box, string_from_cstring, to_arc_mut_ptr,
     to_boxed_mut_ptr, try_clone_arc, try_cstr, try_from, try_mut_slice, try_output,
     try_ref_from_ptr, try_slice, try_str, Castable, OwnershipArc, OwnershipBox, OwnershipRef,
 };
+use crate::libcrypto::bio::Bio;
+use crate::libcrypto::evp_pkey::EvpPkey;
+use crate::libcrypto::ex_data::ExData;
+use crate::libcrypto::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::verifier::{ssl_ex_data_index, ChainCallback};
-use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::{conf, quic, ContextRef, HandshakeState};
 
 /// Makes an entry function definition.
@@ -1822,14 +1823,7 @@ pub type SSL_CTX_npn_advertised_cb_func = Option<
     ) -> c_int,
 >;
 
-pub type pem_password_cb = Option<
-    unsafe extern "C" fn(
-        buf: *mut c_char,
-        size: c_int,
-        rwflag: c_int,
-        userdata: *mut c_void,
-    ) -> c_int,
->;
+pub use crate::libcrypto::types::pem_password_cb;
 
 // no SRP
 

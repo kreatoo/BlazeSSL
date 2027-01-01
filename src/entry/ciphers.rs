@@ -2,9 +2,9 @@
 
 use super::*;
 
-use openssl_sys::{OPENSSL_sk_num, OPENSSL_sk_value, OPENSSL_STACK};
-
 use crate::cipher_list::{self, CipherConfig, CipherStack, ParseError};
+use crate::libcrypto::types;
+use crate::libcrypto::{self, evp_pkey, stack};
 use crate::{Ssl, SslContext};
 
 fn suiteb_cipher_string(s: &[u8]) -> bool {
@@ -187,12 +187,11 @@ entry! {
         if stack.is_null() {
             return ptr::null();
         }
-        let count = unsafe { OPENSSL_sk_num(stack as *const OPENSSL_STACK) };
+        let count = unsafe { stack::len(stack) };
         if count <= n {
             return ptr::null();
         }
-        let cipher =
-            unsafe { OPENSSL_sk_value(stack as *const OPENSSL_STACK, n) } as *const SSL_CIPHER;
+        let cipher = unsafe { stack::get(stack, n) } as *const SSL_CIPHER;
         if cipher.is_null() {
             return ptr::null();
         }
@@ -308,15 +307,14 @@ entry! {
         if clnt_raw.is_null() || srvr.is_empty() {
             return buf;
         }
-        let num = unsafe { OPENSSL_sk_num(clnt_raw as *const OPENSSL_STACK) };
+        let num = unsafe { stack::len(clnt_raw) };
         if num <= 0 {
             return buf;
         }
         let mut p = buf;
         let mut remaining = size as usize;
         for i in 0..num {
-            let cipher = unsafe { OPENSSL_sk_value(clnt_raw as *const OPENSSL_STACK, i) }
-                as *const SSL_CIPHER;
+            let cipher = unsafe { stack::get(clnt_raw, i) } as *const SSL_CIPHER;
             if cipher.is_null() {
                 continue;
             }
@@ -461,9 +459,9 @@ entry! {
             return NID_undef;
         };
         match cipher.protocol_id() {
-            0xc02b | 0xc02f | 0x1301 | 0x00a8 => openssl_sys::NID_aes_128_gcm,
-            0xc02c | 0xc030 | 0x1302 | 0x00a9 => openssl_sys::NID_aes_256_gcm,
-            0xcca8 | 0xcca9 | 0x1303 | 0xccab | 0xccac => openssl_sys::NID_chacha20_poly1305,
+            0xc02b | 0xc02f | 0x1301 | 0x00a8 => types::NID_aes_128_gcm,
+            0xc02c | 0xc030 | 0x1302 | 0x00a9 => types::NID_aes_256_gcm,
+            0xcca8 | 0xcca9 | 0x1303 | 0xccab | 0xccac => types::NID_chacha20_poly1305,
             _ => NID_undef,
         }
     }
@@ -475,7 +473,7 @@ entry! {
             return NID_undef;
         };
         if cipher.is_scsv() {
-            openssl_sys::NID_md5_sha1
+            types::NID_md5_sha1
         } else {
             // All suites rustls implements use AEAD records.
             NID_undef
@@ -484,21 +482,19 @@ entry! {
 }
 
 entry! {
-    pub fn _SSL_CIPHER_get_handshake_digest(
-        cipher: *const SSL_CIPHER,
-    ) -> *const openssl_sys::EVP_MD {
+    pub fn _SSL_CIPHER_get_handshake_digest(cipher: *const SSL_CIPHER) -> *const types::EVP_MD {
         let Some(cipher) = try_from(cipher) else {
             return ptr::null();
         };
         let nid = match cipher.protocol_id() {
-            0xc02c | 0xc030 | 0x1302 | 0x00a9 => openssl_sys::NID_sha384,
+            0xc02c | 0xc030 | 0x1302 | 0x00a9 => types::NID_sha384,
             0xc02b | 0xc02f | 0xcca8 | 0xcca9 | 0x1301 | 0x1303 | 0x00a8 | 0xccab | 0xccac => {
-                openssl_sys::NID_sha256
+                types::NID_sha256
             }
-            0x00ff | 0x5600 => openssl_sys::NID_md5,
+            0x00ff | 0x5600 => types::NID_md5,
             _ => return ptr::null(),
         };
-        unsafe { openssl_sys::EVP_get_digestbynid(nid) }
+        evp_pkey::digest_by_nid(nid)
     }
 }
 
@@ -513,7 +509,7 @@ entry! {
         let mut buf = buf;
         if buf.is_null() {
             // OpenSSL always allocates 128 bytes here.
-            let allocd = unsafe { OPENSSL_malloc(128) as *mut c_char };
+            let allocd = libcrypto::mem::alloc(128).cast::<c_char>();
             if allocd.is_null() {
                 return allocd;
             }

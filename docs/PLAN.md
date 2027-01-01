@@ -165,10 +165,9 @@ itself is not certified, also with this build. The build only uses validated mod
    build. Otherwise the library does not load on the older releases of each line.
 6. **Take export lists from OpenSSL's own `util/libssl.num`.** Never use a hand-written list.
 7. **Every outside component sits behind one module with a written contract.** Outside components are the crypto
-   engine, rustls and libcrypto. The crypto engine has this now: `src/engine.rs` and `src/engine/`, with the contract
-   in its header, and `admin/check-engine-names.py` in CI. rustls connections are partly behind a module: the 0.24
-   branch has `src/tls.rs`, and the 0.23 code is spread through `src/`. libcrypto calls are spread over many files.
-   They are to be gathered in one module after the second group of work.
+   engine, rustls and libcrypto. Two have this now, with the contract in the header of the module and a check in CI:
+   the crypto engine in `src/engine.rs` and `src/engine/`, and libcrypto in `src/libcrypto.rs` and `src/libcrypto/`.
+   rustls gets its module with the change to 0.24: the code for 0.23 is spread through `src/`.
 8. **Nothing outside `src/engine/` names a backend, or assumes a suite, a group or a capability.** Ask the engine.
    A capability that an engine lacks is refused as OpenSSL refuses a missing thing, with an error on the queue.
 

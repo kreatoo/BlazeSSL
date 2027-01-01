@@ -3,7 +3,7 @@
 //! verified. Our verifier applies it to every peer signature, whether the key is in a certificate or
 //! is a raw public key. The schemes are named by their TLS code points.
 
-use crate::evp_pkey::EvpPkey;
+use crate::libcrypto::evp_pkey::EvpPkey;
 
 /// The kinds of public key that can sign a handshake, as OpenSSL tells them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,34 +102,10 @@ mod tests {
     use super::*;
     use crate::sign::evp_scheme;
     use rustls::SignatureScheme;
-    use std::ffi::c_int;
 
-    use openssl_sys::{
-        EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id, EVP_PKEY_CTX_set_ec_paramgen_curve_nid,
-        EVP_PKEY_CTX_set_rsa_keygen_bits, EVP_PKEY_keygen, EVP_PKEY_keygen_init,
-    };
-    use std::ptr;
-
-    extern "C" {
-        fn ERR_peek_error() -> std::ffi::c_ulong;
-        fn ERR_clear_error();
-    }
-
-    /// A key of the given type, made by OpenSSL. `bits` is the RSA size, or the NID of the curve.
-    unsafe fn keygen(id: c_int, bits: c_int) -> *mut openssl_sys::EVP_PKEY {
-        let ctx = EVP_PKEY_CTX_new_id(id, ptr::null_mut());
-        assert!(!ctx.is_null());
-        assert_eq!(EVP_PKEY_keygen_init(ctx), 1);
-        if id == openssl_sys::EVP_PKEY_RSA {
-            assert_eq!(EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits), 1);
-        } else {
-            assert_eq!(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, bits), 1);
-        }
-        let mut key = ptr::null_mut();
-        assert_eq!(EVP_PKEY_keygen(ctx, &mut key), 1);
-        EVP_PKEY_CTX_free(ctx);
-        key
-    }
+    use crate::libcrypto::err;
+    use crate::libcrypto::evp_pkey::{self, KeyParams};
+    use crate::libcrypto::types;
 
     const RSA_PKCS1_SHA256: u16 = 0x0401;
     const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
@@ -139,7 +115,7 @@ mod tests {
     const ECDSA_SHA1: u16 = 0x0203;
 
     /// A key from OpenSSL, owned by the returned value.
-    fn generated(pointer: *mut openssl_sys::EVP_PKEY) -> EvpPkey {
+    fn generated(pointer: *mut types::EVP_PKEY) -> EvpPkey {
         assert!(!pointer.is_null(), "key generation");
         EvpPkey::from_donated(pointer)
     }
@@ -242,11 +218,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
     fn real_keys_and_signatures() {
-        // SAFETY: the context and the key come from OpenSSL here, and each is checked as it is made.
-        let rsa = generated(unsafe { keygen(openssl_sys::EVP_PKEY_RSA, 2048) });
-        let ec = generated(unsafe {
-            keygen(openssl_sys::EVP_PKEY_EC, openssl_sys::NID_X9_62_prime256v1)
-        });
+        let rsa = generated(evp_pkey::generate(
+            types::EVP_PKEY_RSA,
+            KeyParams::RsaBits(2048),
+        ));
+        let ec = generated(evp_pkey::generate(
+            types::EVP_PKEY_EC,
+            KeyParams::Curve(types::NID_X9_62_prime256v1),
+        ));
         let rsa_spki = rsa.subject_public_key_info();
         let pss = EvpPkey::from_public_key_info(&rsa_pss_spki(&rsa_spki))
             .expect("an RSA-PSS key from the RSA key's bits");
@@ -334,8 +313,7 @@ mod tests {
         ));
         assert!(is_sha1(ECDSA_SHA1));
         assert!(!is_sha1(RSA_PKCS1_SHA256));
-        // SAFETY: no pointers.
-        unsafe { ERR_clear_error() };
-        assert_eq!(unsafe { ERR_peek_error() }, 0);
+        err::clear();
+        assert_eq!(err::oldest(), 0);
     }
 }

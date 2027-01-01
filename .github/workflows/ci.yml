@@ -66,6 +66,9 @@ jobs:
       - name: Check that only src/engine names a crypto backend
         run: python3 admin/check-engine-names.py
 
+      - name: Check that only src/libcrypto reaches libcrypto
+        run: python3 admin/check-libcrypto-calls.py
+
   c-format:
     name: C format
     runs-on: ubuntu-24.04

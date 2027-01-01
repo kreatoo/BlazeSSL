@@ -10,10 +10,8 @@
 use core::ffi::c_void;
 use core::mem;
 
-use openssl_sys::{
-    stack_st_SSL_CIPHER, OPENSSL_sk_free, OPENSSL_sk_new_null, OPENSSL_sk_push, OPENSSL_STACK,
-};
-
+use crate::libcrypto::stack;
+use crate::libcrypto::types::stack_st_SSL_CIPHER;
 use crate::SslCipher;
 
 pub(crate) const DEFAULT_CIPHER_LIST: &str = "ALL:!COMPLEMENTOFDEFAULT:!eNULL";
@@ -315,9 +313,7 @@ pub(crate) struct CipherStack {
 
 impl CipherStack {
     pub(crate) fn new() -> Self {
-        Self {
-            raw: unsafe { OPENSSL_sk_new_null() as *mut stack_st_SSL_CIPHER },
-        }
+        Self { raw: stack::new() }
     }
 
     pub(crate) fn from_ciphers(ciphers: &[&'static SslCipher]) -> Self {
@@ -331,10 +327,7 @@ impl CipherStack {
     pub(crate) fn push(&mut self, cipher: &'static SslCipher) {
         if !self.raw.is_null() {
             unsafe {
-                OPENSSL_sk_push(
-                    self.raw as *mut OPENSSL_STACK,
-                    cipher as *const SslCipher as *const c_void,
-                );
+                let _ = stack::push(self.raw, cipher as *const SslCipher as *const c_void);
             }
         }
     }
@@ -353,14 +346,14 @@ impl CipherStack {
 impl Drop for CipherStack {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { OPENSSL_sk_free(self.raw as *mut OPENSSL_STACK) };
+            unsafe { stack::free(self.raw) };
         }
     }
 }
 
 pub(crate) fn free_raw_stack(raw: *mut stack_st_SSL_CIPHER) {
     if !raw.is_null() {
-        unsafe { OPENSSL_sk_free(raw as *mut OPENSSL_STACK) };
+        unsafe { stack::free(raw) };
     }
 }
 

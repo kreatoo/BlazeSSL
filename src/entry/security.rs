@@ -19,20 +19,9 @@ use rustls::{NamedGroup, SignatureScheme};
 
 use super::*;
 use crate::constants::named_group_to_nid;
+use crate::libcrypto::{self, x509::SignatureInfo};
 use crate::not_thread_safe::NotThreadSafe;
 use crate::{ConnState, Ssl, SslCipher};
-use openssl_sys::{OpenSSL_version_num, X509};
-
-extern "C" {
-    fn X509_get_extension_flags(x: *const X509) -> u32;
-    fn X509_get_signature_info(
-        x: *const X509,
-        mdnid: *mut c_int,
-        pknid: *mut c_int,
-        secbits: *mut c_int,
-        flags: *mut u32,
-    ) -> c_int;
-}
 
 /// `EXFLAG_SS`: the certificate is self-signed.
 const EXFLAG_SS: u32 = 0x10;
@@ -710,8 +699,7 @@ unsafe impl Sync for CheckedCert {}
 impl CheckedCert {
     pub(crate) fn new(x509: OwnedX509) -> Self {
         let bits = match x509.public_key() {
-            // SAFETY: the key is ours.
-            Some(key) => unsafe { openssl_sys::EVP_PKEY_get_security_bits(key.borrow_ref()) },
+            Some(key) => key.security_bits(),
             None => -1,
         };
         Self { x509, bits }
@@ -739,8 +727,7 @@ fn refusal_of(hook: Hook, targets: Targets, cert: &CheckedCert, is_ee: bool) -> 
     if !call(hook, targets, query) {
         return Some(reason);
     }
-    // SAFETY: no arguments.
-    if unsafe { OpenSSL_version_num() } < 0x3050_0000 {
+    if libcrypto::version() < 0x3050_0000 {
         return check_digest(hook.0, hook.1, targets, x509);
     }
     None
@@ -853,22 +840,19 @@ fn check_digest(
     targets: (*const SSL, *const SSL_CTX),
     cert: *mut c_void,
 ) -> Option<c_int> {
-    let x509 = cert.cast::<X509>();
     // SAFETY: `cert` is the certificate that the caller holds.
-    if unsafe { X509_get_extension_flags(x509) } & EXFLAG_SS != 0 {
+    let info = unsafe { SignatureInfo::of(cert.cast()) };
+    if info.self_signed {
         return None;
     }
-    let (mut mdnid, mut pknid, mut secbits, mut flags) = (0, 0, 0, 0u32);
-    let found =
-        unsafe { X509_get_signature_info(x509, &mut mdnid, &mut pknid, &mut secbits, &mut flags) };
-    if found != 1 {
-        secbits = -1;
-    }
     // A digest that is not defined leaves the signature's own NID.
-    let nid = if mdnid == 0 { pknid } else { mdnid };
+    let nid = match info.digest_nid {
+        0 => info.key_nid,
+        digest => digest,
+    };
     let query = Query {
         op: CA_MD,
-        bits: secbits,
+        bits: info.security_bits,
         nid,
         other: cert,
     };

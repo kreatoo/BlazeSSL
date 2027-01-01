@@ -7,6 +7,7 @@ use super::*;
 use crate::cache::TimeBase;
 use crate::client_session;
 use crate::ffi::clone_arc;
+use crate::libcrypto;
 use crate::session;
 
 // What the getters below return if they panic.
@@ -647,7 +648,7 @@ entry! {
             // With NULL, allocate the buffer and leave `*pp` at its start.
             let allocated = to.is_null();
             if allocated {
-                to = unsafe { OPENSSL_malloc(encoded.len()) }.cast();
+                to = libcrypto::mem::alloc(encoded.len()).cast();
                 if to.is_null() {
                     return 0;
                 }

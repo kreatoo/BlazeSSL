@@ -4,17 +4,19 @@
 //! `EVP_DigestVerify` functions. The functions at the end of this module, such as [`rsa_pss_sha256`], give
 //! the signature scheme for a rustls scheme.
 
-use core::ffi::{c_char, c_int, c_long, CStr};
+use crate::libcrypto::sys::{
+    d2i_PUBKEY, i2d_PUBKEY, EC_GROUP_get_curve_name, EC_KEY_get0_group, ERR_pop_to_mark,
+    ERR_set_mark, EVP_DigestSign, EVP_DigestSignInit, EVP_DigestVerify, EVP_DigestVerifyInit,
+    EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_set_rsa_padding,
+    EVP_PKEY_CTX_set_rsa_pss_saltlen, EVP_PKEY_CTX_set_signature_md, EVP_PKEY_copy_parameters,
+    EVP_PKEY_eq, EVP_PKEY_free, EVP_PKEY_get_group_name, EVP_PKEY_get_security_bits, EVP_PKEY_is_a,
+    EVP_PKEY_missing_parameters, EVP_PKEY_up_ref, EVP_get_digestbynid, EVP_sha256, EVP_sha384,
+    EVP_sha512, OPENSSL_free, EC_KEY, EVP_MD, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX,
+    RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
+};
+use core::ffi::{c_int, c_long, CStr};
 use core::{fmt, ptr};
 use std::slice;
-
-use openssl_sys::{
-    d2i_PUBKEY, i2d_PUBKEY, EVP_DigestSign, EVP_DigestSignInit, EVP_DigestVerify,
-    EVP_DigestVerifyInit, EVP_MD_CTX_free, EVP_MD_CTX_new, EVP_PKEY_CTX_set_rsa_padding,
-    EVP_PKEY_CTX_set_rsa_pss_saltlen, EVP_PKEY_CTX_set_signature_md, EVP_PKEY_free,
-    EVP_PKEY_up_ref, EVP_sha256, EVP_sha384, EVP_sha512, OPENSSL_free, EVP_MD, EVP_MD_CTX,
-    EVP_PKEY, EVP_PKEY_CTX, RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
-};
 
 /// Safe, owning wrapper around an OpenSSL EVP_PKEY.
 #[derive(Debug)]
@@ -157,6 +159,30 @@ impl EvpPkey {
         self.pkey as *mut EVP_PKEY
     }
 
+    /// Whether the two keys have the same public part, and the same type and parameters.
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        // SAFETY: both keys are ours.
+        unsafe { EVP_PKEY_eq(self.pkey, other.pkey) == 1 }
+    }
+
+    /// Whether the key has no parameters, such as the group of an EC key.
+    pub fn lacks_parameters(&self) -> bool {
+        // SAFETY: the key is ours.
+        unsafe { EVP_PKEY_missing_parameters(self.pkey) != 0 }
+    }
+
+    /// Takes the parameters of `other`. A negative result of libcrypto is not a failure, as in OpenSSL.
+    pub fn copy_parameters_from(&self, other: &Self) -> bool {
+        // SAFETY: both keys are ours.
+        unsafe { EVP_PKEY_copy_parameters(self.borrow_ref(), other.pkey) != 0 }
+    }
+
+    /// The strength of the key in bits, or a value below 1 if libcrypto does not know it.
+    pub fn security_bits(&self) -> c_int {
+        // SAFETY: the key is ours.
+        unsafe { EVP_PKEY_get_security_bits(self.pkey) }
+    }
+
     fn is_rsa_type(&self) -> bool {
         self.is_a(c"RSA") || self.is_a(c"RSA-PSS")
     }
@@ -200,6 +226,33 @@ unsafe impl Send for EvpPkey {}
 pub trait EvpScheme: fmt::Debug {
     fn digest(&self) -> *mut EVP_MD;
     fn configure_ctx(&self, ctx: &mut SignCtx) -> Option<()>;
+}
+
+/// The digest SHA-256, which is static.
+pub fn sha256() -> *const EVP_MD {
+    // SAFETY: no arguments.
+    unsafe { EVP_sha256() }
+}
+
+/// The digest SHA-384, which is static.
+pub fn sha384() -> *const EVP_MD {
+    // SAFETY: no arguments.
+    unsafe { EVP_sha384() }
+}
+
+/// The digest with this number, which is static. Null if there is none.
+pub fn digest_by_nid(nid: c_int) -> *const EVP_MD {
+    // SAFETY: any number is valid.
+    unsafe { EVP_get_digestbynid(nid) }
+}
+
+/// The number of the curve of an `EC_KEY`, or `None` if the key has no group.
+///
+/// # Safety
+/// `key` is a valid `EC_KEY`.
+pub unsafe fn curve_of_ec_key(key: *const EC_KEY) -> Option<c_int> {
+    let group = EC_KEY_get0_group(key);
+    (!group.is_null()).then(|| EC_GROUP_get_curve_name(group))
 }
 
 pub fn rsa_pkcs1_sha256() -> Box<dyn EvpScheme + Send + Sync> {
@@ -416,25 +469,12 @@ impl Drop for SignCtx {
     }
 }
 
-extern "C" {
-    fn ERR_set_mark() -> c_int;
-    fn ERR_pop_to_mark() -> c_int;
-    fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> c_int;
-    pub fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
-    fn EVP_PKEY_get_group_name(
-        pkey: *const EVP_PKEY,
-        name: *mut c_char,
-        size: usize,
-        len: *mut usize,
-    ) -> c_int;
-}
-
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use std::io::Cursor;
 
-    use openssl_sys::d2i_AutoPrivateKey;
+    use crate::libcrypto::sys::d2i_AutoPrivateKey;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -453,9 +493,10 @@ mod tests {
 
     #[test]
     fn supports_rsaencryption_keys() {
-        let der =
-            PrivateKeyDer::from_pem_reader(&mut &include_bytes!("../test-ca/rsa/server.key")[..])
-                .unwrap();
+        let der = PrivateKeyDer::from_pem_reader(
+            &mut &include_bytes!("../../test-ca/rsa/server.key")[..],
+        )
+        .unwrap();
         let key = new_from_der_bytes(der).unwrap();
         println!("{key:?}");
         assert_eq!(key.algorithm(), rustls::SignatureAlgorithm::RSA);
@@ -525,6 +566,47 @@ mod tests {
     }
 }
 
+/// How [`generate`] sets up a key before it is made.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub enum KeyParams {
+    /// libcrypto's defaults.
+    Default,
+    /// The size of an RSA key, in bits.
+    RsaBits(c_int),
+    /// The NID of an elliptic curve.
+    Curve(c_int),
+}
+
+/// A key of type `id` (an `EVP_PKEY_*` number), made by libcrypto. The caller owns one reference to it.
+/// It panics if libcrypto fails.
+#[cfg(test)]
+pub fn generate(id: c_int, params: KeyParams) -> *mut EVP_PKEY {
+    use crate::libcrypto::sys::{
+        EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id, EVP_PKEY_CTX_set_ec_paramgen_curve_nid,
+        EVP_PKEY_CTX_set_rsa_keygen_bits, EVP_PKEY_keygen, EVP_PKEY_keygen_init,
+    };
+    // SAFETY: each pointer is checked before it is used, and the context is freed before return.
+    unsafe {
+        let ctx = EVP_PKEY_CTX_new_id(id, ptr::null_mut());
+        assert!(!ctx.is_null());
+        assert_eq!(EVP_PKEY_keygen_init(ctx), 1);
+        match params {
+            KeyParams::Default => {}
+            KeyParams::RsaBits(bits) => {
+                assert_eq!(EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits), 1);
+            }
+            KeyParams::Curve(nid) => {
+                assert_eq!(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, nid), 1);
+            }
+        }
+        let mut key = ptr::null_mut();
+        assert_eq!(EVP_PKEY_keygen(ctx, &mut key), 1);
+        EVP_PKEY_CTX_free(ctx);
+        key
+    }
+}
+
 #[cfg(test)]
 mod raw_key_tests {
     use super::*;
@@ -541,10 +623,7 @@ mod raw_key_tests {
             .collect()
     }
 
-    extern "C" {
-        fn ERR_peek_error() -> std::ffi::c_ulong;
-    }
-
+    use crate::libcrypto::sys::{ERR_clear_error, ERR_peek_error};
     fn queued() -> bool {
         // SAFETY: no arguments.
         unsafe { ERR_peek_error() != 0 }
@@ -554,7 +633,7 @@ mod raw_key_tests {
     #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
     fn a_whole_key_is_read() {
         // SAFETY: no arguments; clears what the other tests may have left.
-        unsafe { openssl_sys::ERR_clear_error() };
+        unsafe { ERR_clear_error() };
         assert!(EvpPkey::from_public_key_info(&bytes(SPKI)).is_some());
         assert!(!queued());
     }
@@ -563,7 +642,7 @@ mod raw_key_tests {
     #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
     fn trailing_bytes_are_refused_without_errors() {
         // SAFETY: no arguments.
-        unsafe { openssl_sys::ERR_clear_error() };
+        unsafe { ERR_clear_error() };
         let mut info = bytes(SPKI);
         info.push(0);
         assert!(EvpPkey::from_public_key_info(&info).is_none());
@@ -574,7 +653,7 @@ mod raw_key_tests {
     #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
     fn a_key_without_parameters_is_refused() {
         // SAFETY: no arguments.
-        unsafe { openssl_sys::ERR_clear_error() };
+        unsafe { ERR_clear_error() };
         assert!(EvpPkey::from_public_key_info(&bytes(SPKI_NO_PARAMS)).is_none());
         assert!(!queued());
     }
@@ -583,7 +662,7 @@ mod raw_key_tests {
     #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
     fn garbage_is_refused_without_errors() {
         // SAFETY: no arguments.
-        unsafe { openssl_sys::ERR_clear_error() };
+        unsafe { ERR_clear_error() };
         assert!(EvpPkey::from_public_key_info(&[0x30, 0x03, 0x01, 0x02, 0x03]).is_none());
         assert!(EvpPkey::from_public_key_info(&[]).is_none());
         assert!(!queued());

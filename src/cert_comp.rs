@@ -18,6 +18,7 @@ use rustls::compress::{
 };
 use rustls::{CertificateCompressionAlgorithm, ClientConfig, ServerConfig};
 
+use crate::libcrypto;
 use crate::sign::{ChainInputs, KeySetItem};
 
 /// The algorithm numbers of RFC 8879, which OpenSSL calls `TLSEXT_comp_cert_zlib` and so on.
@@ -32,8 +33,7 @@ pub const DEFAULT_PREFS: [u16; 3] = [BROTLI, ZLIB, ZSTD];
 /// The preferences of a new context. OpenSSL before 3.2 has no certificate compression, so it has
 /// none by default. From 3.2 on, it is the default list above.
 pub fn default_prefs() -> Vec<u16> {
-    // safety: `OpenSSL_version_num` has no arguments and reads a constant.
-    if unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3020_0000 {
+    if libcrypto::version() >= 0x3020_0000 {
         DEFAULT_PREFS.to_vec()
     } else {
         Vec::new()

@@ -10,7 +10,7 @@ use core::ffi::{c_int, c_uchar, c_void};
 use core::{ptr, slice};
 use std::sync::Arc;
 
-use openssl_sys::{SSL_TLSEXT_ERR_ALERT_WARNING, SSL_TLSEXT_ERR_NOACK, SSL_TLSEXT_ERR_OK};
+use crate::constants::{SSL_TLSEXT_ERR_ALERT_WARNING, SSL_TLSEXT_ERR_NOACK, SSL_TLSEXT_ERR_OK};
 use rustls::AlertDescription;
 
 use crate::connection::Want;

@@ -6,11 +6,16 @@
 //! This module declares the `BIO` types. `openssl_sys` does not declare the internal type of `BIO_METHOD`.
 //! [`Bio`] releases the references it owns on drop.
 
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_int, c_void};
 use core::{mem, ptr};
 use std::io;
 
 use crate::error;
+use crate::libcrypto::sys::{
+    BIO_clear_flags, BIO_ctrl, BIO_find_type, BIO_free_all, BIO_get_retry_reason, BIO_method_type,
+    BIO_new, BIO_new_fd, BIO_read_ex, BIO_s_null, BIO_s_socket, BIO_set_flags, BIO_test_flags,
+    BIO_up_ref, BIO_write_ex, BIO,
+};
 
 // nb. cannot use any BIO types from openssl_sys: it doesn't
 // have the internal type for BIO_METHOD, and once we provide
@@ -457,73 +462,6 @@ impl Drop for Bio {
     }
 }
 
-// This is a public interface between libcrypto and libssl, but is
-// defined in `internal/bio.h`.  Hmm.
-#[allow(non_camel_case_types)]
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct bio_method_st {
-    pub type_: c_int,
-    pub name: *const c_char,
-    pub bwrite: Option<
-        unsafe extern "C" fn(
-            arg1: *mut BIO,
-            arg2: *const c_char,
-            arg3: usize,
-            arg4: *mut usize,
-        ) -> c_int,
-    >,
-    pub bwrite_old:
-        Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: *const c_char, arg3: c_int) -> c_int>,
-    pub bread: Option<
-        unsafe extern "C" fn(
-            arg1: *mut BIO,
-            arg2: *mut c_char,
-            arg3: usize,
-            arg4: *mut usize,
-        ) -> c_int,
-    >,
-    pub bread_old:
-        Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: *mut c_char, arg3: c_int) -> c_int>,
-    pub bputs: Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: *const c_char) -> c_int>,
-    pub bgets:
-        Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: *mut c_char, arg3: c_int) -> c_int>,
-    pub ctrl: Option<
-        unsafe extern "C" fn(
-            arg1: *mut BIO,
-            arg2: c_int,
-            arg3: c_long,
-            arg4: *mut c_void,
-        ) -> c_long,
-    >,
-    pub create: Option<unsafe extern "C" fn(arg1: *mut BIO) -> c_int>,
-    pub destroy: Option<unsafe extern "C" fn(arg1: *mut BIO) -> c_int>,
-    pub callback_ctrl:
-        Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: c_int, arg3: BIO_info_cb) -> c_long>,
-    // These are new in 3.2, and not read before that.
-    pub bsendmmsg: Option<unsafe extern "C" fn()>,
-    pub brecvmmsg: Option<unsafe extern "C" fn()>,
-}
-
-unsafe impl Send for bio_method_st {}
-unsafe impl Sync for bio_method_st {}
-
-#[allow(non_camel_case_types)]
-pub type BIO_info_cb =
-    Option<unsafe extern "C" fn(arg1: *mut BIO, arg2: c_int, arg3: c_int) -> c_int>;
-
-#[repr(C)]
-pub struct OpaqueBio {
-    _private: [u8; 0],
-}
-
-#[allow(non_camel_case_types)]
-#[allow(clippy::upper_case_acronyms)]
-pub type BIO = OpaqueBio;
-#[allow(non_camel_case_types)]
-#[allow(clippy::upper_case_acronyms)]
-pub type BIO_METHOD = bio_method_st;
-
 /// `BIO_TYPE_SOCKET`
 const TYPE_SOCKET: c_int = 5 | 0x0400 | 0x0100;
 
@@ -635,30 +573,11 @@ fn errno() -> c_int {
 
 fn set_errno(value: c_int) {
     // SAFETY: this is always a valid pointer, to a variable of this thread.
-    unsafe { *__errno_location() = value };
+    unsafe { *libc::__errno_location() = value };
 }
 
 pub fn clear_errno() {
     set_errno(0);
-}
-
-extern "C" {
-    fn BIO_new(meth: *const BIO_METHOD) -> *mut BIO;
-    fn BIO_free_all(b: *mut BIO);
-    fn BIO_new_fd(fd: c_int, close_flag: c_int) -> *mut BIO;
-    fn BIO_read_ex(b: *mut BIO, data: *mut c_void, dlen: usize, readbytes: *mut usize) -> c_int;
-    fn BIO_write_ex(b: *mut BIO, data: *const c_void, dlen: usize, written: *mut usize) -> c_int;
-    fn BIO_up_ref(b: *mut BIO) -> c_int;
-    fn BIO_test_flags(b: *const BIO, flags: c_int) -> c_int;
-    fn BIO_ctrl(b: *mut BIO, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
-    fn BIO_get_retry_reason(b: *mut BIO) -> c_int;
-    fn BIO_set_flags(b: *mut BIO, flags: c_int);
-    fn BIO_clear_flags(b: *mut BIO, flags: c_int);
-    fn __errno_location() -> *mut c_int;
-    fn BIO_s_null() -> *const BIO_METHOD;
-    fn BIO_s_socket() -> *const BIO_METHOD;
-    fn BIO_find_type(b: *mut BIO, typ: c_int) -> *mut BIO;
-    fn BIO_method_type(b: *const BIO) -> c_int;
 }
 
 #[cfg(test)]

@@ -8,9 +8,10 @@ use core::ffi::{c_int, c_long, c_ulong};
 use core::ptr;
 use std::ffi::{CStr, CString};
 
+use crate::libcrypto::err;
+use crate::libcrypto::types::{ERR_RFLAGS_OFFSET, ERR_RFLAG_FATAL};
 #[cfg(not(miri))]
-use openssl_sys::OpenSSL_version_num;
-use openssl_sys::{ERR_new, ERR_set_error, ERR_RFLAGS_OFFSET, ERR_RFLAG_FATAL};
+use crate::libcrypto::{self, err::ReasonText};
 use rustls::pki_types::pem;
 use rustls::{AlertDescription, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 
@@ -130,18 +131,6 @@ pub const INTERNAL_ERROR: c_int = (ERR_RFLAG_FATAL as c_int) | ERR_RFLAG_COMMON 
 
 pub(crate) const ERR_RFLAG_COMMON: i32 = 0x2i32 << ERR_RFLAGS_OFFSET;
 
-/// `ERR_STRING_DATA`
-#[cfg(not(miri))]
-#[repr(C)]
-struct ReasonText {
-    code: c_ulong,
-    text: *const core::ffi::c_char,
-}
-
-// SAFETY: these are constants.
-#[cfg(not(miri))]
-unsafe impl Sync for ReasonText {}
-
 /// Give libcrypto the text of our reason codes, which it has for its own libraries only.
 #[cfg(not(miri))]
 pub fn load_strings() {
@@ -157,11 +146,7 @@ pub fn load_strings() {
     };
     static REASONS: &[ReasonText] = include!(concat!(env!("OUT_DIR"), "/reasons.rs"));
 
-    extern "C" {
-        fn ERR_load_strings_const(strings: *const ReasonText) -> c_int;
-    }
-    // SAFETY: the table ends with a zero, and is never unloaded, see `build.rs`.
-    unsafe { ERR_load_strings_const(REASONS.as_ptr()) };
+    err::load_strings(REASONS);
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -364,7 +349,7 @@ impl Error {
 
         // OpenSSL 3.2 has these
         #[cfg(not(miri))]
-        if unsafe { OpenSSL_version_num() } >= 0x3020_0000 {
+        if libcrypto::version() >= 0x3020_0000 {
             for reason in self.followed_by() {
                 add_to_queue(Lib::Ssl, *reason, None);
             }
@@ -384,20 +369,7 @@ impl Error {
 }
 
 fn add_to_queue(lib: Lib, reason: c_int, text: Option<&CStr>) {
-    let format = text.map_or(ptr::null(), |_| c"%s".as_ptr());
-    let text = text.map_or(ptr::null(), CStr::as_ptr);
-    unsafe {
-        ERR_new();
-        // nb. miri cannot do variadic functions, so we define a miri-only equivalent
-        #[cfg(not(miri))]
-        ERR_set_error(lib as c_int, reason, format, text);
-        #[cfg(miri)]
-        crate::miri::ERR_set_error(
-            lib as c_int,
-            reason,
-            if format.is_null() { c"".as_ptr() } else { text },
-        );
-    }
+    err::push(lib as c_int, reason, text);
 }
 
 /// Find the reason code that OpenSSL would give, or the nearest one.

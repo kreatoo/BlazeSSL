@@ -9,7 +9,6 @@
 use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use core::ptr;
 
-use openssl_sys::X509;
 use rustls::pki_types::CertificateDer;
 use rustls::server::ServerSctSource;
 use rustls::AlertDescription;
@@ -17,7 +16,8 @@ use rustls::AlertDescription;
 use crate::callbacks::{Refusal, SslCallbackContext};
 use crate::entry::SSL;
 use crate::error::{self, Error};
-use crate::x509::OwnedX509;
+use crate::libcrypto::types::X509;
+use crate::libcrypto::x509::OwnedX509;
 use crate::SslContext;
 
 /// The extension type of signed certificate timestamps.

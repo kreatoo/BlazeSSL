@@ -13,6 +13,7 @@ use rustls::ProtocolVersion;
 use super::*;
 use crate::constants::sig_scheme_to_type_nid;
 use crate::ctrl_support::default_sigalgs;
+use crate::libcrypto;
 use crate::{ConnMode, Ssl, SSL_OP_CIPHER_SERVER_PREFERENCE};
 
 /// One entry of OpenSSL's table, which is its `SIGALG_LOOKUP`.
@@ -569,7 +570,7 @@ entry! {
         }
         text.push(0);
         // The caller frees it with OPENSSL_free, so it comes from the same allocator.
-        let out = unsafe { OPENSSL_malloc(text.len()) }.cast::<u8>();
+        let out = libcrypto::mem::alloc(text.len()).cast::<u8>();
         if out.is_null() {
             return ptr::null_mut();
         }

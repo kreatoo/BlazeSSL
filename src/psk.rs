@@ -14,7 +14,6 @@ use core::{fmt, ptr, slice};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use openssl_sys::{EVP_sha256, EVP_sha384, EVP_MD};
 use rustls::crypto::hash::HashAlgorithm;
 use rustls::psk::{ExternalPsk, FindsExternalPsk, OffersExternalPsk, PskAborted, Tls12Psk};
 use rustls::ProtocolVersion;
@@ -26,6 +25,8 @@ use crate::entry::{
 };
 use crate::error::{self, Error};
 use crate::ffi::clone_arc;
+use crate::libcrypto::evp_pkey;
+use crate::libcrypto::types::EVP_MD;
 use crate::session::{self, TLS1_3};
 use crate::{Ssl, SslCipher};
 
@@ -111,15 +112,10 @@ pub(crate) fn hash_of(cipher: &SslCipher) -> Option<HashAlgorithm> {
 
 /// The digest that OpenSSL passes to the use-session callback: NULL for the first ClientHello.
 fn digest(hash: HashAlgorithm) -> *const EVP_MD {
-    // SAFETY: these return static digests.
-    unsafe {
-        if hash == HashAlgorithm::SHA384 {
-            EVP_sha384()
-        } else if hash == HashAlgorithm::SHA256 {
-            EVP_sha256()
-        } else {
-            ptr::null()
-        }
+    match hash {
+        HashAlgorithm::SHA384 => evp_pkey::sha384(),
+        HashAlgorithm::SHA256 => evp_pkey::sha256(),
+        _ => ptr::null(),
     }
 }
 

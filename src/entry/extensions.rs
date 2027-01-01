@@ -2,6 +2,7 @@
 //! OpenSSL's, and depends on the version of libcrypto, which is read at run time.
 
 use super::*;
+use crate::libcrypto;
 
 /// The types that OpenSSL 3.0 handles itself. OpenSSL 3.5 and 3.6 add three more, 4.0 adds two,
 /// and 4.1 leaves out `padding`.
@@ -57,7 +58,7 @@ fn handled_by_openssl(ext: u32, version: u64) -> bool {
 
 entry! {
     pub fn _SSL_extension_supported(ext_type: c_uint) -> c_int {
-        let version = unsafe { openssl_sys::OpenSSL_version_num() };
+        let version = libcrypto::version();
         c_int::from(handled_by_openssl(ext_type, version))
     }
 }

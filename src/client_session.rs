@@ -26,13 +26,12 @@
 //! of a session makes a full handshake.
 
 use core::cell::RefCell;
-use core::ffi::{c_char, c_int, c_long, c_uint};
+use core::ffi::{c_int, c_long};
 use core::ptr;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use openssl_sys::{EVP_PKEY_free, OPENSSL_free, X509_free, X509_VERIFY_PARAM};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{
     ClientSessionStore, ResolvesClientCert, Resumption, Tls12ClientSessionValue, Tls12Resumption,
@@ -50,6 +49,7 @@ use crate::callbacks::{self, SslCallbackContext};
 use crate::entry::{_SSL_use_PrivateKey, _SSL_use_certificate, SSL, SSL_SESSION};
 use crate::error::Error;
 use crate::ffi::clone_arc;
+use crate::libcrypto::{self, evp_pkey::EvpPkey, x509::OwnedX509};
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::session::{self, ClientValue, Names, ValueFields, TLS1_2, TLS1_3};
 use crate::sign::SigningPolicy;
@@ -491,8 +491,8 @@ fn ask_for_certificate(ssl: &NotThreadSafe<Ssl>) -> bool {
             && !key.is_null()
             && _SSL_use_certificate(pointer, cert) == 1
             && _SSL_use_PrivateKey(pointer, key) == 1;
-        X509_free(cert);
-        EVP_PKEY_free(key);
+        drop(OwnedX509::new(cert));
+        drop((!key.is_null()).then(|| EvpPkey::from_donated(key)));
         used
     }
 }
@@ -507,7 +507,6 @@ fn identity() -> (Arc<dyn ServerCertVerifier>, Arc<dyn ResolvesClientCert>) {
 
 /// The names that `ssl` checks certificates for.
 fn expected_names(ssl: &Ssl, sni: Option<String>) -> Names {
-    let param = ssl.verify_param.pointer();
     let mut names = Names {
         sni,
         // libcrypto only shows the first address, see below
@@ -515,40 +514,11 @@ fn expected_names(ssl: &Ssl, sni: Option<String>) -> Names {
         dane: ssl.dane.fingerprint(),
         ..Names::default()
     };
-    unsafe {
-        // Asking for what is not there can raise an error.
-        ERR_set_mark();
-        for index in 0.. {
-            let host = X509_VERIFY_PARAM_get0_host(param, index);
-            if host.is_null() {
-                break;
-            }
-            names
-                .expected
-                .push(CStr::from_ptr(host).to_bytes().to_vec());
-        }
-        let ip = X509_VERIFY_PARAM_get1_ip_asc(param);
-        if !ip.is_null() {
-            names.expected.push(CStr::from_ptr(ip).to_bytes().to_vec());
-            OPENSSL_free(ip.cast());
-        }
-        let email = X509_VERIFY_PARAM_get0_email(param);
-        if !email.is_null() {
-            names.email = Some(CStr::from_ptr(email).to_bytes().to_vec());
-        }
-        names.host_flags = X509_VERIFY_PARAM_get_hostflags(param);
-        ERR_pop_to_mark();
-    }
+    names.expected.extend(ssl.verify_param.hosts());
+    names.expected.extend(ssl.verify_param.ip());
+    names.email = ssl.verify_param.email();
+    names.host_flags = ssl.verify_param.host_flags();
     names
-}
-
-extern "C" {
-    fn ERR_set_mark() -> c_int;
-    fn ERR_pop_to_mark() -> c_int;
-    fn X509_VERIFY_PARAM_get0_host(param: *mut X509_VERIFY_PARAM, index: c_int) -> *mut c_char;
-    fn X509_VERIFY_PARAM_get1_ip_asc(param: *mut X509_VERIFY_PARAM) -> *mut c_char;
-    fn X509_VERIFY_PARAM_get0_email(param: *mut X509_VERIFY_PARAM) -> *mut c_char;
-    fn X509_VERIFY_PARAM_get_hostflags(param: *const X509_VERIFY_PARAM) -> c_uint;
 }
 
 /// What to offer of `session` on a connection, if anything.
@@ -784,7 +754,7 @@ impl Facts {
         extra.set_peer_rpk_once(
             self.peer_rpk
                 .as_deref()
-                .and_then(crate::evp_pkey::EvpPkey::from_public_key_info),
+                .and_then(EvpPkey::from_public_key_info),
         );
         session.set_peer(&self.certificates, peer_is_client);
     }
@@ -908,9 +878,9 @@ impl Ssl {
 }
 
 /// The raw public key that the connection has from its peer, as a key for a session.
-fn peer_rpk_of(ssl: &NotThreadSafe<Ssl>) -> Option<crate::evp_pkey::EvpPkey> {
+fn peer_rpk_of(ssl: &NotThreadSafe<Ssl>) -> Option<EvpPkey> {
     let spki = ssl.get().verify_state.peer_rpk_spki()?;
-    crate::evp_pkey::EvpPkey::from_public_key_info(&spki)
+    EvpPkey::from_public_key_info(&spki)
 }
 
 /// Make sessions of what the connection has received, and tell the application.
@@ -1152,7 +1122,7 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         // As OpenSSL, which gives TLS 1.3 sessions an id but not TLS 1.2 ones with a ticket.
         if news.facts.version == TLS1_3 {
             let mut id = vec![0; 32];
-            if unsafe { openssl_sys::RAND_bytes(id.as_mut_ptr(), 32) } == 1 {
+            if libcrypto::random(&mut id) {
                 session.id = id;
             }
         }

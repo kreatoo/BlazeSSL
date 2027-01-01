@@ -51,7 +51,8 @@
 //! | QUIC handshakes | [`quic`] |
 //! | Calls to application callbacks | [`callbacks`] |
 //! | Byte streams (`BIO`) | [`bio`] |
-//! | The error queue | [`error`] |
+//! | The error queue | [`error`], [`err`](libcrypto::err) |
+//! | Calls to libcrypto | [`libcrypto`] |
 //! | Cipher strings and suites | [`cipher_list`], [`engine`] |
 //! | Settings with `SSL_CONF` | [`conf`] |
 //! | Settings with `SSL_ctrl` and `SSL_OP_` options | [`ctrl_support`] |
@@ -74,7 +75,9 @@ use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use openssl_sys::{EVP_PKEY, SSL_MODE_AUTO_RETRY, X509, X509_STORE};
+use crate::constants::SSL_MODE_AUTO_RETRY;
+use crate::libcrypto::types::{BIO, EVP_PKEY, X509, X509_STORE};
+use crate::libcrypto::{bio, dane, evp_pkey, ex_data, files, x509};
 
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -84,13 +87,12 @@ use rustls::{
     ProtocolVersion, ServerConfig, SignatureScheme, SupportedProtocolVersion,
 };
 
+use libcrypto::x509::{OwnedVerifyParam, OwnedX509NameStack, OwnedX509Stack, OwnedX509Store};
 use not_thread_safe::Shared;
-use x509::{OwnedVerifyParam, OwnedX509NameStack, OwnedX509Stack, OwnedX509Store};
 
 #[cfg(doc)]
 pub mod manual;
 
-mod bio;
 mod cache;
 mod callbacks;
 mod cert_comp;
@@ -101,7 +103,6 @@ mod ct;
 mod custom_ext;
 #[macro_use]
 mod constants;
-mod dane;
 mod early_data;
 #[cfg(ossl_abi = "4")]
 mod ech;
@@ -116,19 +117,14 @@ mod engine;
 )]
 mod entry;
 mod error;
-mod evp_pkey;
-mod ex_data;
 #[macro_use]
 #[allow(unused_macros, dead_code, unused_imports)]
 mod ffi;
 mod conf;
 mod connection;
 mod ctrl_support;
-mod files;
 mod key_log;
-#[cfg(miri)]
-#[allow(non_camel_case_types, dead_code)]
-mod miri;
+mod libcrypto;
 mod msg_callback;
 mod not_thread_safe;
 mod peer_sigalg;
@@ -142,7 +138,6 @@ mod ticket;
 #[allow(non_snake_case, clippy::upper_case_acronyms, dead_code)]
 mod unimplemented;
 mod verifier;
-mod x509;
 
 /// `SSL_METHOD` underlying type.
 ///
@@ -1418,7 +1413,7 @@ struct Ssl {
     server_name: Option<CString>,
     bio: Option<bio::Bio>,
     /// While `bio` is taken out by `connection::Io`, its read and write pointers.
-    busy_bio: (*mut bio::BIO, *mut bio::BIO),
+    busy_bio: (*mut BIO, *mut BIO),
     conn: ConnState,
     peer_cert: Option<x509::OwnedX509>,
     peer_cert_chain: Option<OwnedX509Stack>,
@@ -2173,14 +2168,14 @@ impl Ssl {
         .unwrap_or_else(ptr::null)
     }
 
-    fn get_rbio(&self) -> *mut bio::BIO {
+    fn get_rbio(&self) -> *mut BIO {
         match &self.bio {
             Some(bio) => bio.borrow_read(),
             None => self.busy_bio.0,
         }
     }
 
-    fn get_wbio(&self) -> *mut bio::BIO {
+    fn get_wbio(&self) -> *mut BIO {
         match &self.bio {
             Some(bio) => bio.borrow_write(),
             None => self.busy_bio.1,
@@ -2885,7 +2880,7 @@ mod tests {
         #[cfg(ossl_abi = "4")]
         let openssl = true;
         #[cfg(not(ossl_abi = "4"))]
-        let openssl = unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000;
+        let openssl = libcrypto::version() >= 0x3050_0000;
         openssl && engine::post_quantum()
     }
 

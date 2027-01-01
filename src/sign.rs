@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use openssl_sys::{ERR_clear_error, EVP_PKEY, X509};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
 use rustls::server::{CertificateType, ClientHello, ResolvesServerCert};
@@ -23,12 +22,14 @@ use crate::ctrl_support::{
 };
 use crate::entry::security::{refusal_of_chain, CheckedCert};
 use crate::error;
-use crate::evp_pkey::{
+use crate::libcrypto::err;
+use crate::libcrypto::evp_pkey::{
     ecdsa_sha256, ecdsa_sha384, ecdsa_sha512, ed25519, rsa_pkcs1_sha256, rsa_pkcs1_sha384,
     rsa_pkcs1_sha512, rsa_pss_sha256, rsa_pss_sha384, rsa_pss_sha512, EvpPkey, EvpScheme,
 };
+use crate::libcrypto::types::{self, EVP_PKEY, X509};
+use crate::libcrypto::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::verifier::build_chain;
-use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 
 /// The signature algorithm choices of an SSL or SSL_CTX, passed to the
 /// signer/resolver and used to select the certificate.
@@ -245,7 +246,7 @@ impl CertifiedKeySet {
 
     /// The chain tail of the current certificate, as an OpenSSL stack, for
     /// `SSL_CTX_get0_chain_certs`.  The pointer stays valid until the chain changes.
-    pub fn current_chain_tail_stack(&mut self) -> *mut openssl_sys::stack_st_X509 {
+    pub fn current_chain_tail_stack(&mut self) -> *mut types::stack_st_X509 {
         if let Some(alg) = self.last_algorithm {
             if let Some(item) = self.by_algorithm.get_mut(&u8::from(alg)) {
                 if let Some(tail) = &item.cert_chain_tail {
@@ -340,7 +341,7 @@ impl CertifiedKeySet {
                 item.constructed = None;
             }
             // OpenSSL does this in both cases
-            unsafe { ERR_clear_error() };
+            err::clear();
         }
         item.without_key = item.key.is_none().then_some(cert).map(Arc::new);
         item.cert_end_entity = Some(end);
@@ -377,7 +378,7 @@ impl CertifiedKeySet {
         let key = match key {
             Some(key) => {
                 match_parameters(&key, &public)?;
-                if unsafe { EVP_PKEY_eq(key.borrow_ref(), public.borrow_ref()) } != 1 {
+                if !key.is_same_as(&public) {
                     return Err(error::Error::ssl(error::PRIVATE_KEY_MISMATCH));
                 }
                 key
@@ -1001,31 +1002,19 @@ fn slot(key: &EvpPkey) -> Result<SignatureAlgorithm, error::Error> {
 
 const RSA_PSS_SLOT: SignatureAlgorithm = SignatureAlgorithm::Unknown(9);
 
-extern "C" {
-    fn EVP_PKEY_eq(a: *const EVP_PKEY, b: *const EVP_PKEY) -> c_int;
-    fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> c_int;
-    fn EVP_PKEY_copy_parameters(to: *mut EVP_PKEY, from: *const EVP_PKEY) -> c_int;
-}
-
 /// Fill in the parameters that one of two keys lacks, such as an EC group, from the other, as
 /// `ssl_set_cert_and_key` does. The C truth values are kept: a negative return is not a failure.
 fn match_parameters(key: &EvpPkey, public: &EvpPkey) -> Result<(), error::Error> {
-    let (key, public) = (key.borrow_ref(), public.borrow_ref());
-    unsafe {
-        if EVP_PKEY_missing_parameters(key) != 0 {
-            if EVP_PKEY_missing_parameters(public) != 0 {
-                return Err(error::Error::ssl(error::MISSING_PARAMETERS));
-            }
-            if EVP_PKEY_copy_parameters(key, public) == 0 {
-                return Err(error::Error::ssl(error::COPY_PARAMETERS_FAILED));
-            }
-        } else if EVP_PKEY_missing_parameters(public) != 0
-            && EVP_PKEY_copy_parameters(public, key) == 0
-        {
-            return Err(error::Error::ssl(error::COPY_PARAMETERS_FAILED));
-        }
+    let copied = match (key.lacks_parameters(), public.lacks_parameters()) {
+        (true, true) => return Err(error::Error::ssl(error::MISSING_PARAMETERS)),
+        (true, false) => key.copy_parameters_from(public),
+        (false, true) => public.copy_parameters_from(key),
+        (false, false) => true,
+    };
+    match copied {
+        true => Ok(()),
+        false => Err(error::Error::ssl(error::COPY_PARAMETERS_FAILED)),
     }
-    Ok(())
 }
 
 fn algorithm_from_key(key: u8) -> SignatureAlgorithm {
@@ -1113,24 +1102,13 @@ impl sign::Signer for OpenSslSigner {
 
 #[cfg(all(test, not(miri)))]
 mod pss_tests {
-    use openssl_sys::{
-        EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id, EVP_PKEY_keygen, EVP_PKEY_keygen_init,
-    };
+    use crate::libcrypto::evp_pkey::{self, KeyParams};
 
     use super::*;
 
     #[test]
     fn rsa_pss_keys_have_their_own_place() {
-        // SAFETY: each pointer is checked before it is used.
-        let key = unsafe {
-            let ctx = EVP_PKEY_CTX_new_id(openssl_sys::EVP_PKEY_RSA_PSS, ptr::null_mut());
-            assert!(!ctx.is_null());
-            let mut key = ptr::null_mut();
-            assert_eq!(EVP_PKEY_keygen_init(ctx), 1);
-            assert_eq!(EVP_PKEY_keygen(ctx, &mut key), 1);
-            EVP_PKEY_CTX_free(ctx);
-            key
-        };
+        let key = evp_pkey::generate(types::EVP_PKEY_RSA_PSS, KeyParams::Default);
         let key = EvpPkey::new_incref(key);
         assert_eq!(key.algorithm(), SignatureAlgorithm::RSA);
         let mut keys = CertifiedKeySet::default();

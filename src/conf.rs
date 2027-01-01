@@ -10,7 +10,7 @@ use rustls::ProtocolVersion;
 
 use crate::entry::ciphers;
 use crate::error::{Error, BAD_VALUE, UNKNOWN_CMD_NAME};
-use crate::files::{self, FILETYPE_PEM};
+use crate::libcrypto::files::{self, FILETYPE_PEM};
 use crate::not_thread_safe::{NotThreadSafe, Shared};
 use crate::{Ssl, SslContext, VerifyMode};
 

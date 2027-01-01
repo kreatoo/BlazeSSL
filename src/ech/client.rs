@@ -15,8 +15,9 @@ use rustls::client::{EchConfig, EchGreaseConfig, EchMode, EchStatus};
 use rustls::crypto::hpke::{Hpke, HpkeSuite};
 use rustls::pki_types::{DnsName, EchConfigListBytes};
 
-use super::store::{Store, Suite};
+use super::store::Store;
 use crate::error::Error;
+use crate::libcrypto::types::Suite;
 use crate::not_thread_safe::NotThreadSafe;
 use crate::Ssl;
 

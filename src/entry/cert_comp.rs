@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::cert_comp;
+use crate::libcrypto;
 use crate::sign::{CertifiedKeySet, ChainInputs};
 use crate::{ConnMode, HandshakeState, Ssl, SslContext, SSL_MODE_NO_AUTO_CHAIN};
 use rustls::compress::{CertCompressor, PrecompressedCertificate};
@@ -119,7 +120,7 @@ fn current_compressed(
         return 0;
     }
     // The caller frees it with OPENSSL_free, so it comes from the same allocator.
-    let out = unsafe { OPENSSL_malloc(bytes.len()) }.cast::<c_uchar>();
+    let out = libcrypto::mem::alloc(bytes.len()).cast::<c_uchar>();
     if out.is_null() && !bytes.is_empty() {
         return 0;
     }

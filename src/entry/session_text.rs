@@ -4,114 +4,61 @@
 //! The PEM body is what `i2d_SSL_SESSION` writes, which is not OpenSSL's DER. It reads back here,
 //! but another library cannot read it.
 
-use core::ffi::{c_char, c_int, c_long, c_uchar, c_ulong, c_void};
+use core::ffi::{c_int, c_long, c_ulong, c_void};
 use core::ptr;
 use std::ffi::CStr;
 
 use libc::FILE;
-use openssl_sys::{ERR_new, ERR_set_error, OPENSSL_free};
 
 use super::sessions::{decode_session, encode_session};
 use super::*;
-use crate::bio::BIO;
+use crate::libcrypto::bio_ref::{BioRef, OwnedBio};
+use crate::libcrypto::pem::{self, PemBlock};
+use crate::libcrypto::types::BIO;
+use crate::libcrypto::{err, x509_text};
 use crate::session;
 use crate::SslSession;
 
 /// `PEM_STRING_SSL_SESSION`, which labels the PEM block.
 const PEM_NAME: &CStr = c"SSL SESSION PARAMETERS";
-const BIO_NOCLOSE: c_int = 0;
 const TLS1_3: c_int = 0x0304;
-
-extern "C" {
-    fn PEM_bytes_read_bio(
-        pdata: *mut *mut c_uchar,
-        plen: *mut c_long,
-        pnm: *mut *mut c_char,
-        name: *const c_char,
-        bp: *mut BIO,
-        cb: *mut c_void,
-        u: *mut c_void,
-    ) -> c_int;
-    fn PEM_write_bio(
-        bp: *mut BIO,
-        name: *const c_char,
-        hdr: *const c_char,
-        data: *const c_uchar,
-        len: c_long,
-    ) -> c_int;
-    fn BIO_new_fp(stream: *mut FILE, close_flag: c_int) -> *mut BIO;
-    fn BIO_free(bio: *mut BIO) -> c_int;
-    fn BIO_write(bio: *mut BIO, data: *const c_void, len: c_int) -> c_int;
-    fn BIO_dump_indent(bio: *mut BIO, data: *const c_char, len: c_int, indent: c_int) -> c_int;
-    fn X509_verify_cert_error_string(code: c_long) -> *const c_char;
-}
 
 /// Read a PEM block into `*x` if it is set, as `PEM_ASN1_read_bio` does.
 fn read_pem(
-    bp: *mut BIO,
+    bp: BioRef,
     x: *mut *mut SSL_SESSION,
     cb: *mut c_void,
     u: *mut c_void,
 ) -> *mut SSL_SESSION {
-    let mut data: *mut c_uchar = ptr::null_mut();
-    let mut len: c_long = 0;
-    let read = unsafe {
-        PEM_bytes_read_bio(
-            &mut data,
-            &mut len,
-            ptr::null_mut(),
-            PEM_NAME.as_ptr(),
-            bp,
-            cb,
-            u,
-        )
-    };
-    if read != C_INT_SUCCESS || data.is_null() {
-        return ptr::null_mut();
-    }
-    let Ok(size) = usize::try_from(len) else {
-        unsafe { OPENSSL_free(data.cast()) };
+    // SAFETY: `cb` and `u` are the application's, and they go on as `PEM_ASN1_read_bio` passes them.
+    let Some(mut block) = (unsafe { PemBlock::read(bp, PEM_NAME, cb, u) }) else {
         return ptr::null_mut();
     };
-    let mut pos = data.cast_const();
-    let sess = decode_session(x, &mut pos, len);
+    let mut pos = block.as_ptr();
+    let sess = decode_session(x, &mut pos, block.length());
     // The block holds the session's secrets.
-    session::wipe(unsafe { core::slice::from_raw_parts_mut(data, size) });
-    unsafe { OPENSSL_free(data.cast()) };
+    session::wipe(block.bytes_mut());
     sess
 }
 
-fn write_pem(bp: *mut BIO, sess: &Arc<Shared<SslSession>>) -> c_int {
+fn write_pem(bp: BioRef, sess: &Arc<Shared<SslSession>>) -> c_int {
     let Some(mut encoded) = encode_session(sess) else {
-        unsafe {
-            ERR_new();
-            ERR_set_error(
-                error::LIB_PEM,
-                error::from_lib(error::LIB_ASN1),
-                ptr::null(),
-            );
-        }
+        err::push(error::LIB_PEM, error::from_lib(error::LIB_ASN1), None);
         return 0;
     };
-    let Ok(len) = c_long::try_from(encoded.len()) else {
-        session::wipe(&mut encoded);
-        return 0;
-    };
-    let written =
-        unsafe { PEM_write_bio(bp, PEM_NAME.as_ptr(), c"".as_ptr(), encoded.as_ptr(), len) };
+    let written = pem::write(bp, PEM_NAME, &encoded);
     session::wipe(&mut encoded);
-    (written > 0) as c_int
+    written as c_int
 }
 
 /// Run `use_bio` on a `BIO` over `fp`, which is left open.
-fn with_file<T>(fp: *mut FILE, use_bio: impl FnOnce(*mut BIO) -> T) -> Option<T> {
-    let bio = unsafe { BIO_new_fp(fp, BIO_NOCLOSE) };
-    if bio.is_null() {
-        return None;
-    }
-    let result = use_bio(bio);
-    unsafe { BIO_free(bio) };
-    Some(result)
+///
+/// # Safety
+/// `fp` is a file that stays open during the call.
+unsafe fn with_file<T>(fp: *mut FILE, use_bio: impl FnOnce(BioRef) -> T) -> Option<T> {
+    // SAFETY: the file stays open, and the BIO does not close it.
+    let bio = unsafe { OwnedBio::new_file(fp) }?;
+    Some(use_bio(bio.borrow()))
 }
 
 entry! {
@@ -121,10 +68,11 @@ entry! {
         cb: *mut c_void,
         u: *mut c_void,
     ) -> *mut SSL_SESSION {
-        if bp.is_null() {
+        // SAFETY: `bp` is null or a valid BIO, as the caller passes it.
+        let Some(bio) = (unsafe { BioRef::from_nullable(bp) }) else {
             return Error::null_pointer().raise().into();
-        }
-        read_pem(bp, x, cb, u)
+        };
+        read_pem(bio, x, cb, u)
     }
 }
 
@@ -138,17 +86,19 @@ entry! {
         if fp.is_null() {
             return Error::null_pointer().raise().into();
         }
-        with_file(fp, |bio| read_pem(bio, x, cb, u)).unwrap_or_else(ptr::null_mut)
+        // SAFETY: `fp` is not null, and the caller keeps it open for the call.
+        unsafe { with_file(fp, |bio| read_pem(bio, x, cb, u)) }.unwrap_or_else(ptr::null_mut)
     }
 }
 
 entry! {
     pub fn _PEM_write_bio_SSL_SESSION(bp: *mut BIO, x: *const SSL_SESSION) -> c_int {
         let sess = try_clone_arc!(x);
-        if bp.is_null() {
+        // SAFETY: `bp` is null or a valid BIO, as the caller passes it.
+        let Some(bio) = (unsafe { BioRef::from_nullable(bp) }) else {
             return Error::null_pointer().raise().into();
-        }
-        write_pem(bp, &sess)
+        };
+        write_pem(bio, &sess)
     }
 }
 
@@ -158,7 +108,8 @@ entry! {
         if fp.is_null() {
             return Error::null_pointer().raise().into();
         }
-        with_file(fp, |bio| write_pem(bio, &sess)).unwrap_or(0)
+        // SAFETY: `fp` is not null, and the caller keeps it open for the call.
+        unsafe { with_file(fp, |bio| write_pem(bio, &sess)) }.unwrap_or(0)
     }
 }
 
@@ -218,7 +169,7 @@ fn describe(sess: &SslSession) -> Printed {
 }
 
 /// Writes to a BIO, and reports whether every write succeeded.
-struct Text(*mut BIO);
+struct Text(BioRef);
 
 impl Text {
     fn bytes(&self, bytes: &[u8]) -> bool {
@@ -226,7 +177,7 @@ impl Text {
             return true;
         }
         match c_int::try_from(bytes.len()) {
-            Ok(len) => (unsafe { BIO_write(self.0, bytes.as_ptr().cast(), len) }) > 0,
+            Ok(_) => self.0.write(bytes) > 0,
             Err(_) => false,
         }
     }
@@ -242,19 +193,18 @@ impl Text {
 
     fn dump(&self, bytes: &[u8], indent: c_int) -> bool {
         match c_int::try_from(bytes.len()) {
-            Ok(len) => (unsafe { BIO_dump_indent(self.0, bytes.as_ptr().cast(), len, indent) }) > 0,
+            Ok(_) => self.0.dump_indent(bytes, indent) > 0,
             Err(_) => false,
         }
     }
 }
 
 fn verify_message(code: c_long) -> String {
-    let message = unsafe { CStr::from_ptr(X509_verify_cert_error_string(code)) };
-    message.to_string_lossy().into_owned()
+    x509_text::verify_error(code).to_string_lossy().into_owned()
 }
 
 /// `SSL_SESSION_print`, line for line.
-fn print(bp: *mut BIO, s: &Printed) -> bool {
+fn print(bp: BioRef, s: &Printed) -> bool {
     let text = Text(bp);
     let tls13 = s.version == TLS1_3;
     text.put("SSL-Session:\n")
@@ -298,7 +248,7 @@ fn print(bp: *mut BIO, s: &Printed) -> bool {
         && (!tls13 || text.put(&format!("    Max Early Data: {}\n", s.max_early_data)))
 }
 
-fn print_session(bp: *mut BIO, x: *const SSL_SESSION) -> c_int {
+fn print_session(bp: BioRef, x: *const SSL_SESSION) -> c_int {
     let Some(sess) = clone_arc(x) else {
         return 0;
     };
@@ -311,7 +261,12 @@ entry! {
         if !x.is_null() && bp.is_null() {
             return Error::null_pointer().raise().into();
         }
-        print_session(bp, x)
+        // SAFETY: `bp` is null or a valid BIO, as the caller passes it.
+        match unsafe { BioRef::from_nullable(bp) } {
+            Some(bio) => print_session(bio, x),
+            // Without a BIO, there is nothing to print. An `x` that is not null has a BIO here.
+            None => 0,
+        }
     }
 }
 
@@ -320,7 +275,8 @@ entry! {
         if fp.is_null() {
             return Error::null_pointer().raise().into();
         }
-        with_file(fp, |bio| print_session(bio, x)).unwrap_or(0)
+        // SAFETY: `fp` is not null, and the caller keeps it open for the call.
+        unsafe { with_file(fp, |bio| print_session(bio, x)) }.unwrap_or(0)
     }
 }
 
@@ -329,9 +285,10 @@ entry! {
         let Some(sess) = clone_arc(x) else {
             return 0;
         };
-        if bp.is_null() {
+        // SAFETY: `bp` is null or a valid BIO, as the caller passes it.
+        let Some(bio) = (unsafe { BioRef::from_nullable(bp) }) else {
             return Error::null_pointer().raise().into();
-        }
+        };
         let (id, master) = {
             let sess = sess.get();
             (sess.get_id().to_vec(), sess.master_key())
@@ -340,7 +297,7 @@ entry! {
             return 0;
         };
         // The master key is only written because the application asked for the keylog line.
-        let text = Text(bp);
+        let text = Text(bio);
         let written = text.put("RSA Session-ID:")
             && text.hex(&id)
             && text.put(" Master-Key:")

@@ -12,13 +12,13 @@ use core::cell::{Cell, RefCell};
 use core::ffi::{c_int, c_uchar, c_uint, c_void};
 use std::sync::Arc;
 
-use openssl_sys::RAND_bytes;
 use rustls::server::ServerResumption;
 
 use crate::cache::SingleServerCache;
 use crate::callbacks::SslCallbackContext;
 use crate::early_data;
 use crate::entry::SSL;
+use crate::libcrypto;
 use crate::not_thread_safe::Shared;
 use crate::session::TLS1_2;
 use crate::SslSession;
@@ -146,7 +146,7 @@ impl ServerHooks {
         let mut conflicts = 0;
         loop {
             let mut id = [0u8; MAX_ID_LEN];
-            if unsafe { RAND_bytes(id.as_mut_ptr(), MAX_ID_LEN as c_int) } != 1 {
+            if !libcrypto::random(&mut id) {
                 return Err(self.fail(ID_CALLBACK_FAILED, "no random session ID"));
             }
             if !self.cache.matches_id(&id, TLS1_2) {

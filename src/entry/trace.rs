@@ -14,39 +14,18 @@
 //! DTLS and QUIC are not in this build. A BlazeSSL `SSL` is always TLS, so the DTLS branches of
 //! `t1_trce.c` are not written. The TLS 1.2 and 1.3 branches are.
 
-use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
-use core::ptr;
+use core::ffi::{c_int, c_ulong, c_void};
 use std::ffi::CStr;
-
-use openssl_sys::{OpenSSL_version_num, X509};
 
 use super::trace_tables::{self as tables, Row};
 use super::*;
-use crate::bio::BIO;
 use crate::constants::{
     alert_desc_to_long_string, alert_level_to_long_string, NID_KX_ECDHE, NID_KX_ECDHE_PSK,
     NID_KX_PSK,
 };
-use crate::x509::X509_NAME;
+use crate::libcrypto::bio_ref::BioRef;
+use crate::libcrypto::x509_text;
 use crate::SslCipher;
-
-extern "C" {
-    fn BIO_write(bio: *mut BIO, data: *const c_void, len: c_int) -> c_int;
-    fn BIO_dump_indent(bio: *mut BIO, data: *const c_char, len: c_int, indent: c_int) -> c_int;
-    fn X509_new_ex(libctx: *mut c_void, propq: *const c_char) -> *mut X509;
-    fn d2i_X509(a: *mut *mut X509, pp: *mut *const u8, length: c_long) -> *mut X509;
-    fn X509_free(a: *mut X509);
-    fn X509_print_ex(bp: *mut BIO, x: *mut X509, nmflag: c_ulong, cflag: c_ulong) -> c_int;
-    fn PEM_write_bio_X509(bp: *mut BIO, x: *mut X509) -> c_int;
-    fn d2i_X509_NAME(a: *mut *mut X509_NAME, pp: *mut *const u8, length: c_long) -> *mut X509_NAME;
-    fn X509_NAME_print_ex(
-        out: *mut BIO,
-        nm: *const X509_NAME,
-        indent: c_int,
-        flags: c_ulong,
-    ) -> c_int;
-    fn X509_NAME_free(a: *mut X509_NAME);
-}
 
 /// `XN_FLAG_ONELINE`, from the headers of OpenSSL 3.0 and 4.0.
 const XN_FLAG_ONELINE: c_ulong = 0x0082_031F;
@@ -204,26 +183,21 @@ fn spells_unparsable(version: u32) -> bool {
 
 /// The libcrypto version that the process runs with, as `OpenSSL_version_num` gives it.
 fn runtime_version() -> u32 {
-    // safety: `OpenSSL_version_num` has no arguments and reads a constant.
-    unsafe { OpenSSL_version_num() as u32 }
+    crate::libcrypto::version() as u32
 }
 
-/// The output, written to the BIO in order. A failed write is ignored, as in C.
-struct Out(*mut BIO);
-
-/// A length for the BIO, which takes an `int`.
-fn c_len(len: usize) -> c_int {
-    c_int::try_from(len).unwrap_or(c_int::MAX)
-}
+/// The output, written to the BIO in order. A failed write is ignored, as in C. Without a BIO, nothing
+/// is written.
+struct Out(Option<BioRef>);
 
 impl Out {
     fn bytes(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        // safety: the BIO is the one that the application passed to SSL_trace, and the bytes live
-        // for the call.
-        unsafe { BIO_write(self.0, bytes.as_ptr().cast(), c_len(bytes.len())) };
+        if let Some(bio) = self.0 {
+            bio.write(bytes);
+        }
     }
 
     fn text(&self, text: &str) {
@@ -251,9 +225,8 @@ impl Out {
 
     /// `BIO_dump_indent`, which libcrypto writes.
     fn dump(&self, bytes: &[u8], indent: i32) {
-        // safety: the bytes live for the call, and the length is the one that is passed.
-        unsafe {
-            BIO_dump_indent(self.0, bytes.as_ptr().cast(), c_len(bytes.len()), indent);
+        if let Some(bio) = self.0 {
+            bio.dump_indent(bytes, indent);
         }
     }
 }
@@ -862,28 +835,21 @@ impl Printer {
         let rest = &m[3 + clen..];
         self.out.indent(indent);
         self.out.text(&format!("ASN.1Cert, length={clen}"));
-        let mut q: *const u8 = body.as_ptr();
-        // safety: `body` lives for these calls, and `q` stays inside it, as d2i_X509 leaves it.
-        unsafe {
-            let mut x = X509_new_ex(ptr::null_mut(), ptr::null());
-            if !x.is_null()
-                && d2i_X509(&mut x, &mut q, c_long::try_from(clen).unwrap_or(0)).is_null()
-            {
-                X509_free(x);
-                x = ptr::null_mut();
-            }
-            if x.is_null() {
-                self.out
-                    .text(&format!("<{} CERTIFICATE>\n", self.unparsable()));
-            } else {
+        let (cert, used) = x509_text::read_cert(body);
+        match cert {
+            None => self
+                .out
+                .text(&format!("<{} CERTIFICATE>\n", self.unparsable())),
+            Some(cert) => {
                 self.out.text("\n------details-----\n");
-                X509_print_ex(self.out.0, x, XN_FLAG_ONELINE, 0);
-                PEM_write_bio_X509(self.out.0, x);
+                if let Some(bio) = self.out.0 {
+                    cert.write_text(bio, XN_FLAG_ONELINE);
+                    cert.write_pem(bio);
+                }
                 self.out.text("------------------\n");
-                X509_free(x);
             }
         }
-        if q as usize != body.as_ptr() as usize + clen {
+        if used != clen {
             self.out.text("<TRAILING GARBAGE AFTER CERTIFICATE>\n");
         }
         *m = rest;
@@ -1035,17 +1001,13 @@ impl Printer {
             }
             self.out.indent(indent + 2);
             self.out.text(&format!("DistinguishedName (len={dlen}): "));
-            let mut p: *const u8 = auth[2..].as_ptr();
-            // safety: `p` points into `auth`, which lives for the call, and d2i reads `dlen` bytes.
-            unsafe {
-                let nm =
-                    d2i_X509_NAME(ptr::null_mut(), &mut p, c_long::try_from(dlen).unwrap_or(0));
-                if nm.is_null() {
-                    self.out.text(&format!("<{} DN>\n", self.unparsable()));
-                } else {
-                    X509_NAME_print_ex(self.out.0, nm, 0, XN_FLAG_ONELINE);
+            match x509_text::read_name(&auth[2..dlen + 2]) {
+                None => self.out.text(&format!("<{} DN>\n", self.unparsable())),
+                Some(nm) => {
+                    if let Some(bio) = self.out.0 {
+                        nm.write_text(bio, XN_FLAG_ONELINE);
+                    }
                     self.out.text("\n");
-                    X509_NAME_free(nm);
                 }
             }
             auth = &auth[dlen + 2..];
@@ -1224,7 +1186,7 @@ fn cstr(text: &CStr) -> String {
 
 /// Prints one record or message to `bio`. `msg` is the content of the message as OpenSSL passes it.
 pub(crate) fn trace(
-    bio: *mut BIO,
+    bio: Option<BioRef>,
     conn: Conn,
     runtime: u32,
     write_p: bool,
@@ -1254,9 +1216,10 @@ entry! {
             return;
         };
         let conn = Conn::of(&ssl.get());
-        let bio = arg.cast::<BIO>();
+        // SAFETY: `arg` is the BIO that the application passed to SSL_trace, or null.
+        let bio = unsafe { BioRef::from_nullable(arg.cast()) };
         // OpenSSL would write to a NULL BIO and crash. Nothing is written here.
-        if bio.is_null() || msglen > isize::MAX as usize {
+        if bio.is_none() || msglen > isize::MAX as usize {
             return;
         }
         let msg: &[u8] = if buf.is_null() {
@@ -1279,52 +1242,23 @@ entry! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bio::BIO_METHOD;
-    use core::ffi::{c_char, c_long};
 
-    extern "C" {
-        fn BIO_new(method: *const BIO_METHOD) -> *mut BIO;
-        fn BIO_s_mem() -> *const BIO_METHOD;
-        fn BIO_free(bio: *mut BIO) -> c_int;
-        fn BIO_ctrl(bio: *mut BIO, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
-    }
-
-    /// `BIO_CTRL_INFO`, which a memory BIO answers with the length of its data.
-    const BIO_CTRL_INFO: c_int = 3;
+    use crate::libcrypto::bio_ref::{mem_text, OwnedBio};
 
     /// A memory BIO, and the text that it holds.
-    struct Mem(*mut BIO);
+    struct Mem(OwnedBio);
 
     impl Mem {
         fn new() -> Self {
-            // safety: the method is the library's memory BIO, and the BIO is freed by `drop`.
-            Self(unsafe { BIO_new(BIO_s_mem()) })
+            Self(OwnedBio::mem().expect("a memory BIO"))
+        }
+
+        fn bio(&self) -> BioRef {
+            self.0.borrow()
         }
 
         fn text(&self) -> String {
-            let mut data: *mut c_char = ptr::null_mut();
-            // safety: BIO_CTRL_INFO on a memory BIO sets `data` to its bytes and returns the length.
-            let len = unsafe {
-                BIO_ctrl(
-                    self.0,
-                    BIO_CTRL_INFO,
-                    0,
-                    (&mut data as *mut *mut c_char).cast(),
-                )
-            };
-            if len <= 0 || data.is_null() {
-                return String::new();
-            }
-            // safety: the BIO holds `len` bytes at `data` until it is freed.
-            let bytes = unsafe { core::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
-            String::from_utf8_lossy(bytes).into_owned()
-        }
-    }
-
-    impl Drop for Mem {
-        fn drop(&mut self) {
-            // safety: the BIO was made by `new` and is freed once.
-            unsafe { BIO_free(self.0) };
+            mem_text(self.bio())
         }
     }
 
@@ -1340,7 +1274,14 @@ mod tests {
     /// Prints `msg` as a record of `content_type` and returns the text.
     fn print(conn: Conn, write_p: bool, content_type: i32, msg: &[u8]) -> String {
         let mem = Mem::new();
-        trace(mem.0, conn, 0x4000_0000, write_p, content_type, msg);
+        trace(
+            Some(mem.bio()),
+            conn,
+            0x4000_0000,
+            write_p,
+            content_type,
+            msg,
+        );
         mem.text()
     }
 
@@ -1521,7 +1462,7 @@ mod tests {
     #[test]
     fn a_null_bio_is_not_written() {
         trace(
-            ptr::null_mut(),
+            None,
             conn(false, TLS1_3, KeyEx::Unknown),
             0x4000_0000,
             true,
@@ -1533,7 +1474,7 @@ mod tests {
     #[test]
     fn names_follow_the_library_version() {
         let printer = |runtime| Printer {
-            out: Out(ptr::null_mut()),
+            out: Out(None),
             conn: conn(false, TLS1_3, KeyEx::Unknown),
             runtime,
         };
@@ -1584,7 +1525,7 @@ mod tests {
     fn a_short_list_prints_nothing() {
         let mem = Mem::new();
         let printer = Printer {
-            out: Out(mem.0),
+            out: Out(Some(mem.bio())),
             conn: conn(false, TLS1_3, KeyEx::Unknown),
             runtime: 0x4000_0000,
         };

@@ -821,7 +821,7 @@ fn dane_handshake_tls13() {
 }
 
 /// The layout of the DANE structs, as libcrypto reads them on 64-bit systems. The Rust constants
-/// in `src/dane.rs` must agree with this text.
+/// in `src/libcrypto/sys/dane.rs` must agree with this text.
 #[test]
 #[ignore]
 fn dane_layout() {

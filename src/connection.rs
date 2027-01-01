@@ -8,25 +8,27 @@
 //! return to it. What `SSL_get_error` needs to know is in `Status`, and errors are already on the
 //! error queue.
 
-use core::ffi::{c_int, c_ulong};
+use core::ffi::c_int;
 use core::{mem, ptr};
 use std::ffi::CString;
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::sync::Arc;
 
-use openssl_sys::{
-    ERR_clear_error, SSL_ERROR_NONE, SSL_ERROR_SSL, SSL_ERROR_SYSCALL, SSL_ERROR_WANT_ACCEPT,
+use crate::constants::{
+    SSL_ERROR_NONE, SSL_ERROR_SSL, SSL_ERROR_SYSCALL, SSL_ERROR_WANT_ACCEPT,
     SSL_ERROR_WANT_CLIENT_HELLO_CB, SSL_ERROR_WANT_CONNECT, SSL_ERROR_WANT_READ,
     SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN,
     SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, SSL_MODE_AUTO_RETRY, SSL_MODE_ENABLE_PARTIAL_WRITE,
 };
+use crate::libcrypto::bio;
+use crate::libcrypto::types::BIO;
+use crate::libcrypto::{err, x509::OwnedX509};
 use rustls::quic::Space;
 use rustls::server::AcceptedAlert;
 use rustls::{
     AlertDescription, Connection, HandshakeKind, MessageEvent, ProtocolVersion, ServerConfig,
 };
 
-use crate::bio::{self, Bio, Retry, BIO};
 use crate::cache::SingleServerCache;
 use crate::callbacks::{Info, Refusal, SslCallbackContext};
 use crate::client_session;
@@ -34,6 +36,7 @@ use crate::ctrl_support;
 use crate::early_data::{self, EarlyStep, ReadState, WriteState};
 use crate::error::{self, Error};
 use crate::key_log;
+use crate::libcrypto::bio::{Bio, Retry};
 use crate::msg_callback::{PaddingHook, OPENSSL_BEFORE_3_5};
 use crate::not_thread_safe::NotThreadSafe;
 use crate::quic::{self, Event, Quic, Transport};
@@ -1475,8 +1478,8 @@ impl NotThreadSafe<Ssl> {
             (mem::replace(&mut ssl.conn, ConnState::Nothing), old_mcert)
         };
         drop(old);
-        // SAFETY: the matched certificate was up-referenced by libcrypto for this SSL, and is ours.
-        unsafe { openssl_sys::X509_free(old_mcert) };
+        // The matched certificate was up-referenced by libcrypto for this SSL, and is ours.
+        drop(OwnedX509::new(old_mcert));
         // this may call the application
         let pointer = self.get().pointer;
         client_session::deliver(pointer);
@@ -1497,14 +1500,14 @@ impl NotThreadSafe<Ssl> {
         }
 
         bio::clear_errno();
-        unsafe { ERR_set_mark() };
+        let mark = err::Mark::new();
         let result = run();
 
         // Callbacks may have called functions that we do not support, and gone on without them.
         // That must not look like a failure of this operation.
         match &result {
-            Ok(_) | Err(Stop::Wait(_) | Stop::Return(_)) => unsafe { ERR_pop_to_mark() },
-            Err(_) => unsafe { ERR_clear_last_mark() },
+            Ok(_) | Err(Stop::Wait(_) | Stop::Return(_)) => drop(mark),
+            Err(_) => mark.keep(),
         };
 
         let result = result.map_err(|stop| self.stopped(stop));
@@ -1656,7 +1659,7 @@ impl NotThreadSafe<Ssl> {
         let _deferral = key_log::Deferral::new(pointer);
 
         // OpenSSL does this too, so that `SSL_get_error` finds only new errors.
-        unsafe { ERR_clear_error() };
+        err::clear();
 
         // The client's callbacks may use the connection, so they run before it is borrowed.
         let client_start = {
@@ -2333,16 +2336,9 @@ const ABI_4: bool = cfg!(ossl_abi = "4");
 
 /// Look for an error on the queue.
 fn queued_failure() -> Failure {
-    match unsafe { ERR_peek_error() } {
+    match err::oldest() {
         0 => Failure::None,
         code if error::is_system_error(code) => Failure::Syscall,
         _ => Failure::Ssl,
     }
-}
-
-extern "C" {
-    fn ERR_peek_error() -> c_ulong;
-    fn ERR_set_mark() -> c_int;
-    fn ERR_pop_to_mark() -> c_int;
-    fn ERR_clear_last_mark() -> c_int;
 }

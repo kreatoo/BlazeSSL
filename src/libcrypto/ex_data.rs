@@ -7,6 +7,10 @@ use core::{mem, ptr};
 
 use crate::entry::{SSL, SSL_CTX};
 use crate::error::Error;
+use crate::libcrypto::sys::{
+    CRYPTO_dup_ex_data, CRYPTO_free_ex_data, CRYPTO_get_ex_data, CRYPTO_new_ex_data,
+    CRYPTO_set_ex_data, CRYPTO_EX_DATA,
+};
 
 /// Safe(ish), owning wrapper around an OpenSSL `CRYPTO_EX_DATA`.
 ///
@@ -152,17 +156,6 @@ pub(crate) struct RawExData {
     sk: *mut c_void,
 }
 
-/// This has the same layout prefix as `struct crypto_ex_data_st` aka
-/// `CRYPTO_EX_DATA` -- just two pointers.  We don't need to know
-/// the types of these; the API lets us treat them opaquely.
-///
-/// This is _not_ owning.
-#[repr(C)]
-struct CRYPTO_EX_DATA {
-    ctx: *mut c_void,
-    sk: *mut c_void,
-}
-
 impl Default for CRYPTO_EX_DATA {
     fn default() -> Self {
         Self {
@@ -176,15 +169,3 @@ impl Default for CRYPTO_EX_DATA {
 const CRYPTO_EX_INDEX_SSL: c_int = 0;
 const CRYPTO_EX_INDEX_SSL_CTX: c_int = 1;
 const CRYPTO_EX_INDEX_SSL_SESSION: c_int = 2;
-
-extern "C" {
-    fn CRYPTO_new_ex_data(class_index: c_int, obj: *mut c_void, ed: *mut CRYPTO_EX_DATA) -> c_int;
-    fn CRYPTO_set_ex_data(ed: *mut CRYPTO_EX_DATA, index: c_int, data: *mut c_void) -> c_int;
-    fn CRYPTO_get_ex_data(ed: *const CRYPTO_EX_DATA, index: c_int) -> *mut c_void;
-    fn CRYPTO_free_ex_data(class_index: c_int, obj: *mut c_void, ed: *mut CRYPTO_EX_DATA);
-    fn CRYPTO_dup_ex_data(
-        class_index: c_int,
-        to: *mut CRYPTO_EX_DATA,
-        from: *const CRYPTO_EX_DATA,
-    ) -> c_int;
-}

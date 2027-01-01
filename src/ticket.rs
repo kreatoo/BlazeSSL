@@ -8,24 +8,20 @@
 //! encryption, and checked here. A TLS 1.2 ticket that replaces a resumed one keeps the first
 //! time, so that a session does not live for ever. TLS 1.3 starts again, as in OpenSSL.
 
-use core::ffi::{c_int, c_uchar, c_uint, c_void};
+use core::ffi::{c_int, c_uchar, c_void};
 use core::{fmt, ptr};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openssl_sys::{
-    CRYPTO_memcmp, EVP_CIPHER_CTX_free, EVP_CIPHER_CTX_get_iv_length, EVP_CIPHER_CTX_new,
-    EVP_DecryptFinal_ex, EVP_DecryptInit_ex, EVP_DecryptUpdate, EVP_EncryptFinal_ex,
-    EVP_EncryptInit_ex, EVP_EncryptUpdate, EVP_MAC_CTX_free, EVP_MAC_CTX_get_mac_size,
-    EVP_MAC_CTX_new, EVP_MAC_fetch, EVP_MAC_final, EVP_MAC_free, EVP_MAC_update, EVP_aes_256_cbc,
-    EVP_sha256, RAND_bytes, EVP_CIPHER_CTX, EVP_MAC_CTX, EVP_MD, HMAC_CTX,
-};
 use rustls::server::ProducesTickets;
 
 use crate::cache::{SingleServerCache, TimeBase};
 use crate::callbacks::SslCallbackContext;
 use crate::entry::{SSL, SSL_SESSION};
 use crate::error;
+use crate::libcrypto;
+use crate::libcrypto::cipher::{constant_time_eq, CipherCtx, EvpMacCtx, HmacCtx};
+use crate::libcrypto::types::{EVP_CIPHER_CTX, EVP_MAC_CTX, HMAC_CTX};
 use crate::not_thread_safe::Shared;
 use crate::resumption;
 use crate::session::{self, wipe};
@@ -83,21 +79,6 @@ const RETURN_USE: c_int = 3;
 const RETURN_USE_RENEW: c_int = 4;
 
 // Deprecated, so not in openssl-sys, but still the types the older callback is given.
-extern "C" {
-    fn HMAC_CTX_new() -> *mut HMAC_CTX;
-    fn HMAC_CTX_free(ctx: *mut HMAC_CTX);
-    fn HMAC_Init_ex(
-        ctx: *mut HMAC_CTX,
-        key: *const c_void,
-        len: c_int,
-        md: *const EVP_MD,
-        impl_: *mut c_void,
-    ) -> c_int;
-    fn HMAC_Update(ctx: *mut HMAC_CTX, data: *const c_uchar, len: usize) -> c_int;
-    fn HMAC_Final(ctx: *mut HMAC_CTX, md: *mut c_uchar, len: *mut c_uint) -> c_int;
-    fn HMAC_size(ctx: *const HMAC_CTX) -> usize;
-}
-
 const KEY_NAME_LEN: usize = 16;
 const MAX_IV_LEN: usize = 16;
 const MAX_MAC_LEN: usize = 64;
@@ -126,8 +107,7 @@ impl TicketKeyState {
     pub fn new() -> Self {
         let mut keys = [0u8; TICKET_KEYS_LEN];
         // Miri cannot call libcrypto
-        let keys_usable =
-            !cfg!(miri) && unsafe { RAND_bytes(keys.as_mut_ptr(), keys.len() as c_int) } == 1;
+        let keys_usable = !cfg!(miri) && libcrypto::random(&mut keys);
         Self {
             keys,
             keys_usable,
@@ -314,6 +294,8 @@ impl OpenSslTicketer {
         let answer = {
             let _shown = resumption::show_ticket_session(ssl as usize, session.clone());
             // Not holding a lock while the application runs.
+            // SAFETY: the application's callback takes the connection and the argument it gave, as
+            // `SSL_CTX_set_session_ticket_cb` requires.
             unsafe { generate(ssl, arg) }
         };
         if answer == 0 {
@@ -323,8 +305,8 @@ impl OpenSslTicketer {
         let appdata = session.get().extra.ticket_appdata.clone();
         // As OpenSSL, a TLS 1.3 session has an ID, which the handshake makes.
         if session.get().extra.version == session::TLS1_3 {
-            let mut id = vec![0; 32];
-            if unsafe { RAND_bytes(id.as_mut_ptr(), 32) } == 1 {
+            let mut id = vec![0u8; 32];
+            if libcrypto::random(&mut id) {
                 session.get_mut().id = id;
             }
         }
@@ -385,7 +367,7 @@ impl ProducesTickets for OpenSslTicketer {
             &appdata,
             plain,
         )?;
-        let sealed = unsafe { keys.seal(&body) };
+        let sealed = keys.seal(&body);
         wipe(&mut body);
         match sealed {
             // A ticket that does not fit in a handshake message cannot be sent.
@@ -410,7 +392,7 @@ impl ProducesTickets for OpenSslTicketer {
         // Without usable keys the ticket is not read, and the callback is told NO_DECRYPT, as
         // OpenSSL tells it when a ticket does not decrypt.
         if let (false, Some(keys)) = (ticket.is_empty(), self.keys_and_callbacks()) {
-            match unsafe { keys.open(ticket) } {
+            match keys.open(ticket) {
                 Ok((opened, result)) => {
                     body = opened;
                     key_result = Some(result);
@@ -445,6 +427,8 @@ impl ProducesTickets for OpenSslTicketer {
                 let session = session.as_ref().map_or(ptr::null_mut(), |session| {
                     Arc::as_ptr(session) as *mut SSL_SESSION
                 });
+                // SAFETY: the application's callback takes the connection, the session, the key name and
+                // the status, as `SSL_CTX_set_session_ticket_cb` requires. They live for this call.
                 unsafe {
                     decrypt(
                         SslCallbackContext::ssl_ptr(),
@@ -534,14 +518,11 @@ impl Keys {
     /// Set up the contexts to encrypt (writing `name` and `iv`) or to decrypt
     /// (reading them), and return the callback's answer too. If the ticket should not be issued
     /// or accepted, the error is that answer, or 0.
-    ///
-    /// # Safety
-    /// `name` must point to 16 writable bytes and `iv` to 16 writable bytes.
-    unsafe fn init(
+    fn init(
         &self,
-        name: *mut u8,
-        iv: *mut u8,
-        cipher: &CipherCtx,
+        name: &mut [u8; KEY_NAME_LEN],
+        iv: &mut [u8; MAX_IV_LEN],
+        cipher: &mut CipherCtx,
         encrypt: bool,
     ) -> Result<(Mac, c_int), c_int> {
         match self {
@@ -549,94 +530,88 @@ impl Keys {
                 .map(|mac| (mac, 1))
                 .ok_or(0),
             Self::Legacy(cb) => {
-                let mac = Mac::hmac().ok_or(0)?;
-                let Mac::Hmac(hctx) = mac else {
-                    return Err(0);
-                };
+                let mac = HmacCtx::new().ok_or(0)?;
                 let ssl = SslCallbackContext::ssl_ptr();
-                let result = cb(ssl, name, iv, cipher.0, hctx, c_int::from(encrypt));
-                (result > 0).then_some((mac, result)).ok_or(result)
+                // SAFETY: the callback takes these pointers for this call only. The name and the IV
+                // have 16 bytes each, and the contexts are live until it returns.
+                let result = unsafe {
+                    cb(
+                        ssl,
+                        name.as_mut_ptr(),
+                        iv.as_mut_ptr(),
+                        cipher.pointer(),
+                        mac.pointer(),
+                        c_int::from(encrypt),
+                    )
+                };
+                (result > 0)
+                    .then_some((Mac::Hmac(mac), result))
+                    .ok_or(result)
             }
             Self::Evp(cb) => {
-                let mac = Mac::evp().ok_or(0)?;
-                let Mac::Evp(hctx) = mac else {
-                    return Err(0);
-                };
+                let mac = EvpMacCtx::new_hmac().ok_or(0)?;
                 let ssl = SslCallbackContext::ssl_ptr();
-                let result = cb(ssl, name, iv, cipher.0, hctx, c_int::from(encrypt));
-                (result > 0).then_some((mac, result)).ok_or(result)
+                // SAFETY: the callback takes these pointers for this call only. The name and the IV
+                // have 16 bytes each, and the contexts are live until it returns.
+                let result = unsafe {
+                    cb(
+                        ssl,
+                        name.as_mut_ptr(),
+                        iv.as_mut_ptr(),
+                        cipher.pointer(),
+                        mac.pointer(),
+                        c_int::from(encrypt),
+                    )
+                };
+                (result > 0)
+                    .then_some((Mac::Evp(mac), result))
+                    .ok_or(result)
             }
         }
     }
 
-    unsafe fn init_fixed(
+    fn init_fixed(
         keys: &[u8; TICKET_KEYS_LEN],
-        name: *mut u8,
-        iv: *mut u8,
-        cipher: &CipherCtx,
+        name: &mut [u8; KEY_NAME_LEN],
+        iv: &mut [u8; MAX_IV_LEN],
+        cipher: &mut CipherCtx,
         encrypt: bool,
     ) -> Option<Mac> {
-        let mac = Mac::hmac()?;
-        let Mac::Hmac(hctx) = mac else {
-            return None;
-        };
-        if HMAC_Init_ex(
-            hctx,
-            keys[16..48].as_ptr() as *const c_void,
-            32,
-            EVP_sha256(),
-            ptr::null_mut(),
-        ) != 1
-        {
+        let mut mac = HmacCtx::new()?;
+        if !mac.init_sha256(&keys[16..48]) {
             return None;
         }
-        let key = keys[48..].as_ptr();
+        let key = &keys[48..];
         let ok = if encrypt {
-            ptr::copy_nonoverlapping(keys.as_ptr(), name, KEY_NAME_LEN);
-            RAND_bytes(iv, MAX_IV_LEN as c_int) == 1
-                && EVP_EncryptInit_ex(cipher.0, EVP_aes_256_cbc(), ptr::null_mut(), key, iv) == 1
+            name.copy_from_slice(&keys[..KEY_NAME_LEN]);
+            libcrypto::random(&mut iv[..]) && cipher.encrypt_init(key, &iv[..])
         } else {
-            core::slice::from_raw_parts(name, KEY_NAME_LEN) == &keys[..KEY_NAME_LEN]
-                && EVP_DecryptInit_ex(cipher.0, EVP_aes_256_cbc(), ptr::null_mut(), key, iv) == 1
+            name[..] == keys[..KEY_NAME_LEN] && cipher.decrypt_init(key, &iv[..])
         };
-        ok.then_some(mac)
+        ok.then_some(Mac::Hmac(mac))
     }
 
-    unsafe fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, c_int> {
-        let cipher = CipherCtx::new().ok_or(0)?;
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, c_int> {
+        let mut cipher = CipherCtx::new().ok_or(0)?;
         let mut name = [0u8; KEY_NAME_LEN];
         let mut iv = [0u8; MAX_IV_LEN];
-        let (mac, _) = self.init(name.as_mut_ptr(), iv.as_mut_ptr(), &cipher, true)?;
-        Self::seal_with(plain, &cipher, mac, &name, &iv).ok_or(0)
+        let (mac, _) = self.init(&mut name, &mut iv, &mut cipher, true)?;
+        Self::seal_with(plain, &mut cipher, mac, &name, &iv).ok_or(0)
     }
 
-    unsafe fn seal_with(
+    fn seal_with(
         plain: &[u8],
-        cipher: &CipherCtx,
+        cipher: &mut CipherCtx,
         mut mac: Mac,
         name: &[u8; KEY_NAME_LEN],
         iv: &[u8; MAX_IV_LEN],
     ) -> Option<Vec<u8>> {
-        let iv_len = cipher.iv_len()?;
+        let iv_len = iv_len_of(cipher)?;
 
         // room for one more block of padding
         let mut encrypted = vec![0u8; plain.len() + 64];
-        let (mut len, mut final_len) = (0, 0);
-        if EVP_EncryptUpdate(
-            cipher.0,
-            encrypted.as_mut_ptr(),
-            &mut len,
-            plain.as_ptr(),
-            c_int::try_from(plain.len()).ok()?,
-        ) != 1
-            || EVP_EncryptFinal_ex(
-                cipher.0,
-                encrypted.as_mut_ptr().add(len as usize),
-                &mut final_len,
-            ) != 1
-        {
-            return None;
-        }
+        let len = cipher.encrypt_update(&mut encrypted, plain)?;
+        let final_len = cipher.encrypt_final(&mut encrypted[len as usize..])?;
         encrypted.truncate(len as usize + final_len as usize);
 
         let mut ticket = [&name[..], &iv[..iv_len], &encrypted].concat();
@@ -645,23 +620,24 @@ impl Keys {
         Some(ticket)
     }
 
-    unsafe fn open(&self, ticket: &[u8]) -> Result<(Vec<u8>, c_int), c_int> {
+    fn open(&self, ticket: &[u8]) -> Result<(Vec<u8>, c_int), c_int> {
         // the callback may read a full key name and IV before we know the IV length
         if ticket.len() < KEY_NAME_LEN + MAX_IV_LEN {
             return Err(0);
         }
-        let cipher = CipherCtx::new().ok_or(0)?;
-        let mut head = [0u8; KEY_NAME_LEN + MAX_IV_LEN];
-        head.copy_from_slice(&ticket[..KEY_NAME_LEN + MAX_IV_LEN]);
-        let (name, iv) = head.split_at_mut(KEY_NAME_LEN);
-        let (mac, result) = self.init(name.as_mut_ptr(), iv.as_mut_ptr(), &cipher, false)?;
-        Self::open_with(ticket, &cipher, mac)
+        let mut cipher = CipherCtx::new().ok_or(0)?;
+        let mut name = [0u8; KEY_NAME_LEN];
+        let mut iv = [0u8; MAX_IV_LEN];
+        name.copy_from_slice(&ticket[..KEY_NAME_LEN]);
+        iv.copy_from_slice(&ticket[KEY_NAME_LEN..KEY_NAME_LEN + MAX_IV_LEN]);
+        let (mac, result) = self.init(&mut name, &mut iv, &mut cipher, false)?;
+        Self::open_with(ticket, &mut cipher, mac)
             .map(|plain| (plain, result))
             .ok_or(0)
     }
 
-    unsafe fn open_with(ticket: &[u8], cipher: &CipherCtx, mut mac: Mac) -> Option<Vec<u8>> {
-        let iv_len = cipher.iv_len()?;
+    fn open_with(ticket: &[u8], cipher: &mut CipherCtx, mut mac: Mac) -> Option<Vec<u8>> {
+        let iv_len = iv_len_of(cipher)?;
 
         let mac_len = mac.len();
         if mac_len == 0 || ticket.len() <= KEY_NAME_LEN + iv_len + mac_len {
@@ -669,34 +645,14 @@ impl Keys {
         }
         let (signed, theirs) = ticket.split_at(ticket.len() - mac_len);
         let ours = mac.tag(signed)?;
-        if ours.len() != theirs.len()
-            || CRYPTO_memcmp(
-                ours.as_ptr() as *const c_void,
-                theirs.as_ptr() as *const c_void,
-                ours.len(),
-            ) != 0
-        {
+        if !constant_time_eq(&ours, theirs) {
             return None;
         }
 
         let encrypted = &signed[KEY_NAME_LEN + iv_len..];
         let mut plain = vec![0u8; encrypted.len() + 64];
-        let (mut len, mut final_len) = (0, 0);
-        if EVP_DecryptUpdate(
-            cipher.0,
-            plain.as_mut_ptr(),
-            &mut len,
-            encrypted.as_ptr(),
-            c_int::try_from(encrypted.len()).ok()?,
-        ) != 1
-            || EVP_DecryptFinal_ex(
-                cipher.0,
-                plain.as_mut_ptr().add(len as usize),
-                &mut final_len,
-            ) != 1
-        {
-            return None;
-        }
+        let len = cipher.decrypt_update(&mut plain, encrypted)?;
+        let final_len = cipher.decrypt_final(&mut plain[len as usize..])?;
         plain.truncate(len as usize + final_len as usize);
         Some(plain)
     }
@@ -710,32 +666,17 @@ impl Drop for Keys {
     }
 }
 
-/// An `HMAC_CTX` or `EVP_MAC_CTX`, owned.
+/// An `HMAC_CTX` or `EVP_MAC_CTX`, owned. Each is freed when it is dropped.
 enum Mac {
-    Hmac(*mut HMAC_CTX),
-    Evp(*mut EVP_MAC_CTX),
+    Hmac(HmacCtx),
+    Evp(EvpMacCtx),
 }
 
 impl Mac {
-    unsafe fn hmac() -> Option<Self> {
-        let ctx = HMAC_CTX_new();
-        (!ctx.is_null()).then(|| Self::Hmac(ctx))
-    }
-
-    unsafe fn evp() -> Option<Self> {
-        let mac = EVP_MAC_fetch(ptr::null_mut(), c"HMAC".as_ptr(), ptr::null());
-        if mac.is_null() {
-            return None;
-        }
-        let ctx = EVP_MAC_CTX_new(mac);
-        EVP_MAC_free(mac);
-        (!ctx.is_null()).then(|| Self::Evp(ctx))
-    }
-
-    unsafe fn len(&self) -> usize {
+    fn len(&self) -> usize {
         let len = match self {
-            Self::Hmac(ctx) => HMAC_size(*ctx),
-            Self::Evp(ctx) => EVP_MAC_CTX_get_mac_size(*ctx),
+            Self::Hmac(ctx) => ctx.size(),
+            Self::Evp(ctx) => ctx.mac_size(),
         };
         if len <= MAX_MAC_LEN {
             len
@@ -744,57 +685,35 @@ impl Mac {
         }
     }
 
-    unsafe fn tag(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+    fn update(&mut self, data: &[u8]) -> bool {
+        match self {
+            Self::Hmac(ctx) => ctx.update(data),
+            Self::Evp(ctx) => ctx.update(data),
+        }
+    }
+
+    fn finish(&mut self, out: &mut [u8; MAX_MAC_LEN]) -> Option<usize> {
+        match self {
+            Self::Hmac(ctx) => ctx.finish(out),
+            Self::Evp(ctx) => ctx.finish(out),
+        }
+    }
+
+    fn tag(&mut self, data: &[u8]) -> Option<Vec<u8>> {
         let mut out = [0u8; MAX_MAC_LEN];
-        let len = match self {
-            Self::Hmac(ctx) => {
-                let mut len: c_uint = 0;
-                (HMAC_Update(*ctx, data.as_ptr(), data.len()) == 1
-                    && HMAC_Final(*ctx, out.as_mut_ptr(), &mut len) == 1)
-                    .then_some(len as usize)
-            }
-            Self::Evp(ctx) => {
-                let mut len = 0;
-                (EVP_MAC_update(*ctx, data.as_ptr(), data.len()) == 1
-                    && EVP_MAC_final(*ctx, out.as_mut_ptr(), &mut len, out.len()) == 1)
-                    .then_some(len)
-            }
-        }?;
+        if !self.update(data) {
+            return None;
+        }
+        let len = self.finish(&mut out)?;
         (len > 0).then(|| out[..len].to_vec())
     }
 }
 
-impl Drop for Mac {
-    fn drop(&mut self) {
-        unsafe {
-            match self {
-                Self::Hmac(ctx) => HMAC_CTX_free(*ctx),
-                Self::Evp(ctx) => EVP_MAC_CTX_free(*ctx),
-            }
-        }
-    }
-}
-
-struct CipherCtx(*mut EVP_CIPHER_CTX);
-
-impl CipherCtx {
-    unsafe fn new() -> Option<Self> {
-        let ctx = EVP_CIPHER_CTX_new();
-        (!ctx.is_null()).then(|| Self(ctx))
-    }
-
-    /// The IV length of the cipher that was set up, if one was and it fits.
-    unsafe fn iv_len(&self) -> Option<usize> {
-        usize::try_from(EVP_CIPHER_CTX_get_iv_length(self.0))
-            .ok()
-            .filter(|len| *len <= MAX_IV_LEN)
-    }
-}
-
-impl Drop for CipherCtx {
-    fn drop(&mut self) {
-        unsafe { EVP_CIPHER_CTX_free(self.0) }
-    }
+/// The IV length of the cipher that was set up, if it fits in an IV.
+fn iv_len_of(cipher: &CipherCtx) -> Option<usize> {
+    usize::try_from(cipher.iv_len())
+        .ok()
+        .filter(|len| *len <= MAX_IV_LEN)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -837,13 +756,11 @@ mod tests {
     }
 
     fn seal(t: &OpenSslTicketer, body: &[u8]) -> Vec<u8> {
-        unsafe { t.keys_and_callbacks().unwrap().seal(body) }.unwrap()
+        t.keys_and_callbacks().unwrap().seal(body).unwrap()
     }
 
     fn open(t: &OpenSslTicketer, ticket: &[u8]) -> Vec<u8> {
-        unsafe { t.keys_and_callbacks().unwrap().open(ticket) }
-            .unwrap()
-            .0
+        t.keys_and_callbacks().unwrap().open(ticket).unwrap().0
     }
 
     #[test]

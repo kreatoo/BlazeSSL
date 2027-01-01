@@ -2,6 +2,7 @@
 //! peer. OpenSSL's behaviour is in `ssl/ssl_lib.c`. See `src/rpk.rs` for the libcrypto side.
 
 use super::*;
+use crate::libcrypto::store_ctx::checks_raw_keys;
 use crate::rpk;
 
 /// The error for a function of raw public keys on a libcrypto that has none of them.
@@ -44,7 +45,7 @@ fn list_out(list: Option<&Vec<u8>>, out: *mut *mut u8, out_len: *mut usize) -> c
 
 entry! {
     pub fn _SSL_CTX_set1_client_cert_type(ctx: *mut SSL_CTX, val: *const u8, len: usize) -> c_int {
-        if !rpk::supported() {
+        if !checks_raw_keys() {
             return unsupported();
         }
         let Some(list) = list_arg(val, len) else {
@@ -60,7 +61,7 @@ entry! {
 
 entry! {
     pub fn _SSL_CTX_set1_server_cert_type(ctx: *mut SSL_CTX, val: *const u8, len: usize) -> c_int {
-        if !rpk::supported() {
+        if !checks_raw_keys() {
             return unsupported();
         }
         let Some(list) = list_arg(val, len) else {
@@ -76,7 +77,7 @@ entry! {
 
 entry! {
     pub fn _SSL_set1_client_cert_type(ssl: *mut SSL, val: *const u8, len: usize) -> c_int {
-        if !rpk::supported() {
+        if !checks_raw_keys() {
             return unsupported();
         }
         let Some(list) = list_arg(val, len) else {
@@ -92,7 +93,7 @@ entry! {
 
 entry! {
     pub fn _SSL_set1_server_cert_type(ssl: *mut SSL, val: *const u8, len: usize) -> c_int {
-        if !rpk::supported() {
+        if !checks_raw_keys() {
             return unsupported();
         }
         let Some(list) = list_arg(val, len) else {
@@ -207,7 +208,7 @@ entry! {
 
 entry! {
     pub fn _SSL_add_expected_rpk(ssl: *mut SSL, rpk_key: *mut EVP_PKEY) -> c_int {
-        if !rpk::supported() {
+        if !checks_raw_keys() {
             return unsupported();
         }
         // OpenSSL gives 0 without an error for a NULL key, and when DANE is not enabled.
@@ -227,7 +228,8 @@ entry! {
             return 0;
         }
         // The key is a DANE-EE record of the whole SubjectPublicKeyInfo: usage 3, selector 1, match 0.
-        let added = unsafe { crate::dane::tlsa_add(state, 3, 1, 0, spki.as_ptr(), spki.len()) };
+        let added =
+            unsafe { crate::libcrypto::dane::tlsa_add(state, 3, 1, 0, spki.as_ptr(), spki.len()) };
         c_int::from(added > 0)
     }
 }

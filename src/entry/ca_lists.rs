@@ -6,21 +6,19 @@
 //! `set0` function, or returned to the caller who then owns it (as
 //! `SSL_load_client_CA_file` and `SSL_dup_CA_list` do).
 
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::{mem, ptr};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-use openssl_sys::{
-    stack_st_X509_NAME, ERR_new, ERR_set_error, OPENSSL_sk_num, OPENSSL_sk_push, OPENSSL_sk_value,
-    X509_free, OPENSSL_STACK, X509,
-};
-
 use super::*;
-use crate::bio::{BIO, BIO_METHOD};
+use crate::libcrypto::err;
+use crate::libcrypto::stack as names;
+use crate::libcrypto::store::{new_cert, raise_dir_read, CertFile, InfoKind, OpenError, UriStore};
+use crate::libcrypto::types::{stack_st_X509_NAME, X509, X509_NAME};
+use crate::libcrypto::x509::{x509_name_der, OwnedX509, OwnedX509Name, OwnedX509NameStack};
 use crate::not_thread_safe::NotThreadSafe;
-use crate::x509::{x509_name_der, OwnedX509Name, OwnedX509NameStack, X509_NAME};
 use crate::Ssl;
 
 /// `SSL_OP_DISABLE_TLSEXT_CA_NAMES`
@@ -41,34 +39,19 @@ const ERR_R_SYS_LIB: c_int = ERR_LIB_SYS | ERR_RFLAG_COMMON;
 const ERR_R_BIO_LIB: c_int = ERR_LIB_BIO | ERR_RFLAG_COMMON;
 const SSL_R_PATH_TOO_LONG: c_int = 270;
 
-/// `BIO_C_SET_FILENAME`, `BIO_CLOSE | BIO_FP_READ` from `bio.h`.
-const BIO_C_SET_FILENAME: c_int = 108;
-const BIO_SET_FILENAME_READ: c_long = 0x01 | 0x02;
-
-/// `OSSL_STORE_INFO_NAME` and `OSSL_STORE_INFO_CERT` from `store.h`.
-const OSSL_STORE_INFO_NAME: c_int = 1;
-const OSSL_STORE_INFO_CERT: c_int = 5;
-
 pub(super) fn raise(lib: c_int, reason: c_int) {
-    unsafe {
-        ERR_new();
-        ERR_set_error(lib, reason, ptr::null());
-    }
+    err::push(lib, reason, None);
 }
 
 /// The two errors `SSL_add_dir_cert_subjects_to_stack` raises when the
 /// directory cannot be read: `ERR_raise_data(ERR_LIB_SYS, errno, ...)` and
 /// `ERR_raise(ERR_LIB_SSL, ERR_R_SYS_LIB)`.
-fn raise_sys_dir_error(errno: c_int, dir: *const c_char) {
-    unsafe {
-        ERR_new();
-        ERR_set_error(
-            ERR_LIB_SYS,
-            errno,
-            c"calling OPENSSL_dir_read(%s)".as_ptr(),
-            dir,
-        );
-    }
+///
+/// # Safety
+/// `dir` is null, or a string, as `raise_dir_read` takes it.
+unsafe fn raise_sys_dir_error(errno: c_int, dir: *const c_char) {
+    // SAFETY: `dir` is null or a string, as the caller promises.
+    unsafe { raise_dir_read(ERR_LIB_SYS, errno, dir) };
     raise(ERR_LIB_SSL, ERR_R_SYS_LIB);
 }
 
@@ -156,7 +139,10 @@ pub(crate) fn clear_empty_peer_ca_names(ssl: &NotThreadSafe<Ssl>) {
 }
 
 /// `SSL_load_client_CA_file_ex`.
-fn load_client_ca_file(
+///
+/// # Safety
+/// `file` is null, or a string. `libctx` and `propq` are as `X509_new_ex` takes them.
+unsafe fn load_client_ca_file(
     file: *const c_char,
     libctx: *mut c_void,
     propq: *const c_char,
@@ -165,93 +151,105 @@ fn load_client_ca_file(
         raise(ERR_LIB_SSL, ERR_R_PASSED_NULL_PARAMETER);
         return ptr::null_mut();
     }
-    let cert = unsafe { X509_new_ex(libctx, propq) };
-    if cert.is_null() {
+    // SAFETY: the library context and the query are the caller's, as `X509_new_ex` takes them.
+    let Some(cert) = (unsafe { new_cert(libctx, propq) }) else {
         raise(ERR_LIB_SSL, ERR_R_X509_LIB);
         return ptr::null_mut();
-    }
+    };
     let list = OwnedX509NameStack::empty();
     if list.pointer().is_null() {
         raise(ERR_LIB_SSL, ERR_R_CRYPTO_LIB);
-        unsafe { X509_free(cert) };
         return ptr::null_mut();
     }
+    // SAFETY: `file` is not null, and is a string, as the caller promises.
+    let file = unsafe { CStr::from_ptr(file) };
+    // SAFETY: `list` is new, and nothing else uses it.
+    let read = unsafe { read_subjects(list.pointer(), file, Some(cert), &mut HashSet::new()) };
     // Without a certificate in the file, the error from reading it stays on the queue.
-    if !read_subjects(list.pointer(), file, cert, &mut HashSet::new()) || list.len() == 0 {
+    if !read || list.len() == 0 {
         return ptr::null_mut();
     }
-    unsafe { openssl_sys::ERR_clear_error() };
+    err::clear();
     list.into_raw()
 }
 
 /// A copy of the subject of a certificate, and its encoding to find duplicates with.
-fn subject(cert: *const X509) -> Option<(OwnedX509Name, Vec<u8>)> {
+///
+/// # Safety
+/// `cert` is a valid certificate.
+unsafe fn subject(cert: *const X509) -> Option<(OwnedX509Name, Vec<u8>)> {
     let name = OwnedX509Name::from_subject(cert)?;
     let der = name.der_bytes()?;
     Some((name, der))
 }
 
-/// Add a name to a stack that belongs to the application.
-fn push(stack: *mut stack_st_X509_NAME, name: OwnedX509Name) -> bool {
+/// Add a name to a stack that belongs to the application. On failure, the name is freed.
+///
+/// # Safety
+/// `stack` is a valid stack of names that the application owns, and nothing else uses it during the
+/// call.
+unsafe fn push(stack: *mut stack_st_X509_NAME, name: OwnedX509Name) -> bool {
     let raw = name.into_raw();
-    if unsafe { OPENSSL_sk_push(stack as *mut OPENSSL_STACK, raw as *const c_void) } <= 0 {
-        drop(OwnedX509Name::new(raw));
-        return false;
+    // SAFETY: the stack is valid, and `raw` is a name that the stack takes over on success.
+    if unsafe { names::push(stack, raw.cast_const().cast()) } {
+        return true;
     }
-    true
+    drop(OwnedX509Name::new(raw));
+    false
 }
 
 /// Add the subjects of the certificates in a PEM file to `stack`, except those in `seen`.
 ///
-/// `cert` is null, or a certificate to read into, which this frees.
-fn read_subjects(
+/// `cert` is None, or a certificate to read into. It is freed here.
+///
+/// # Safety
+/// `stack` is a valid stack of names that the application owns.
+unsafe fn read_subjects(
     stack: *mut stack_st_X509_NAME,
-    file: *const c_char,
-    mut cert: *mut X509,
+    file: &CStr,
+    cert: Option<OwnedX509>,
     seen: &mut HashSet<Vec<u8>>,
 ) -> bool {
-    let bio = unsafe { BIO_new(BIO_s_file()) };
-    if bio.is_null() {
-        raise(ERR_LIB_SSL, ERR_R_BIO_LIB);
-        unsafe { X509_free(cert) };
-        return false;
-    }
-    let mut ok = unsafe {
-        BIO_ctrl(
-            bio,
-            BIO_C_SET_FILENAME,
-            BIO_SET_FILENAME_READ,
-            file as *mut c_void,
-        )
-    } > 0;
-    while ok && !unsafe { PEM_read_bio_X509(bio, &mut cert, None, ptr::null_mut()) }.is_null() {
-        ok = match subject(cert) {
+    let mut certs = match CertFile::open(file, cert) {
+        Ok(certs) => certs,
+        Err(OpenError::NoBio) => {
+            raise(ERR_LIB_SSL, ERR_R_BIO_LIB);
+            return false;
+        }
+        Err(OpenError::File) => return false,
+    };
+    let mut ok = true;
+    while ok {
+        let Some(cert) = certs.next_cert() else {
+            break;
+        };
+        // SAFETY: the certificate is read from the file, and lives until the reader is dropped.
+        ok = match unsafe { subject(cert) } {
             Some((_, der)) if seen.contains(&der) => true,
             Some((name, der)) => {
                 seen.insert(der);
-                push(stack, name)
+                // SAFETY: `stack` is valid, as the caller promises.
+                unsafe { push(stack, name) }
             }
             None => false,
         };
-    }
-    unsafe {
-        BIO_free(bio);
-        X509_free(cert);
     }
     ok
 }
 
 /// The DER encodings of the names already in `stack`, for duplicate checks.
-fn stack_ders(stack: *const stack_st_X509_NAME) -> HashSet<Vec<u8>> {
+///
+/// # Safety
+/// `stack` is null, or a valid stack of names.
+unsafe fn stack_ders(stack: *const stack_st_X509_NAME) -> HashSet<Vec<u8>> {
     let mut seen = HashSet::new();
-    let len = match unsafe { OPENSSL_sk_num(stack as *const OPENSSL_STACK) } {
-        -1 => 0,
-        x => x as usize,
-    };
-    for index in 0..len {
-        let name = unsafe {
-            OPENSSL_sk_value(stack as *const OPENSSL_STACK, index as c_int) as *const X509_NAME
-        };
+    // SAFETY: `stack` is null or valid, as the caller promises.
+    let count = unsafe { names::len(stack) };
+    for index in 0..count {
+        // SAFETY: `stack` is valid, and `index` is below its count.
+        let name = unsafe { names::get(stack, index) }
+            .cast_const()
+            .cast::<X509_NAME>();
         if let Some(der) = x509_name_der(name) {
             seen.insert(der);
         }
@@ -260,75 +258,83 @@ fn stack_ders(stack: *const stack_st_X509_NAME) -> HashSet<Vec<u8>> {
 }
 
 /// `SSL_add_file_cert_subjects_to_stack`, with the names that `stack` has already in `seen`.
-fn add_file_subjects(
+///
+/// # Safety
+/// As for `read_subjects`.
+unsafe fn add_file_subjects(
     stack: *mut stack_st_X509_NAME,
-    file: *const c_char,
+    file: &CStr,
     seen: &mut HashSet<Vec<u8>>,
 ) -> bool {
-    let ok = read_subjects(stack, file, ptr::null_mut(), seen);
+    // SAFETY: as for `read_subjects`.
+    let ok = unsafe { read_subjects(stack, file, None, seen) };
     if ok {
-        unsafe { openssl_sys::ERR_clear_error() };
+        err::clear();
     }
     ok
 }
 
 /// `SSL_add_store_cert_subjects_to_stack`'s recursive worker.
-fn add_uris_recursive(stack: *mut stack_st_X509_NAME, uri: *const c_char, depth: c_int) -> bool {
+///
+/// # Safety
+/// `stack` is a valid stack of names that the application owns. `uri` is null, or a string.
+unsafe fn add_uris_recursive(
+    stack: *mut stack_st_X509_NAME,
+    uri: *const c_char,
+    depth: c_int,
+) -> bool {
     let mut ok = true;
-    let ctx = unsafe {
-        OSSL_STORE_open(
-            uri,
-            ptr::null(),
-            ptr::null_mut(),
-            ptr::null(),
-            ptr::null_mut(),
-        )
-    };
-    if ctx.is_null() {
+    // SAFETY: `uri` is null or a string, as the caller promises.
+    let Some(mut store) = (unsafe { UriStore::open(uri) }) else {
         return false;
-    }
-    let mut info: *mut c_void = ptr::null_mut();
+    };
     let mut failed = false;
-    while unsafe { OSSL_STORE_eof(ctx) } == 0 && unsafe { OSSL_STORE_error(ctx) } == 0 {
-        info = unsafe { OSSL_STORE_load(ctx) };
-        if info.is_null() {
-            continue;
+    while let Some(info) = store.next_info() {
+        match info.kind() {
+            InfoKind::Name if depth > 0 => {
+                // The name belongs to `info`, which lives until the call returns.
+                // SAFETY: as above, and `stack` is valid.
+                ok = unsafe { add_uris_recursive(stack, info.name(), depth - 1) };
+            }
+            InfoKind::Cert => {
+                let cert = info.cert();
+                if cert.is_null() {
+                    failed = true;
+                    break;
+                }
+                // SAFETY: `cert` is a certificate that `info` owns, and it is live here.
+                let Some((name, der)) = (unsafe { subject(cert) }) else {
+                    failed = true;
+                    break;
+                };
+                // SAFETY: `stack` is valid, as the caller promises.
+                let known = unsafe { stack_ders(stack) }.contains(&der);
+                if !known {
+                    // SAFETY: as above.
+                    let pushed = unsafe { push(stack, name) };
+                    if !pushed {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
-        let info_type = unsafe { OSSL_STORE_INFO_get_type(info) };
-        if info_type == OSSL_STORE_INFO_NAME {
-            if depth > 0 {
-                let name = unsafe { OSSL_STORE_INFO_get0_NAME(info) };
-                ok = add_uris_recursive(stack, name, depth - 1);
-            }
-        } else if info_type == OSSL_STORE_INFO_CERT {
-            let cert = unsafe { OSSL_STORE_INFO_get0_CERT(info) };
-            if cert.is_null() {
-                failed = true;
-                break;
-            }
-            let Some((name, der)) = subject(cert) else {
-                failed = true;
-                break;
-            };
-            if !stack_ders(stack).contains(&der) && !push(stack, name) {
-                failed = true;
-                break;
-            }
-        }
-        unsafe { OSSL_STORE_INFO_free(info) };
-        info = ptr::null_mut();
     }
     if failed {
         ok = false;
-        unsafe { OSSL_STORE_INFO_free(info) };
     } else {
-        unsafe { openssl_sys::ERR_clear_error() };
+        err::clear();
     }
-    unsafe { OSSL_STORE_close(ctx) };
+    drop(store);
     ok
 }
 
-fn add_ca_name(field: &mut Option<OwnedX509NameStack>, x: *const X509) -> bool {
+/// Adds `x`'s subject to the list in `field`, making the list if it is not there yet.
+///
+/// # Safety
+/// `x` is null, or a certificate.
+unsafe fn add_ca_name(field: &mut Option<OwnedX509NameStack>, x: *const X509) -> bool {
     if x.is_null() {
         return false;
     }
@@ -399,7 +405,8 @@ entry! {
 entry! {
     pub fn _SSL_CTX_add_client_CA(ctx: *mut SSL_CTX, x: *mut X509) -> c_int {
         let ctx = try_clone_arc!(ctx);
-        let added = add_ca_name(&mut ctx.get_mut().client_ca_names, x as *const X509);
+        // SAFETY: `x` is null or a certificate, as the caller gives it.
+        let added = unsafe { add_ca_name(&mut ctx.get_mut().client_ca_names, x) };
         added as c_int
     }
 }
@@ -407,14 +414,16 @@ entry! {
 entry! {
     pub fn _SSL_add_client_CA(ssl: *mut SSL, x: *mut X509) -> c_int {
         let ssl = try_clone_arc!(ssl);
-        let added = add_ca_name(&mut ssl.get_mut().client_ca_names, x as *const X509);
+        // SAFETY: `x` is null or a certificate, as the caller gives it.
+        let added = unsafe { add_ca_name(&mut ssl.get_mut().client_ca_names, x) };
         added as c_int
     }
 }
 
 entry! {
     pub fn _SSL_load_client_CA_file(file: *const c_char) -> *mut stack_st_X509_NAME {
-        load_client_ca_file(file, ptr::null_mut(), ptr::null())
+        // SAFETY: `file` is null or a string, as the caller gives it.
+        unsafe { load_client_ca_file(file, ptr::null_mut(), ptr::null()) }
     }
 }
 
@@ -424,7 +433,8 @@ entry! {
         libctx: *mut c_void,
         propq: *const c_char,
     ) -> *mut stack_st_X509_NAME {
-        load_client_ca_file(file, libctx, propq)
+        // SAFETY: `file` is null or a string, and `libctx` and `propq` are as the caller gives them.
+        unsafe { load_client_ca_file(file, libctx, propq) }
     }
 }
 
@@ -446,8 +456,13 @@ entry! {
             raise(ERR_LIB_SSL, ERR_R_PASSED_NULL_PARAMETER);
             return 0;
         }
-        let mut seen = stack_ders(stack);
-        add_file_subjects(stack, file, &mut seen) as c_int
+        // SAFETY: `file` is a string, as the caller gives it.
+        let file = unsafe { CStr::from_ptr(file) };
+        // SAFETY: `stack` is the application's stack, or null.
+        let mut seen = unsafe { stack_ders(stack) };
+        // SAFETY: `stack` is the application's stack, and `file` is a string.
+        let added = unsafe { add_file_subjects(stack, file, &mut seen) };
+        added as c_int
     }
 }
 
@@ -457,17 +472,21 @@ entry! {
         dir: *const c_char,
     ) -> c_int {
         if dir.is_null() {
-            raise_sys_dir_error(libc::EINVAL, dir);
+            // SAFETY: `dir` is null, which `raise_sys_dir_error` accepts.
+            unsafe { raise_sys_dir_error(libc::EINVAL, dir) };
             return 0;
         }
+        // SAFETY: `dir` is not null, and is a string, as the caller gives it.
         let dir_cstr = unsafe { CStr::from_ptr(dir) };
         let dir_bytes = dir_cstr.to_bytes();
-        let mut seen = stack_ders(stack);
+        // SAFETY: `stack` is the application's stack, or null.
+        let mut seen = unsafe { stack_ders(stack) };
         let iter = match std::fs::read_dir(OsStr::from_bytes(dir_bytes)) {
             Ok(iter) => iter,
             Err(err) => {
                 let errno = err.raw_os_error().unwrap_or(libc::EINVAL);
-                raise_sys_dir_error(errno, dir);
+                // SAFETY: `dir` is a string, which was just read.
+                unsafe { raise_sys_dir_error(errno, dir) };
                 return 0;
             }
         };
@@ -476,7 +495,8 @@ entry! {
                 Ok(entry) => entry,
                 Err(err) => {
                     let errno = err.raw_os_error().unwrap_or(libc::EIO);
-                    raise_sys_dir_error(errno, dir);
+                    // SAFETY: `dir` is a string, which was just read.
+                    unsafe { raise_sys_dir_error(errno, dir) };
                     return 0;
                 }
             };
@@ -499,7 +519,9 @@ entry! {
                 raise(ERR_LIB_SSL, SSL_R_PATH_TOO_LONG);
                 return 0;
             };
-            if !add_file_subjects(stack, path.as_ptr(), &mut seen) {
+            // SAFETY: `stack` is the application's stack, and `path` is a string.
+            let added = unsafe { add_file_subjects(stack, &path, &mut seen) };
+            if !added {
                 return 0;
             }
         }
@@ -512,7 +534,9 @@ entry! {
         stack: *mut stack_st_X509_NAME,
         store: *const c_char,
     ) -> c_int {
-        add_uris_recursive(stack, store, 1) as c_int
+        // SAFETY: `stack` is the application's stack, and `store` is a string, as the caller gives them.
+        let added = unsafe { add_uris_recursive(stack, store, 1) };
+        added as c_int
     }
 }
 
@@ -564,7 +588,8 @@ entry! {
 entry! {
     pub fn _SSL_CTX_add1_to_CA_list(ctx: *mut SSL_CTX, x: *const X509) -> c_int {
         let ctx = try_clone_arc!(ctx);
-        let added = add_ca_name(&mut ctx.get_mut().ca_names, x);
+        // SAFETY: `x` is null or a certificate, as the caller gives it.
+        let added = unsafe { add_ca_name(&mut ctx.get_mut().ca_names, x) };
         added as c_int
     }
 }
@@ -572,7 +597,8 @@ entry! {
 entry! {
     pub fn _SSL_add1_to_CA_list(ssl: *mut SSL, x: *const X509) -> c_int {
         let ssl = try_clone_arc!(ssl);
-        let added = add_ca_name(&mut ssl.get_mut().ca_names, x);
+        // SAFETY: `x` is null or a certificate, as the caller gives it.
+        let added = unsafe { add_ca_name(&mut ssl.get_mut().ca_names, x) };
         added as c_int
     }
 }
@@ -586,40 +612,4 @@ entry! {
             None => ptr::null(),
         }
     }
-}
-
-extern "C" {
-    fn BIO_s_file() -> *const BIO_METHOD;
-    fn BIO_new(meth: *const BIO_METHOD) -> *mut BIO;
-    fn BIO_free(b: *mut BIO) -> c_int;
-    fn BIO_ctrl(b: *mut BIO, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
-    fn X509_new_ex(libctx: *mut c_void, propq: *const c_char) -> *mut X509;
-    fn PEM_read_bio_X509(
-        bp: *mut BIO,
-        x: *mut *mut X509,
-        cb: Option<
-            unsafe extern "C" fn(
-                buf: *mut c_char,
-                size: c_int,
-                rwflag: c_int,
-                userdata: *mut c_void,
-            ) -> c_int,
-        >,
-        u: *mut c_void,
-    ) -> *mut X509;
-    fn OSSL_STORE_open(
-        uri: *const c_char,
-        ui_method: *const c_void,
-        ui_data: *mut c_void,
-        post_process: *const c_void,
-        post_process_data: *mut c_void,
-    ) -> *mut c_void;
-    fn OSSL_STORE_load(ctx: *mut c_void) -> *mut c_void;
-    fn OSSL_STORE_eof(ctx: *mut c_void) -> c_int;
-    fn OSSL_STORE_error(ctx: *mut c_void) -> c_int;
-    fn OSSL_STORE_close(ctx: *mut c_void) -> c_int;
-    fn OSSL_STORE_INFO_get_type(info: *const c_void) -> c_int;
-    fn OSSL_STORE_INFO_get0_NAME(info: *const c_void) -> *const c_char;
-    fn OSSL_STORE_INFO_get0_CERT(info: *const c_void) -> *mut X509;
-    fn OSSL_STORE_INFO_free(info: *mut c_void);
 }

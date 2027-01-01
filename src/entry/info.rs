@@ -3,6 +3,7 @@
 //! Where a function would have to report something this library does not track, it is left out
 //! and `unimplemented.rs` answers instead.
 
+use crate::libcrypto;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use super::*;
@@ -15,10 +16,6 @@ const SSL_CONF_FLAG_FILE: u32 = 0x2;
 const SSL_R_NULL_SSL_METHOD_PASSED: c_int = 196;
 
 // OpenSSL's `COMP_get_name`, from libcrypto, which owns the `COMP_METHOD`s.
-unsafe extern "C" {
-    fn COMP_get_name(meth: *const c_void) -> *const c_char;
-}
-
 impl From<Error> for SSL_CTX_info_callback_func {
     fn from(_: Error) -> Self {
         None
@@ -169,7 +166,7 @@ entry! {
     pub fn _SSL_COMP_get_name(comp: *const c_void) -> *const c_char {
         match comp.is_null() {
             true => ptr::null(),
-            false => unsafe { COMP_get_name(comp) },
+            false => unsafe { libcrypto::compression_name(comp) },
         }
     }
 }

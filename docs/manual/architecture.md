@@ -20,7 +20,7 @@ connection             src/connection.rs                   Io takes the connecti
   |
   +--> rustls          vendor/rustls, rustls 0.23          the TLS protocol
   |      +--> crypto engine  src/engine.rs, src/engine/*.rs  AWS-LC or ring, chosen by a feature
-  +--> BIO             src/bio.rs                          the application's read and write BIO
+  +--> libcrypto       src/libcrypto.rs, src/libcrypto/*.rs  certificates, keys, BIO, the error queue
 ```
 
 An entry point should not contain protocol logic. It converts the arguments, calls the code in another module, and returns the result.
@@ -121,6 +121,12 @@ The connection keeps the failure of the last operation, as OpenSSL 4 does. OpenS
 ## The crypto engine
 
 The cipher suites, the key exchange groups and the signature checks come from one crypto engine. `src/engine.rs` picks it with a cargo feature, and holds the contract. Nothing else in the library names an engine: the code asks `engine::cipher_suite`, `engine::group`, `engine::verifies` and `engine::record_padding`. `admin/check-engine-names.py` checks this in CI.
+
+## libcrypto
+
+The library uses the system's libcrypto for certificates, private keys, session tickets, `BIO` objects and the error queue. Only `src/libcrypto.rs` and `src/libcrypto/` call it. The header of `src/libcrypto.rs` holds the contract.
+
+`src/libcrypto/sys.rs` and its submodules declare the C functions, each one once. They are private to the module. The other files give them a Rust interface, for example `x509` for certificates, `evp_pkey` for keys and `err` for the error queue. Code outside the module gets types that own their object, and results as `bool`, `Option` or `Result`. The compiler refuses a call to a C function from outside. `admin/check-libcrypto-calls.py` checks in CI that no other file declares one.
 
 ## The vendored rustls
 

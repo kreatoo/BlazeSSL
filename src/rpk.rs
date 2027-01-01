@@ -1,63 +1,14 @@
-//! Raw public keys, RFC 7250, as OpenSSL 3.2 offers them: the lists of certificate types, and the
-//! libcrypto function that checks a key.
+//! Raw public keys, RFC 7250, as OpenSSL 3.2 offers them: the lists of certificate types.
 //!
-//! libcrypto 3.0 and 3.1 have no `X509_STORE_CTX_init_rpk`. The function is looked up when it is
-//! needed, so the library loads on those releases, and the raw key functions refuse there.
+//! libcrypto checks a key, see [`crate::libcrypto::store_ctx`]. OpenSSL 3.0 and 3.1 cannot, and the raw
+//! key functions refuse there.
 
-use core::ffi::c_int;
-use std::sync::OnceLock;
-
-use openssl_sys::{EVP_PKEY, X509_STORE, X509_STORE_CTX};
 use rustls::server::CertificateType;
 
 /// `TLSEXT_cert_type_x509`, which is the default.
 pub const X509_TYPE: u8 = 0;
 /// `TLSEXT_cert_type_rpk`.
 pub const RPK_TYPE: u8 = 2;
-
-type InitRpk = unsafe extern "C" fn(*mut X509_STORE_CTX, *mut X509_STORE, *mut EVP_PKEY) -> c_int;
-
-/// The address of `X509_STORE_CTX_init_rpk` in the libcrypto that is loaded, if it has one.
-fn init_rpk_address() -> Option<usize> {
-    static ADDRESS: OnceLock<Option<usize>> = OnceLock::new();
-    *ADDRESS.get_or_init(|| {
-        // SAFETY: the name is a NUL-terminated C string. RTLD_DEFAULT is a null handle on glibc
-        // and musl, which searches every object loaded before this one.
-        let symbol = unsafe {
-            libc::dlsym(
-                core::ptr::null_mut(),
-                c"X509_STORE_CTX_init_rpk".as_ptr().cast(),
-            )
-        };
-        (!symbol.is_null()).then_some(symbol as usize)
-    })
-}
-
-/// Whether the libcrypto that is loaded can check raw public keys. OpenSSL 3.0 and 3.1 cannot.
-pub fn supported() -> bool {
-    init_rpk_address().is_some()
-}
-
-/// `X509_STORE_CTX_init_rpk`: prepare `ctx` to check the raw key `rpk`, with `store`. Returns false
-/// when libcrypto has no such function, or it fails.
-///
-/// # Safety
-/// `ctx` must be a live `X509_STORE_CTX`, `store` a live `X509_STORE` or null, and `rpk` a live
-/// `EVP_PKEY`. The `EVP_PKEY` must outlive the context.
-pub unsafe fn init_store_ctx(
-    ctx: *mut X509_STORE_CTX,
-    store: *mut X509_STORE,
-    rpk: *mut EVP_PKEY,
-) -> bool {
-    match init_rpk_address() {
-        Some(address) => {
-            // SAFETY: the address is `X509_STORE_CTX_init_rpk`, whose signature is `InitRpk`.
-            let init: InitRpk = core::mem::transmute::<usize, InitRpk>(address);
-            init(ctx, store, rpk) == 1
-        }
-        None => false,
-    }
-}
 
 /// `validate_cert_type` in OpenSSL's `ssl/ssl_lib.c`: a non-empty list of distinct types. A type
 /// that is not X.509 or raw public key refuses the whole list.

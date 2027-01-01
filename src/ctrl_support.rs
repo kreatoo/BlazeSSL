@@ -39,6 +39,7 @@ use rustls::{NamedGroup, SignatureScheme};
 use crate::callbacks::SslCallbackContext;
 use crate::engine;
 use crate::error::Error;
+use crate::libcrypto::mem;
 
 /// Signatures by RSA keys that are limited to PSS, which rustls has no names for.
 pub const RSA_PSS_PSS_SHA256: SignatureScheme = SignatureScheme::Unknown(0x0809);
@@ -90,7 +91,7 @@ pub fn default_group_list() -> &'static str {
     {
         // OpenSSL 3.5 added the hybrid group to its default list. The 3.0 to 3.4 releases do not
         // have it, so they must not offer it.
-        if unsafe { openssl_sys::OpenSSL_version_num() } >= 0x3050_0000 {
+        if crate::libcrypto::version() >= 0x3050_0000 {
             "?*X25519MLKEM768 / ?*X25519:?secp256r1 / ?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072"
         } else {
             "?*X25519:?secp256r1 / ?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072"
@@ -203,7 +204,7 @@ fn is_openssl_known_unsupported_group(name: &str) -> bool {
 fn group_from_nid_if_known(
     nid: core::ffi::c_int,
 ) -> Result<Option<&'static dyn SupportedKxGroup>, Error> {
-    use openssl_sys::{NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, NID_X25519};
+    use crate::libcrypto::types::{NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, NID_X25519};
     /// X448 and the FFDHE groups.
     const UNSUPPORTED: [core::ffi::c_int; 6] = [1035, 1126, 1127, 1128, 1129, 1130];
     let name = match nid {
@@ -793,7 +794,7 @@ impl Default for OwnedOsslBuf {
 impl OwnedOsslBuf {
     pub fn clear(&mut self) {
         if !self.ptr.is_null() {
-            unsafe { openssl_sys::OPENSSL_free(self.ptr as *mut core::ffi::c_void) };
+            unsafe { mem::free(self.ptr) };
         }
         self.ptr = core::ptr::null_mut();
         self.len = 0;
@@ -821,12 +822,10 @@ impl OwnedOsslBuf {
         if data.is_empty() {
             return true;
         }
-        let ptr = unsafe { openssl_sys::CRYPTO_malloc(data.len(), c"ctrl_support.rs".as_ptr(), 0) }
-            as *mut u8;
+        let ptr = mem::copy(data);
         if ptr.is_null() {
             return false;
         }
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
         self.take_raw(ptr, data.len());
         true
     }

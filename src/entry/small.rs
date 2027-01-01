@@ -2,8 +2,6 @@
 
 use core::ffi::CStr;
 
-use openssl_sys::EVP_PKEY_free;
-
 use super::*;
 
 entry! {
@@ -17,19 +15,19 @@ entry! {
 
 entry! {
     pub fn _SSL_get_fd(ssl: *const SSL) -> c_int {
-        crate::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio())
+        crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio())
     }
 }
 
 entry! {
     pub fn _SSL_get_rfd(ssl: *const SSL) -> c_int {
-        crate::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio())
+        crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_rbio())
     }
 }
 
 entry! {
     pub fn _SSL_get_wfd(ssl: *const SSL) -> c_int {
-        crate::bio::descriptor(try_clone_arc!(ssl, -1).get().get_wbio())
+        crate::libcrypto::bio::descriptor(try_clone_arc!(ssl, -1).get().get_wbio())
     }
 }
 
@@ -37,7 +35,7 @@ entry! {
     pub fn _SSL_set_rfd(ssl: *mut SSL, fd: c_int) -> c_int {
         let ssl = try_clone_arc!(ssl);
         let other = ssl.get().get_wbio();
-        let bio = crate::bio::for_descriptor(fd, other);
+        let bio = crate::libcrypto::bio::for_descriptor(fd, other);
         if bio.is_null() {
             return 0;
         }
@@ -50,7 +48,7 @@ entry! {
     pub fn _SSL_set_wfd(ssl: *mut SSL, fd: c_int) -> c_int {
         let ssl = try_clone_arc!(ssl);
         let other = ssl.get().get_rbio();
-        let bio = crate::bio::for_descriptor(fd, other);
+        let bio = crate::libcrypto::bio::for_descriptor(fd, other);
         if bio.is_null() {
             return 0;
         }
@@ -127,7 +125,7 @@ fn take_dh_parameters(key: *mut EVP_PKEY) -> c_int {
     if key.is_null() {
         return Error::null_pointer().raise().into();
     }
-    unsafe { EVP_PKEY_free(key) };
+    drop(EvpPkey::from_donated(key));
     C_INT_SUCCESS
 }
 

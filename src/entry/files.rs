@@ -1,10 +1,9 @@
 //! Certificates and keys from files, and the password for them.
 
-use openssl_sys::RSA;
-
 use super::*;
 use crate::callbacks;
-use crate::files;
+use crate::libcrypto::files;
+use crate::libcrypto::types::RSA;
 
 impl From<Error> for pem_password_cb {
     fn from(_: Error) -> Self {

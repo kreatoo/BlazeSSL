@@ -4,13 +4,14 @@
 
 use core::ffi::CStr;
 
-use openssl_sys::{
+use crate::constants::{
     SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_X509_LOOKUP, SSL_ERROR_ZERO_RETURN,
 };
+use crate::libcrypto::bio_ref::{self, BioRef, OwnedBio};
+use crate::libcrypto::types::{bio_method_st, BIO_info_cb, BIO, BIO_METHOD};
 
 use super::dup::_SSL_dup;
 use super::*;
-use crate::bio::{bio_method_st, BIO_info_cb, BIO, BIO_METHOD};
 use crate::entry::small::_SSL_clear;
 
 const BIO_TYPE_SSL: c_int = 0x0200 | 7;
@@ -50,52 +51,50 @@ struct Data {
 }
 
 /// The `SSL` of a `BIO` with our method, or null.
-fn ssl_of(bio: *mut BIO) -> *mut SSL {
+fn ssl_of(bio: BioRef) -> *mut SSL {
     // SAFETY: `create` sets the data, and `destroy` clears it.
     unsafe {
-        BIO_get_data(bio)
+        bio.data()
             .cast::<Data>()
             .as_ref()
             .map_or(ptr::null_mut(), |data| data.ssl)
     }
 }
 
-fn clear_retry(bio: *mut BIO) {
-    unsafe {
-        BIO_clear_flags(bio, FLAG_READ | FLAG_WRITE | FLAG_SPECIAL | FLAG_RETRY);
-        BIO_set_retry_reason(bio, 0);
-    }
+fn clear_retry(bio: BioRef) {
+    bio.clear_flags(FLAG_READ | FLAG_WRITE | FLAG_SPECIAL | FLAG_RETRY);
+    bio.set_retry_reason(0);
 }
 
 /// Tell the user of the `BIO` whether to try again, after an operation returned `ret`.
-fn set_retry(bio: *mut BIO, ssl: *mut SSL, ret: c_int) {
+fn set_retry(bio: BioRef, ssl: *mut SSL, ret: c_int) {
     let flags = match _SSL_get_error(ssl, ret) {
         SSL_ERROR_WANT_READ => FLAG_READ,
         SSL_ERROR_WANT_WRITE => FLAG_WRITE,
         SSL_ERROR_WANT_X509_LOOKUP => {
-            unsafe { BIO_set_retry_reason(bio, RETRY_X509_LOOKUP) };
+            bio.set_retry_reason(RETRY_X509_LOOKUP);
             FLAG_SPECIAL
         }
         SSL_ERROR_ZERO_RETURN => {
-            unsafe { BIO_set_flags(bio, FLAG_IN_EOF) };
+            bio.set_flags(FLAG_IN_EOF);
             return;
         }
         _ => return,
     };
-    unsafe { BIO_set_flags(bio, flags | FLAG_RETRY) };
+    bio.set_flags(flags | FLAG_RETRY);
 }
 
 unsafe extern "C" fn create(bio: *mut BIO) -> c_int {
+    // SAFETY: libcrypto passes the BIO that it is creating.
+    let bio = unsafe { BioRef::new(bio) };
     let data = Box::new(Data {
         ssl: ptr::null_mut(),
         renegotiate_bytes: 0,
         renegotiate_timeout: 0,
     });
-    unsafe {
-        BIO_set_init(bio, 0);
-        BIO_set_data(bio, Box::into_raw(data).cast());
-        BIO_clear_flags(bio, !0);
-    }
+    bio.set_init(false);
+    bio.set_data(Box::into_raw(data).cast());
+    bio.clear_flags(!0);
     C_INT_SUCCESS
 }
 
@@ -103,20 +102,22 @@ unsafe extern "C" fn destroy(bio: *mut BIO) -> c_int {
     if bio.is_null() {
         return 0;
     }
+    // SAFETY: libcrypto passes a BIO that has our method, and it is not null.
+    let bio = unsafe { BioRef::new(bio) };
     unsafe {
         let ssl = ssl_of(bio);
-        if BIO_get_shutdown(bio) != 0 {
+        if bio.shutdown() != 0 {
             if !ssl.is_null() && _SSL_in_init(ssl) == 0 {
                 _SSL_shutdown(ssl);
             }
-            if BIO_get_init(bio) != 0 {
+            if bio.is_init() {
                 _SSL_free(ssl);
             }
-            BIO_clear_flags(bio, !0);
-            BIO_set_init(bio, 0);
+            bio.clear_flags(!0);
+            bio.set_init(false);
         }
-        let data = BIO_get_data(bio).cast::<Data>();
-        BIO_set_data(bio, ptr::null_mut());
+        let data = bio.data().cast::<Data>();
+        bio.set_data(ptr::null_mut());
         if !data.is_null() {
             drop(Box::from_raw(data));
         }
@@ -128,9 +129,11 @@ unsafe extern "C" fn read(bio: *mut BIO, buf: *mut c_char, len: usize, got: *mut
     if buf.is_null() {
         return 0;
     }
+    // SAFETY: libcrypto passes the BIO that it reads from.
+    let bio = unsafe { BioRef::new(bio) };
     let ssl = ssl_of(bio);
     clear_retry(bio);
-    unsafe { BIO_clear_flags(bio, FLAG_IN_EOF) };
+    bio.clear_flags(FLAG_IN_EOF);
     let ret = _SSL_read(ssl, buf.cast(), c_int::try_from(len).unwrap_or(c_int::MAX));
     set_retry(bio, ssl, ret);
     count(ret, got)
@@ -145,6 +148,8 @@ unsafe extern "C" fn write(
     if buf.is_null() {
         return 0;
     }
+    // SAFETY: libcrypto passes the BIO that it writes to.
+    let bio = unsafe { BioRef::new(bio) };
     let ssl = ssl_of(bio);
     clear_retry(bio);
     let ret = _SSL_write(ssl, buf.cast(), c_int::try_from(len).unwrap_or(c_int::MAX));
@@ -162,11 +167,12 @@ fn count(ret: c_int, done: *mut usize) -> c_int {
 }
 
 unsafe extern "C" fn puts(bio: *mut BIO, text: *const c_char) -> c_int {
-    unsafe {
-        match c_int::try_from(CStr::from_ptr(text).count_bytes()) {
-            Ok(len) => BIO_write(bio, text.cast(), len),
-            Err(_) => -1,
-        }
+    // SAFETY: libcrypto passes the BIO, and a string that ends with a zero.
+    let bio = unsafe { BioRef::new(bio) };
+    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+    match c_int::try_from(bytes.len()) {
+        Ok(_) => bio.write(bytes),
+        Err(_) => -1,
     }
 }
 
@@ -191,6 +197,8 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
     const GET_NUM_RENEGOTIATES: c_int = 126;
     const SET_RENEGOTIATE_TIMEOUT: c_int = 127;
 
+    // SAFETY: libcrypto calls this with its BIO, which has our method.
+    let bio = unsafe { BioRef::new(bio) };
     let ssl = ssl_of(bio);
     if ssl.is_null() && cmd != SET_SSL {
         return 0;
@@ -198,20 +206,20 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
     // SAFETY: libcrypto calls this with a `BIO` that has our method, and arguments that go with
     // `cmd`. No borrow of the `SSL` is held here.
     unsafe {
-        let next = BIO_next(bio);
+        let next = bio.next();
         match cmd {
             RESET => {
                 _SSL_shutdown(ssl);
                 if _SSL_clear(ssl) == 0 {
                     return 0;
                 }
-                let below = match next.is_null() {
-                    true => _SSL_get_rbio(ssl),
-                    false => next,
+                let below = match next {
+                    None => BioRef::from_nullable(_SSL_get_rbio(ssl)),
+                    below => below,
                 };
-                match below.is_null() {
-                    true => 1,
-                    false => BIO_ctrl(below, cmd, num, arg),
+                match below {
+                    None => 1,
+                    Some(below) => below.ctrl(cmd, num, arg),
                 }
             }
             INFO | SET_CALLBACK | GET_NUM_RENEGOTIATES => 0,
@@ -223,7 +231,7 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
                 1
             }
             SET_RENEGOTIATE_TIMEOUT | SET_RENEGOTIATE_BYTES => {
-                let data = &mut *BIO_get_data(bio).cast::<Data>();
+                let data = &mut *bio.data().cast::<Data>();
                 match cmd {
                     SET_RENEGOTIATE_TIMEOUT => {
                         let num = if num < 60 { 5 } else { num };
@@ -235,23 +243,22 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
             }
             SET_SSL => {
                 if !ssl.is_null() {
-                    destroy(bio);
-                    create(bio);
+                    destroy(bio.as_ptr());
+                    create(bio.as_ptr());
                 }
-                BIO_set_shutdown(bio, num as c_int);
+                bio.set_shutdown(num as c_int);
                 let ssl = arg.cast::<SSL>();
-                (*BIO_get_data(bio).cast::<Data>()).ssl = ssl;
-                let below = _SSL_get_rbio(ssl);
-                if !below.is_null() {
-                    if BIO_up_ref(below) == 0 {
+                (*bio.data().cast::<Data>()).ssl = ssl;
+                if let Some(below) = BioRef::from_nullable(_SSL_get_rbio(ssl)) {
+                    if !below.up_ref() {
                         return 0;
                     }
-                    if !next.is_null() {
-                        BIO_push(below, next);
+                    if let Some(next) = next {
+                        below.push(next);
                     }
-                    BIO_set_next(bio, below);
+                    bio.set_next(below);
                 }
-                BIO_set_init(bio, 1);
+                bio.set_init(true);
                 1
             }
             GET_SSL => {
@@ -261,33 +268,41 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
                 *arg.cast::<*mut SSL>() = ssl;
                 1
             }
-            GET_CLOSE => BIO_get_shutdown(bio).into(),
+            GET_CLOSE => bio.shutdown().into(),
             SET_CLOSE => {
-                BIO_set_shutdown(bio, num as c_int);
+                bio.set_shutdown(num as c_int);
                 1
             }
             PENDING => match _SSL_pending(ssl) {
-                0 => BIO_ctrl(_SSL_get_rbio(ssl), cmd, 0, ptr::null_mut()),
+                0 => bio_ref::ctrl_opt(
+                    BioRef::from_nullable(_SSL_get_rbio(ssl)),
+                    cmd,
+                    0,
+                    ptr::null_mut(),
+                ),
                 pending => pending.into(),
             },
-            WPENDING => BIO_ctrl(_SSL_get_wbio(ssl), cmd, num, arg),
+            WPENDING => bio_ref::ctrl_opt(BioRef::from_nullable(_SSL_get_wbio(ssl)), cmd, num, arg),
             FLUSH => {
                 clear_retry(bio);
-                let ret = BIO_ctrl(_SSL_get_wbio(ssl), cmd, num, arg);
-                BIO_copy_next_retry(bio);
+                let ret =
+                    bio_ref::ctrl_opt(BioRef::from_nullable(_SSL_get_wbio(ssl)), cmd, num, arg);
+                bio.copy_next_retry();
                 ret
             }
             PUSH => {
-                if !next.is_null() && next != _SSL_get_rbio(ssl) {
-                    if BIO_up_ref(next) == 0 {
-                        return 0;
+                if let Some(next) = next {
+                    if next.as_ptr() != _SSL_get_rbio(ssl) {
+                        if !next.up_ref() {
+                            return 0;
+                        }
+                        _SSL_set_bio(ssl, next.as_ptr(), next.as_ptr());
                     }
-                    _SSL_set_bio(ssl, next, next);
                 }
                 1
             }
             POP => {
-                if bio.cast() == arg {
+                if bio.as_ptr().cast() == arg {
                     _SSL_set_bio(ssl, ptr::null_mut(), ptr::null_mut());
                 }
                 1
@@ -300,7 +315,8 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
             }
             DUP => {
                 // As in `bio_ssl.c`: the new `BIO` gets a copy of this `SSL`, and the counters.
-                let target = BIO_get_data(arg.cast::<BIO>()).cast::<Data>();
+                let target = BioRef::from_nullable(arg.cast())
+                    .map_or(ptr::null_mut(), |target| target.data().cast::<Data>());
                 if ssl.is_null() || target.is_null() {
                     return 0;
                 }
@@ -308,7 +324,7 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
                 if copy.is_null() {
                     return 0;
                 }
-                let source = BIO_get_data(bio).cast::<Data>();
+                let source = bio.data().cast::<Data>();
                 let (bytes, timeout) = ((*source).renegotiate_bytes, (*source).renegotiate_timeout);
                 let old = mem::replace(&mut (*target).ssl, copy);
                 _SSL_free(old);
@@ -316,18 +332,21 @@ unsafe extern "C" fn ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_vo
                 (*target).renegotiate_timeout = timeout;
                 1
             }
-            EOF if BIO_test_flags(bio, FLAG_IN_EOF) != 0 => 1,
-            _ => BIO_ctrl(_SSL_get_rbio(ssl), cmd, num, arg),
+            EOF if bio.test_flags(FLAG_IN_EOF) => 1,
+            _ => bio_ref::ctrl_opt(BioRef::from_nullable(_SSL_get_rbio(ssl)), cmd, num, arg),
         }
     }
 }
 
 unsafe extern "C" fn callback_ctrl(bio: *mut BIO, cmd: c_int, callback: BIO_info_cb) -> c_long {
     const SET_CALLBACK: c_int = 14;
+    // SAFETY: libcrypto calls this with its BIO.
+    let bio = unsafe { BioRef::new(bio) };
     let ssl = ssl_of(bio);
     match cmd {
         SET_CALLBACK if !ssl.is_null() => unsafe {
-            BIO_callback_ctrl(_SSL_get_rbio(ssl), cmd, callback)
+            // SAFETY: the read BIO is null or valid, and `callback` is as libcrypto passed it.
+            bio_ref::callback_ctrl_opt(BioRef::from_nullable(_SSL_get_rbio(ssl)), cmd, callback)
         },
         _ => 0,
     }
@@ -342,71 +361,70 @@ entry! {
 entry! {
     pub fn _BIO_new_ssl(ctx: *mut SSL_CTX, client: c_int) -> *mut BIO {
         const SET_SSL: c_int = 109;
+        // SAFETY: the method is static, so it stays valid as long as the BIO does.
+        let Some(bio) = (unsafe { OwnedBio::new(&SSL_BIO_METHOD) }) else {
+            return ptr::null_mut();
+        };
+        let ssl = _SSL_new(ctx);
+        if ssl.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `ssl` is new, and the BIO has our method.
         unsafe {
-            let bio = BIO_new(&SSL_BIO_METHOD);
-            if bio.is_null() {
-                return ptr::null_mut();
-            }
-            let ssl = _SSL_new(ctx);
-            if ssl.is_null() {
-                BIO_free(bio);
-                return ptr::null_mut();
-            }
             match client {
                 0 => _SSL_set_accept_state(ssl),
                 _ => _SSL_set_connect_state(ssl),
             }
-            BIO_ctrl(bio, SET_SSL, CLOSE, ssl.cast());
-            bio
+            bio.borrow().ctrl(SET_SSL, CLOSE, ssl.cast());
         }
+        bio.into_raw()
     }
 }
 
 entry! {
     pub fn _BIO_new_ssl_connect(ctx: *mut SSL_CTX) -> *mut BIO {
-        unsafe {
-            let connect = BIO_new(BIO_s_connect());
-            if connect.is_null() {
-                return ptr::null_mut();
-            }
-            let ssl = _BIO_new_ssl(ctx, 1);
-            if ssl.is_null() {
-                BIO_free(connect);
-                return ptr::null_mut();
-            }
-            BIO_push(ssl, connect)
-        }
+        // SAFETY: the method is libcrypto's, and it stays valid.
+        let Some(connect) = (unsafe { OwnedBio::new(bio_ref::connect_method()) }) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `_BIO_new_ssl` gives one reference, which is not used elsewhere.
+        let Some(ssl) = (unsafe { OwnedBio::from_owned(_BIO_new_ssl(ctx, 1)) }) else {
+            return ptr::null_mut();
+        };
+        // The chain takes the reference to `connect`.
+        ssl.borrow().push(connect.release());
+        ssl.into_raw()
     }
 }
 
 entry! {
     pub fn _BIO_new_buffer_ssl_connect(ctx: *mut SSL_CTX) -> *mut BIO {
-        unsafe {
-            let buffer = BIO_new(BIO_f_buffer());
-            if buffer.is_null() {
-                return ptr::null_mut();
-            }
-            let ssl = _BIO_new_ssl_connect(ctx);
-            if ssl.is_null() {
-                BIO_free(buffer);
-                return ptr::null_mut();
-            }
-            BIO_push(buffer, ssl)
-        }
+        // SAFETY: the method is libcrypto's, and it stays valid.
+        let Some(buffer) = (unsafe { OwnedBio::new(bio_ref::buffer_method()) }) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `_BIO_new_ssl_connect` gives one reference, which is not used elsewhere.
+        let Some(ssl) = (unsafe { OwnedBio::from_owned(_BIO_new_ssl_connect(ctx)) }) else {
+            return ptr::null_mut();
+        };
+        // The chain takes the reference to `ssl`.
+        buffer.borrow().push(ssl.release());
+        buffer.into_raw()
     }
 }
 
 entry! {
     pub fn _BIO_ssl_copy_session_id(to: *mut BIO, from: *mut BIO) -> c_int {
+        // SAFETY: `to` and `from` are null or valid BIOs, as the caller passes them.
         let (to, from) = unsafe {
             (
-                BIO_find_type(to, BIO_TYPE_SSL),
-                BIO_find_type(from, BIO_TYPE_SSL),
+                bio_ref::find_type(BioRef::from_nullable(to), BIO_TYPE_SSL),
+                bio_ref::find_type(BioRef::from_nullable(from), BIO_TYPE_SSL),
             )
         };
-        if to.is_null() || from.is_null() {
+        let (Some(to), Some(from)) = (to, from) else {
             return 0;
-        }
+        };
         let (to, from) = (ssl_of(to), ssl_of(from));
         if to.is_null() || from.is_null() {
             return 0;
@@ -417,42 +435,16 @@ entry! {
 
 entry! {
     pub fn _BIO_ssl_shutdown(bio: *mut BIO) {
-        let mut bio = bio;
-        while !bio.is_null() {
-            if unsafe { BIO_method_type(bio) } == BIO_TYPE_SSL {
-                let ssl = ssl_of(bio);
+        // SAFETY: `bio` is null or a valid BIO, as the caller passes it.
+        let mut bio = unsafe { BioRef::from_nullable(bio) };
+        while let Some(current) = bio {
+            if current.method_type() == BIO_TYPE_SSL {
+                let ssl = ssl_of(current);
                 if !ssl.is_null() {
                     _SSL_shutdown(ssl);
                 }
             }
-            bio = unsafe { BIO_next(bio) };
+            bio = current.next();
         }
     }
-}
-
-extern "C" {
-    fn BIO_new(method: *const BIO_METHOD) -> *mut BIO;
-    fn BIO_free(bio: *mut BIO) -> c_int;
-    fn BIO_up_ref(bio: *mut BIO) -> c_int;
-    fn BIO_push(bio: *mut BIO, next: *mut BIO) -> *mut BIO;
-    fn BIO_next(bio: *mut BIO) -> *mut BIO;
-    fn BIO_set_next(bio: *mut BIO, next: *mut BIO);
-    fn BIO_find_type(bio: *mut BIO, kind: c_int) -> *mut BIO;
-    fn BIO_method_type(bio: *const BIO) -> c_int;
-    fn BIO_get_data(bio: *mut BIO) -> *mut c_void;
-    fn BIO_set_data(bio: *mut BIO, data: *mut c_void);
-    fn BIO_get_init(bio: *mut BIO) -> c_int;
-    fn BIO_set_init(bio: *mut BIO, init: c_int);
-    fn BIO_get_shutdown(bio: *mut BIO) -> c_int;
-    fn BIO_set_shutdown(bio: *mut BIO, shut: c_int);
-    fn BIO_set_flags(bio: *mut BIO, flags: c_int);
-    fn BIO_clear_flags(bio: *mut BIO, flags: c_int);
-    fn BIO_test_flags(bio: *const BIO, flags: c_int) -> c_int;
-    fn BIO_set_retry_reason(bio: *mut BIO, reason: c_int);
-    fn BIO_copy_next_retry(bio: *mut BIO);
-    fn BIO_write(bio: *mut BIO, data: *const c_void, len: c_int) -> c_int;
-    fn BIO_ctrl(bio: *mut BIO, cmd: c_int, num: c_long, arg: *mut c_void) -> c_long;
-    fn BIO_callback_ctrl(bio: *mut BIO, cmd: c_int, callback: BIO_info_cb) -> c_long;
-    fn BIO_s_connect() -> *const BIO_METHOD;
-    fn BIO_f_buffer() -> *const BIO_METHOD;
 }

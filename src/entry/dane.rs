@@ -7,17 +7,16 @@
 use core::ffi::c_ulong;
 use std::ffi::CStr;
 
-use openssl_sys::{X509_VERIFY_PARAM_set1_host, EVP_MD, EVP_PKEY, X509, X509_V_OK};
-
 use super::*;
-use crate::dane::{self, DaneCtxSt, SslDaneSt};
 use crate::error::Error;
+use crate::libcrypto;
+use crate::libcrypto::dane;
+use crate::libcrypto::types::{DaneCtxSt, SslDaneSt, EVP_MD, EVP_PKEY, X509, X509_V_OK};
 use crate::SslContext;
 
 /// Whether the libcrypto that is loaded is one that DANE works with, or else the error.
 fn check_libcrypto() -> Result<(), Error> {
-    // SAFETY: no arguments.
-    let version = unsafe { openssl_sys::OpenSSL_version_num() };
+    let version = libcrypto::version();
     match dane::layout_is_known(version) {
         true => Ok(()),
         false => Err(dane::unsupported_libcrypto()),
@@ -115,10 +114,8 @@ entry! {
                 }
             }
         }
-        // The primary name to check, as RFC 6125 has it.
-        let param = ssl.get().verify_param.pointer();
-        // SAFETY: `param` is the connection's, and `basedomain` is NULL or a string.
-        if unsafe { X509_VERIFY_PARAM_set1_host(param, basedomain, 0) } != 1 {
+        // The primary name to check, as RFC 6125 has it. A NULL name clears it.
+        if !ssl.get().verify_param.set_dns_name(name) {
             Error::ssl(dane::ERROR_SETTING_BASE_DOMAIN).raise();
             return -1;
         }

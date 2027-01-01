@@ -3,6 +3,7 @@
 use super::*;
 use crate::client_hello::ClientHello;
 use crate::ffi::clone_arc;
+use crate::libcrypto;
 
 /// Give out a part of the client hello, which stays valid while the callback runs.
 fn give(
@@ -120,7 +121,7 @@ entry! {
         let mut copy = ptr::null_mut();
         if !types.is_empty() {
             // the application frees this with `OPENSSL_free`
-            let allocated: *mut c_void = unsafe { OPENSSL_malloc(size_of_val(&types[..])) };
+            let allocated: *mut c_void = libcrypto::mem::alloc(size_of_val(&types[..]));
             copy = allocated.cast::<c_int>();
             if copy.is_null() {
                 return 0;

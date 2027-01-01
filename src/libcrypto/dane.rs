@@ -10,17 +10,17 @@
 //! The state is in heap allocations that never move, so pointers to it stay valid while the `SSL` or
 //! `SSL_CTX` lives. Only raw pointers touch it, so libcrypto can write to it while a verification runs.
 
-use core::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
-use core::mem::{self, offset_of, size_of};
+use core::ffi::{c_int, c_long, c_ulong};
+use core::mem::{self, size_of};
 use core::ptr::{self, NonNull};
 
-use openssl_sys::{
-    d2i_PUBKEY, d2i_X509, EVP_MD_get_size, EVP_PKEY_free, EVP_get_digestbyname, OPENSSL_free,
-    OPENSSL_malloc, OPENSSL_sk_free, OPENSSL_sk_new_null, OPENSSL_sk_num, OPENSSL_sk_push,
-    OPENSSL_sk_value, X509_free, EVP_MD, EVP_PKEY, OPENSSL_STACK, X509,
-};
-
 use crate::error::{Error, ERR_RFLAG_COMMON};
+use crate::libcrypto::sys::{
+    self, d2i_PUBKEY, d2i_X509, DaneCtxSt, DanetlsRecord, EVP_MD_get_size, EVP_PKEY_free,
+    EVP_get_digestbyname, OPENSSL_free, OPENSSL_malloc, OPENSSL_sk_free, OPENSSL_sk_insert,
+    OPENSSL_sk_new_null, OPENSSL_sk_num, OPENSSL_sk_push, OPENSSL_sk_value, SslDaneSt,
+    X509_STORE_CTX_set0_dane, X509_free, X509_get0_pubkey, EVP_MD, EVP_PKEY, OPENSSL_STACK, X509,
+};
 
 /// The releases of libcrypto whose DANE layout is known to match this module: from OpenSSL 3.0.0 up to,
 /// but not including, 4.2.0. The structs are the same in every release in this range, as checked against
@@ -68,75 +68,6 @@ const R_DANE_TLSA_NULL_DATA: c_int = 203;
 const R_ERROR_SETTING_TLSA_BASE_DOMAIN: c_int = 204;
 /// `ERR_R_CRYPTO_LIB`: a libcrypto allocation or call failed.
 const R_CRYPTO_LIB: c_int = 15 | ERR_RFLAG_COMMON;
-
-/// One TLSA record, `danetls_record` in OpenSSL. The stack holds pointers to these.
-#[repr(C)]
-pub struct DanetlsRecord {
-    pub usage: u8,
-    pub selector: u8,
-    pub mtype: u8,
-    pub data: *mut u8,
-    pub dlen: usize,
-    pub spki: *mut EVP_PKEY,
-}
-
-/// The settings shared by the connections of one `SSL_CTX`, `struct dane_ctx_st` in OpenSSL.
-#[repr(C)]
-pub struct DaneCtxSt {
-    /// Digest for each matching type, indexed by the type. Null for a type that is not enabled.
-    pub mdevp: *mut *const EVP_MD,
-    /// Preference order of each matching type.
-    pub mdord: *mut u8,
-    /// The highest matching type that has an entry in the arrays above.
-    pub mdmax: u8,
-    pub flags: c_ulong,
-}
-
-/// The DANE state of one connection, `struct ssl_dane_st` in OpenSSL. libcrypto writes `mdpth`,
-/// `pdpth`, `mcert` and `mtlsa` while it verifies.
-#[repr(C)]
-pub struct SslDaneSt {
-    pub dctx: *mut DaneCtxSt,
-    pub trecs: *mut OPENSSL_STACK,
-    /// Full certificates of usages PKIX-TA(0) and DANE-TA(2), added to the chain.
-    pub certs: *mut OPENSSL_STACK,
-    pub mtlsa: *mut DanetlsRecord,
-    pub mcert: *mut X509,
-    pub umask: c_uint,
-    pub mdpth: c_int,
-    pub pdpth: c_int,
-    pub flags: c_ulong,
-}
-
-// The layout that libcrypto expects, on 64-bit systems. A change of any of these fails the build.
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(size_of::<DanetlsRecord>() == 32);
-    assert!(offset_of!(DanetlsRecord, selector) == 1);
-    assert!(offset_of!(DanetlsRecord, mtype) == 2);
-    assert!(offset_of!(DanetlsRecord, data) == 8);
-    assert!(offset_of!(DanetlsRecord, dlen) == 16);
-    assert!(offset_of!(DanetlsRecord, spki) == 24);
-    assert!(size_of::<DaneCtxSt>() == 32);
-    assert!(offset_of!(DaneCtxSt, mdord) == 8);
-    assert!(offset_of!(DaneCtxSt, mdmax) == 16);
-    assert!(offset_of!(DaneCtxSt, flags) == 24);
-    assert!(size_of::<SslDaneSt>() == 64);
-    assert!(offset_of!(SslDaneSt, trecs) == 8);
-    assert!(offset_of!(SslDaneSt, certs) == 16);
-    assert!(offset_of!(SslDaneSt, mtlsa) == 24);
-    assert!(offset_of!(SslDaneSt, mcert) == 32);
-    assert!(offset_of!(SslDaneSt, umask) == 40);
-    assert!(offset_of!(SslDaneSt, mdpth) == 44);
-    assert!(offset_of!(SslDaneSt, pdpth) == 48);
-    assert!(offset_of!(SslDaneSt, flags) == 56);
-};
-
-extern "C" {
-    fn OPENSSL_sk_insert(stack: *mut OPENSSL_STACK, data: *const c_void, index: c_int) -> c_int;
-    fn X509_get0_pubkey(cert: *const X509) -> *mut EVP_PKEY;
-    fn X509_STORE_CTX_set0_dane(ctx: *mut openssl_sys::X509_STORE_CTX, dane: *mut SslDaneSt);
-}
 
 /// Records an error on the queue, as `ERR_raise(ERR_LIB_SSL, reason)` does.
 fn raise(reason: c_int) {
@@ -504,7 +435,7 @@ pub unsafe fn reset_for_verify(dane: *mut SslDaneSt) {
 ///
 /// # Safety
 /// `ctx` must be a live `X509_STORE_CTX`, and `dane` a live `SslDaneSt` that outlives it.
-pub unsafe fn attach(ctx: *mut openssl_sys::X509_STORE_CTX, dane: *mut SslDaneSt) {
+pub unsafe fn attach(ctx: *mut sys::X509_STORE_CTX, dane: *mut SslDaneSt) {
     X509_STORE_CTX_set0_dane(ctx, dane);
 }
 
@@ -773,6 +704,7 @@ impl Drop for SslDane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::mem::offset_of;
 
     #[test]
     fn known_versions_are_3_0_to_4_1() {

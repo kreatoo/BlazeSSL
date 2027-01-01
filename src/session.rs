@@ -15,9 +15,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rustls::client::{Tls12ClientSessionValue, Tls13ClientSessionValue};
 
 use crate::cache::TimeBase;
-use crate::ex_data::ExData;
+use crate::libcrypto;
+use crate::libcrypto::evp_pkey::EvpPkey;
+use crate::libcrypto::ex_data::ExData;
+use crate::libcrypto::types;
+use crate::libcrypto::x509::{OwnedX509, OwnedX509Stack};
 use crate::not_thread_safe::Shared;
-use crate::x509::{OwnedX509, OwnedX509Stack};
 use crate::{SslCipher, SslSession};
 
 pub(crate) const TLS1_2: c_int = 0x0303;
@@ -81,7 +84,7 @@ pub struct SessionExtra {
     pub peer: Option<OwnedX509>,
     pub peer_chain: Option<OwnedX509Stack>,
     /// The raw public key of the peer, when it sent one instead of a certificate.
-    pub peer_rpk: Option<crate::evp_pkey::EvpPkey>,
+    pub peer_rpk: Option<EvpPkey>,
     /// Made when the application first gets to see the session, because that calls it.
     pub ex_data: ExData,
     pub client: Option<ClientValue>,
@@ -527,7 +530,7 @@ pub(crate) fn encode_client(session: &Shared<SslSession>) -> Option<Vec<u8>> {
             Some(token) => token,
             None => {
                 let mut token = Token::default();
-                if unsafe { openssl_sys::RAND_bytes(token.as_mut_ptr(), 32) } != 1 {
+                if !libcrypto::random(&mut token) {
                     return None;
                 }
                 inner.extra.token = Some(token);
@@ -622,26 +625,20 @@ fn unhex(text: &str) -> Vec<u8> {
 
 /// As OpenSSL names a session that has a ticket.
 pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; 32];
-    unsafe { SHA256(data.as_ptr(), data.len(), out.as_mut_ptr()) };
-    out
-}
-
-extern "C" {
-    fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
+    libcrypto::sha256(data).to_vec()
 }
 
 impl SessionExtra {
     /// Gives the session the peer's raw key, once. A key that is set is never replaced, because the
     /// application may hold the pointer that `SSL_SESSION_get0_peer_rpk` gave it.
-    pub(crate) fn set_peer_rpk_once(&mut self, key: Option<crate::evp_pkey::EvpPkey>) {
+    pub(crate) fn set_peer_rpk_once(&mut self, key: Option<EvpPkey>) {
         if self.peer_rpk.is_none() {
             self.peer_rpk = key;
         }
     }
 
     /// The raw public key of the peer, or null. Borrowed from the session.
-    pub(crate) fn peer_rpk_pointer(&self) -> *mut openssl_sys::EVP_PKEY {
+    pub(crate) fn peer_rpk_pointer(&self) -> *mut types::EVP_PKEY {
         self.peer_rpk
             .as_ref()
             .map_or(ptr::null_mut(), |key| key.borrow_ref())

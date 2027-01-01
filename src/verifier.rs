@@ -9,12 +9,8 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::ffi::CString;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use openssl_sys::{
-    ERR_clear_error, X509_STORE_CTX_free, X509_STORE_CTX_get_error, X509_STORE_CTX_new,
-    X509_verify_cert, X509_STORE, X509_STORE_CTX, X509_VERIFY_PARAM, X509_V_OK,
-};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{
@@ -32,11 +28,16 @@ use crate::ctrl_support::{
     StatusCallback, RSA_PSS_PSS_SHA256, RSA_PSS_PSS_SHA384, RSA_PSS_PSS_SHA512,
 };
 use crate::entry::{SSL_CTX_cert_verify_cb_func, SSL_verify_cb, SSL};
-use crate::evp_pkey::EvpPkey;
+use crate::libcrypto::err;
+use crate::libcrypto::evp_pkey::EvpPkey;
+use crate::libcrypto::store_ctx::{chain_issuer, checks_raw_keys, StoreCtx};
+use crate::libcrypto::types::{self, SslDaneSt, X509_VERIFY_PARAM, X509_V_OK};
+use crate::libcrypto::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::peer_sigalg;
 use crate::sign::evp_scheme;
-use crate::x509::{OwnedX509, OwnedX509Stack, OwnedX509Store};
 use crate::VerifyMode;
+
+pub use crate::libcrypto::store_ctx::ssl_ex_data_index;
 
 /// What we learned from checking the peer's certificate.
 ///
@@ -119,7 +120,7 @@ impl VerifyState {
     }
 
     /// Borrow the chain libcrypto built. It is valid until the next check, or `SSL_free`.
-    pub fn chain(&self) -> *mut openssl_sys::stack_st_X509 {
+    pub fn chain(&self) -> *mut types::stack_st_X509 {
         match self.chain.lock() {
             Ok(chain) => chain
                 .as_ref()
@@ -165,7 +166,7 @@ impl VerifyState {
     }
 
     /// The raw public key of the peer, or null. Borrowed from this state.
-    pub fn peer_rpk_pointer(&self) -> *mut openssl_sys::EVP_PKEY {
+    pub fn peer_rpk_pointer(&self) -> *mut types::EVP_PKEY {
         match self.peer_rpk.lock() {
             Ok(slot) => slot
                 .as_ref()
@@ -211,30 +212,6 @@ pub const UNOFFERED_SCHEME: &str = "peer used a signature algorithm we did not o
 /// The error text for a signature checked against a certificate that is not the key the handshake checked.
 pub const KEY_MISMATCH: &str = "the certificate of a signature is not the key that was checked";
 
-/// Keeps the errors that the application had on the queue: the errors that a check adds are removed when
-/// the guard is dropped. `ERR_clear_error` would remove the application's errors too.
-struct ErrorMark;
-
-extern "C" {
-    fn ERR_set_mark() -> c_int;
-    fn ERR_pop_to_mark() -> c_int;
-}
-
-impl ErrorMark {
-    fn new() -> Self {
-        // SAFETY: no pointers. The mark is popped when this guard is dropped.
-        unsafe { ERR_set_mark() };
-        Self
-    }
-}
-
-impl Drop for ErrorMark {
-    fn drop(&mut self) {
-        // SAFETY: no pointers. This removes what the check added after the mark.
-        unsafe { ERR_pop_to_mark() };
-    }
-}
-
 pub struct VerifyPolicy {
     /// The connection, to give to callbacks.
     pub ssl: *mut SSL,
@@ -254,7 +231,7 @@ pub struct VerifyPolicy {
     pub callback: SSL_verify_cb,
 
     /// The DANE state of `ssl`, which libcrypto uses when it has TLSA records. It outlives this.
-    pub dane: *mut crate::dane::SslDaneSt,
+    pub dane: *mut SslDaneSt,
 
     /// Replaces the whole check.
     pub chain_callback: ChainCallback,
@@ -395,21 +372,10 @@ impl Verifier {
         }
 
         let internal = || Error::General("cannot set up certificate verification".to_string());
-        let ctx = StoreCtx::new().ok_or_else(internal)?;
-        let policy = &self.policy;
-
-        // SAFETY: `ctx`, `leaf` and `untrusted` live until the end of this function, and
-        // `policy.store` as long as `self`. `ctx` keeps borrowed pointers to the others.
-        unsafe {
-            if X509_STORE_CTX_init(
-                ctx.0,
-                policy.store.pointer(),
-                leaf.borrow_ref(),
-                untrusted.pointer(),
-            ) != 1
-            {
-                return Err(internal());
-            }
+        // `ctx` borrows `leaf`, `untrusted` and the store, and is dropped before them.
+        let mut ctx = StoreCtx::new().ok_or_else(internal)?;
+        if !ctx.init(&self.policy.store, &leaf, Some(&untrusted)) {
+            return Err(internal());
         }
         self.run_checks(&ctx)
     }
@@ -418,10 +384,10 @@ impl Verifier {
     /// decides, with the DANE records and the callbacks. Without a match, it reports
     /// `X509_V_ERR_RPK_UNTRUSTED`. The key is kept for `SSL_get0_peer_rpk`, as OpenSSL keeps it.
     fn check_raw(&self, spki: &CertificateDer<'_>) -> Result<bool, Error> {
-        let _mark = ErrorMark::new();
+        let _mark = err::Mark::new();
         self.state.forget_peer();
         let internal = || Error::General("cannot set up raw public key verification".to_string());
-        if !crate::rpk::supported() {
+        if !checks_raw_keys() {
             return Err(internal());
         }
         let key = EvpPkey::from_public_key_info(spki.as_ref())
@@ -432,13 +398,10 @@ impl Verifier {
             key: key.clone(),
         }));
         let raw = key.borrow_ref();
-        let ctx = StoreCtx::new().ok_or_else(internal)?;
+        let mut ctx = StoreCtx::new().ok_or_else(internal)?;
         // SAFETY: `raw` is the key that `key` owns, and `key` moves into the verify state below
-        // without changing the pointer. `ctx` is freed before this function returns, and
-        // `policy.store` lives as long as `self`.
-        let initialised =
-            unsafe { crate::rpk::init_store_ctx(ctx.0, self.policy.store.pointer(), raw) };
-        if !initialised {
+        // without changing the pointer. `ctx` is freed before this function returns.
+        if !unsafe { ctx.init_raw_key(&self.policy.store, raw) } {
             return Err(internal());
         }
         // As OpenSSL does: a client keeps the key whatever the check says, and a server keeps it
@@ -460,63 +423,60 @@ impl Verifier {
 
     /// The checks that `ssl_verify_internal` makes once `ctx` is set up: the DANE state, the purpose,
     /// the parameters, the callbacks and the verification. It records the result and the chain.
-    fn run_checks(&self, ctx: &StoreCtx) -> Result<bool, Error> {
+    fn run_checks(&self, ctx: &StoreCtx<'_>) -> Result<bool, Error> {
         let internal = || Error::General("cannot set up certificate verification".to_string());
         let policy = &self.policy;
 
-        // SAFETY: `ctx` is set up by the caller, and the pointers it gets live as long as `self`,
-        // which owns the connection's parameters and DANE state.
-        let accepted = unsafe {
-            let param = X509_STORE_CTX_get0_param(ctx.0);
-            X509_VERIFY_PARAM_set_auth_level(param, policy.security_level);
+        let param = ctx.param();
+        param.set_auth_level(policy.security_level);
 
-            if X509_STORE_CTX_set_ex_data(ctx.0, ssl_ex_data_index(), policy.ssl.cast()) != 1 {
-                return Err(internal());
+        if !ctx.set_ex_data(ssl_ex_data_index(), policy.ssl.cast()) {
+            return Err(internal());
+        }
+
+        // As `ssl_verify_internal` does: with TLSA records, libcrypto matches the chain against
+        // them, before the application's callbacks see the result.
+        // SAFETY: `policy.dane` is the connection's DANE state, which lives as long as `self`.
+        unsafe {
+            if crate::libcrypto::dane::enabled(policy.dane) {
+                crate::libcrypto::dane::reset_for_verify(policy.dane);
+                ctx.attach_dane(policy.dane);
             }
+        }
 
-            // As `ssl_verify_internal` does: with TLSA records, libcrypto matches the chain against
-            // them, before the application's callbacks see the result.
-            if crate::dane::enabled(policy.dane) {
-                crate::dane::reset_for_verify(policy.dane);
-                crate::dane::attach(ctx.0, policy.dane);
-            }
-
-            let purpose = match policy.peer_is_client {
-                true => c"ssl_client",
-                false => c"ssl_server",
-            };
-            X509_STORE_CTX_set_default(ctx.0, purpose.as_ptr());
-
-            // Anything the application set on the connection wins over those defaults.
-            if X509_VERIFY_PARAM_set1(param, policy.param) != 1 {
-                return Err(internal());
-            }
-            if let Some(name) = &policy.only_name {
-                if openssl_sys::X509_VERIFY_PARAM_set1_host(param, name.as_ptr(), 0) != 1 {
-                    return Err(internal());
-                }
-            }
-
-            if policy.callback.is_some() {
-                X509_STORE_CTX_set_verify_cb(ctx.0, policy.callback);
-            }
-
-            let accepted = match policy.chain_callback.cb {
-                Some(callback) => callback(ctx.0, policy.chain_callback.context),
-                None => X509_verify_cert(ctx.0),
-            } > 0;
-
-            self.state
-                .set_result(X509_STORE_CTX_get_error(ctx.0) as i64);
-            let chain = X509_STORE_CTX_get1_chain(ctx.0);
-            self.state
-                .set_chain((!chain.is_null()).then(|| OwnedX509Stack::new(chain)));
-
-            // So that `SSL_get0_peername` can say which name matched.
-            X509_VERIFY_PARAM_move_peername(policy.param, param);
-            accepted
+        let purpose = match policy.peer_is_client {
+            true => c"ssl_client",
+            false => c"ssl_server",
         };
+        ctx.set_default(purpose);
 
+        // Anything the application set on the connection wins over those defaults.
+        // SAFETY: `policy.param` is the connection's parameters, which live as long as `self`.
+        if !unsafe { param.copy_from(policy.param) } {
+            return Err(internal());
+        }
+        if let Some(name) = &policy.only_name {
+            if !param.set_host(name) {
+                return Err(internal());
+            }
+        }
+
+        if policy.callback.is_some() {
+            ctx.set_verify_cb(policy.callback);
+        }
+
+        // SAFETY: the callback gets the context, which `ctx` keeps, and the application's argument.
+        let accepted = match policy.chain_callback.cb {
+            Some(callback) => unsafe { callback(ctx.as_ptr(), policy.chain_callback.context) },
+            None => ctx.verify_cert(),
+        } > 0;
+
+        self.state.set_result(ctx.error_code() as i64);
+        self.state.set_chain(ctx.chain());
+
+        // So that `SSL_get0_peername` can say which name matched.
+        // SAFETY: `policy.param` is the connection's parameters, which live as long as `self`.
+        unsafe { param.move_peername_to(policy.param) };
         Ok(accepted)
     }
 
@@ -559,8 +519,8 @@ impl Verifier {
         if self.state.result() != X509_V_OK as i64 {
             return Ok(());
         }
-        // SAFETY: the chain belongs to the verify state, and `issuer_in` only reads it.
-        let Some(issuer) = (unsafe { ct::issuer_in(chain.cast()) }) else {
+        // SAFETY: the chain belongs to the verify state, and `chain_issuer` only reads it.
+        let Some(issuer) = (unsafe { chain_issuer(chain) }) else {
             return Ok(());
         };
         // SAFETY: `policy.dane` is the connection's DANE state, which outlives this check.
@@ -591,7 +551,11 @@ impl Verifier {
     /// of a name, of DANE or of a key size is `bad_certificate`, and every other result is
     /// `certificate_unknown`, the table's last entry.
     fn raw_rejection(&self) -> Error {
-        use openssl_sys::*;
+        use crate::libcrypto::types::{
+            X509_V_ERR_DANE_NO_MATCH, X509_V_ERR_EE_KEY_TOO_SMALL, X509_V_ERR_EMAIL_MISMATCH,
+            X509_V_ERR_HOSTNAME_MISMATCH, X509_V_ERR_INVALID_CALL, X509_V_ERR_IP_ADDRESS_MISMATCH,
+            X509_V_ERR_OUT_OF_MEM, X509_V_ERR_STORE_LOOKUP, X509_V_ERR_UNSPECIFIED,
+        };
         let error = match self.state.result() as c_int {
             X509_V_ERR_DANE_NO_MATCH
             | X509_V_ERR_EE_KEY_TOO_SMALL
@@ -625,7 +589,7 @@ impl Verifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        let _mark = ErrorMark::new();
+        let _mark = err::Mark::new();
         // The signature has to be by the key that was checked, and by no other.
         let Some(checked) = self
             .state
@@ -806,7 +770,7 @@ impl ServerCertVerifier for Verifier {
                 }
             }
             // As OpenSSL does. The result stays available from `SSL_get_verify_result`.
-            unsafe { ERR_clear_error() };
+            err::clear();
             // Certificate transparency, after the stapled response, as OpenSSL checks it at the end of the
             // server's first flight. Its errors stay on the queue, as OpenSSL's do.
             if !self.policy.peer_is_client {
@@ -859,7 +823,7 @@ impl ServerCertVerifier for Verifier {
     ) -> Result<ServerCertVerified, Error> {
         // A alert left by an earlier handshake is not for this one.
         self.state.take_ct_alert();
-        let _mark = ErrorMark::new();
+        let _mark = err::Mark::new();
         // There is no OCSP response, and no certificate transparency, for a raw key.
         let accepted = self.check_raw(spki)?;
         if accepted || !self.policy.mode.client_must_verify_server() {
@@ -931,7 +895,7 @@ impl ClientCertVerifier for Verifier {
         spki: &CertificateDer<'_>,
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        let _mark = ErrorMark::new();
+        let _mark = err::Mark::new();
         match self.check_raw(spki)? {
             true => Ok(ClientCertVerified::assertion()),
             false => Err(self.raw_rejection()),
@@ -949,21 +913,6 @@ impl Verifier {
     }
 }
 
-struct StoreCtx(*mut X509_STORE_CTX);
-
-impl StoreCtx {
-    fn new() -> Option<Self> {
-        let raw = unsafe { X509_STORE_CTX_new() };
-        (!raw.is_null()).then_some(Self(raw))
-    }
-}
-
-impl Drop for StoreCtx {
-    fn drop(&mut self) {
-        unsafe { X509_STORE_CTX_free(self.0) };
-    }
-}
-
 /// The chain OpenSSL sends for a certificate configured without one: as much of it as
 /// `store` can complete. Nothing is verified, so the root comes with it if it is there.
 pub fn build_chain(
@@ -971,43 +920,30 @@ pub fn build_chain(
     end_entity: &CertificateDer<'_>,
 ) -> Option<Vec<CertificateDer<'static>>> {
     let leaf = OwnedX509::parse_der(end_entity.as_ref())?;
-    let ctx = StoreCtx::new()?;
-    // SAFETY: `ctx` borrows `store` and `leaf`, which outlive it.
-    let chain = unsafe {
-        if X509_STORE_CTX_init(ctx.0, store.pointer(), leaf.borrow_ref(), ptr::null_mut()) != 1 {
-            return None;
-        }
-        // It is expected to fail, for example for want of the root.
-        X509_verify_cert(ctx.0);
-        ERR_clear_error();
-        X509_STORE_CTX_get1_chain(ctx.0)
-    };
-    let chain = (!chain.is_null()).then(|| OwnedX509Stack::new(chain))?;
+    let mut ctx = StoreCtx::new()?;
+    if !ctx.init(store, &leaf, None) {
+        return None;
+    }
+    // It is expected to fail, for example for want of the root.
+    ctx.verify_cert();
+    err::clear();
+    let chain = ctx.chain()?;
     Some(chain.to_rustls()).filter(|chain| !chain.is_empty())
-}
-
-/// Where callbacks find the `SSL` in an `X509_STORE_CTX`, or -1 if there is no room for it.
-pub fn ssl_ex_data_index() -> c_int {
-    const CRYPTO_EX_INDEX_X509_STORE_CTX: c_int = 5;
-    static INDEX: OnceLock<c_int> = OnceLock::new();
-
-    *INDEX.get_or_init(|| unsafe {
-        CRYPTO_get_ex_new_index(
-            CRYPTO_EX_INDEX_X509_STORE_CTX,
-            0,
-            c"SSL for verify callback".as_ptr() as *mut c_void,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    })
 }
 
 /// Choose the rustls error that sends the alert OpenSSL would send for `result`.
 ///
 /// See `ssl_x509err2alert` in OpenSSL's `ssl/statem/statem_lib.c`.
 fn certificate_error(result: c_int) -> CertificateError {
-    use openssl_sys::*;
+    use crate::libcrypto::types::{
+        X509_V_ERR_CERT_CHAIN_TOO_LONG, X509_V_ERR_CERT_HAS_EXPIRED, X509_V_ERR_CERT_REVOKED,
+        X509_V_ERR_CERT_SIGNATURE_FAILURE, X509_V_ERR_CRL_HAS_EXPIRED,
+        X509_V_ERR_CRL_SIGNATURE_FAILURE, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT,
+        X509_V_ERR_INVALID_CA, X509_V_ERR_INVALID_PURPOSE, X509_V_ERR_PATH_LENGTH_EXCEEDED,
+        X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, X509_V_ERR_UNABLE_TO_GET_CRL,
+        X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT,
+        X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE,
+    };
 
     match result {
         X509_V_ERR_CERT_HAS_EXPIRED | X509_V_ERR_CRL_HAS_EXPIRED => CertificateError::Expired,
@@ -1029,36 +965,4 @@ fn certificate_error(result: c_int) -> CertificateError {
         // The rest are `bad_certificate`, which this one sends.
         _ => CertificateError::NotValidForName,
     }
-}
-
-extern "C" {
-    fn CRYPTO_get_ex_new_index(
-        class_index: c_int,
-        argl: core::ffi::c_long,
-        argp: *mut c_void,
-        new_func: *mut c_void,
-        dup_func: *mut c_void,
-        free_func: *mut c_void,
-    ) -> c_int;
-    fn X509_STORE_CTX_init(
-        ctx: *mut X509_STORE_CTX,
-        store: *mut X509_STORE,
-        leaf: *mut openssl_sys::X509,
-        chain: *mut openssl_sys::stack_st_X509,
-    ) -> c_int;
-    fn X509_STORE_CTX_get0_param(ctx: *mut X509_STORE_CTX) -> *mut X509_VERIFY_PARAM;
-    fn X509_STORE_CTX_get1_chain(ctx: *mut X509_STORE_CTX) -> *mut openssl_sys::stack_st_X509;
-    fn X509_STORE_CTX_set_default(
-        ctx: *mut X509_STORE_CTX,
-        name: *const core::ffi::c_char,
-    ) -> c_int;
-    fn X509_STORE_CTX_set_ex_data(
-        ctx: *mut X509_STORE_CTX,
-        index: c_int,
-        data: *mut c_void,
-    ) -> c_int;
-    fn X509_STORE_CTX_set_verify_cb(ctx: *mut X509_STORE_CTX, callback: SSL_verify_cb);
-    fn X509_VERIFY_PARAM_set1(to: *mut X509_VERIFY_PARAM, from: *const X509_VERIFY_PARAM) -> c_int;
-    fn X509_VERIFY_PARAM_set_auth_level(param: *mut X509_VERIFY_PARAM, level: c_int);
-    fn X509_VERIFY_PARAM_move_peername(to: *mut X509_VERIFY_PARAM, from: *mut X509_VERIFY_PARAM);
 }

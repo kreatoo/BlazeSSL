@@ -8,11 +8,10 @@ use core::ffi::{c_char, c_int, c_uchar, c_uint};
 use core::ptr;
 use std::ffi::CString;
 
-use openssl_sys::EVP_MD;
-
 use super::*;
 use crate::error::{self, Error};
 use crate::ffi::{clone_arc, cstr_from_ptr};
+use crate::libcrypto::types::EVP_MD;
 use crate::psk::PSK_MAX_IDENTITY_LEN;
 use crate::session;
 

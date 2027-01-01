@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::ctrl_support::{self, ParsedGroups};
+use crate::libcrypto::{evp_pkey, stack};
 use crate::ticket::{TicketKeyCb, TICKET_KEYS_LEN};
 use crate::SSL_OP_CIPHER_SERVER_PREFERENCE;
 use rustls::crypto::SupportedKxGroup;
@@ -223,14 +224,8 @@ fn group_from_ec_key(parg: *mut c_void) -> Result<&'static dyn SupportedKxGroup,
     if parg.is_null() {
         return Err(Error::null_pointer());
     }
-    let nid = unsafe {
-        let key = parg as *const openssl_sys::EC_KEY;
-        let group = openssl_sys::EC_KEY_get0_group(key);
-        if group.is_null() {
-            return Err(Error::not_supported("EC_KEY without group"));
-        }
-        openssl_sys::EC_GROUP_get_curve_name(group)
-    };
+    let nid = unsafe { evp_pkey::curve_of_ec_key(parg.cast()) }
+        .ok_or_else(|| Error::not_supported("EC_KEY without group"))?;
     ctrl_support::group_from_nid(nid)
 }
 
@@ -653,17 +648,7 @@ entry! {
                     .extra_chain_certs
                     .get_or_insert_with(OwnedX509Stack::empty);
                 // Takes ownership of the caller's X509 reference.
-                let pushed = unsafe {
-                    openssl_sys::OPENSSL_sk_push(
-                        stack.pointer() as *mut openssl_sys::OPENSSL_STACK,
-                        parg,
-                    )
-                };
-                if pushed > 0 {
-                    1
-                } else {
-                    0
-                }
+                c_long::from(unsafe { stack::push(stack.pointer(), parg) })
             }
             SSL_CTRL_GET_EXTRA_CHAIN_CERTS => {
                 let mut c = ctx.get_mut();
@@ -744,18 +729,10 @@ entry! {
                 let max = ctx.get().get_max_protocol_version();
                 let names =
                     ctrl_support::implemented_group_names(larg != 0, max == 0 || max >= 0x0304);
-                let stack = parg as *mut openssl_sys::OPENSSL_STACK;
-                let mut ok = true;
-                for name in names {
-                    let pushed = unsafe {
-                        openssl_sys::OPENSSL_sk_push(stack, name.as_ptr() as *const c_void)
-                    };
-                    if pushed <= 0 {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok as c_long
+                let ok = names
+                    .iter()
+                    .all(|name| unsafe { stack::push(parg, name.as_ptr().cast()) });
+                c_long::from(ok)
             }
             _ => {
                 log::warn!("unimplemented SSL_CTX_ctrl(..., {cmd}, {larg}, ...)");

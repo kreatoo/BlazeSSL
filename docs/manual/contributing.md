@@ -33,10 +33,10 @@ This example shows the steps with `SSL_certs_clear`. The function is in `src/ent
 
 ## DANE
 
-The DANE state is in `src/dane.rs`. It uses the layout of OpenSSL's `include/internal/dane.h`, which is not public. Three places depend on it:
+The DANE state is in `src/libcrypto/dane.rs`. It uses the layout of OpenSSL's `include/internal/dane.h`, which is not public. Three places depend on it:
 
-- The `const` asserts at the top of `src/dane.rs`. They check the size and the offsets. A change fails the build.
-- `KNOWN_LIBCRYPTO_VERSIONS` in `src/dane.rs`. It is the range of libcrypto releases whose layout was checked: 3.0 to 4.1. Change it only after you check the headers of a new release. The functions that turn DANE on refuse any other release.
+- The `const` asserts in `src/libcrypto/sys/dane.rs`. They check the size and the offsets. A change fails the build.
+- `KNOWN_LIBCRYPTO_VERSIONS` in `src/libcrypto/dane.rs`. It is the range of libcrypto releases whose layout was checked: 3.0 to 4.1. Change it only after you check the headers of a new release. The functions that turn DANE on refuse any other release.
 - `tests/dane.c` prints the offsets of its own copy of the structs, and `dane_tlsa` runs OpenSSL's data. A layout change in OpenSSL shows there.
 
 ## Add or change a crypto engine
@@ -62,7 +62,7 @@ Do not change a comparison to hide a difference. Fix it, or record it in `compat
 - Comparison tests. `tests/compare.rs` builds a C program in `tests/`. It runs the program against OpenSSL and against BlazeSSL. The output must be the same. These tests need the built library, and `make integration` runs them. A case that needs a part which the engine lacks is skipped in both runs, and prints why. See the engine section above. `make ENGINE=ring integration` runs the same tests with the ring engine.
 - Integration tests. `tests/runner.rs` runs the C programs with a client and a server. The tests are ignored by default. `make integration` runs them.
 - Program tests. The scripts in `ci/programs/` run the TLS tests of real programs. Each script runs them with OpenSSL and with BlazeSSL. `ci/test.sh` runs the tests in a container.
-- Miri tests. CI runs `cargo miri test`. Miri cannot run C code, so `src/miri.rs` has Rust versions of the libcrypto functions that the library calls. Only Miri builds use that module. CI sets `MIRIFLAGS=-Zmiri-disable-isolation`, because session expiry reads the clock.
+- Miri tests. CI runs `cargo miri test`. Miri cannot run C code, so `src/libcrypto/miri.rs` has Rust versions of the libcrypto functions that the library calls. Only Miri builds use that module. CI sets `MIRIFLAGS=-Zmiri-disable-isolation`, because session expiry reads the clock.
 
 ## Formatting and checks
 
@@ -76,6 +76,7 @@ Do not change a comparison to hide a difference. Fix it, or record it in `compat
 ## Scripts
 
 - `admin/check-engine-names.py` fails if a file outside `src/engine` names a crypto backend in code. CI runs it.
+- `admin/check-libcrypto-calls.py` fails if a file outside `src/libcrypto` declares a C function or uses the crate `openssl-sys`. CI runs it.
 - `admin/matrix.py` writes the function matrix. The table lists each function, the programs that use it, and whether it is written. It reads the links from `abi/openssl-manpages.txt`.
 - `admin/scan-programs.py` lists the functions that installed programs use. It is the source of the counts in the [plan](https://kreatoo.github.io/BlazeSSL/ssl/manual/plan/index.html).
 

@@ -7,15 +7,77 @@
 use core::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_void, CStr};
 use core::{ptr, slice};
 
-use openssl_sys::{
-    d2i_X509, i2d_X509, stack_st_X509, stack_st_X509_NAME, OPENSSL_free, OPENSSL_sk_new_null,
-    OPENSSL_sk_num, OPENSSL_sk_push, OPENSSL_sk_value, X509_STORE_free, X509_STORE_new, X509_free,
-    EVP_PKEY, OPENSSL_STACK, X509, X509_STORE, X509_VERIFY_PARAM,
-};
 use rustls::pki_types::CertificateDer;
 
 use crate::error::{self, Error};
-use crate::evp_pkey::EvpPkey;
+use crate::libcrypto::err;
+use crate::libcrypto::evp_pkey::EvpPkey;
+#[cfg(ossl_abi = "4")]
+use crate::libcrypto::sys::X509_VERIFY_PARAM_add1_ip_asc;
+use crate::libcrypto::sys::{
+    a2i_IPADDRESS, d2i_X509, d2i_X509_NAME, i2d_X509, i2d_X509_NAME, i2d_X509_PUBKEY,
+    stack_st_X509, stack_st_X509_NAME, ASN1_OCTET_STRING_free, ERR_pop_to_mark, ERR_set_mark,
+    OPENSSL_free, OPENSSL_sk_dup, OPENSSL_sk_new, OPENSSL_sk_new_null, OPENSSL_sk_num,
+    OPENSSL_sk_pop_free, OPENSSL_sk_push, OPENSSL_sk_value, X509LookupMethod, X509_LOOKUP_ctrl,
+    X509_LOOKUP_file, X509_LOOKUP_hash_dir, X509_LOOKUP_store, X509_NAME_cmp, X509_NAME_dup,
+    X509_NAME_free, X509_STORE_add_lookup, X509_STORE_free, X509_STORE_load_file,
+    X509_STORE_load_path, X509_STORE_load_store, X509_STORE_new, X509_STORE_set_default_paths,
+    X509_STORE_up_ref, X509_VERIFY_PARAM_add1_host, X509_VERIFY_PARAM_free,
+    X509_VERIFY_PARAM_get0_email, X509_VERIFY_PARAM_get0_host, X509_VERIFY_PARAM_get0_peername,
+    X509_VERIFY_PARAM_get1_ip_asc, X509_VERIFY_PARAM_get_depth, X509_VERIFY_PARAM_get_hostflags,
+    X509_VERIFY_PARAM_inherit, X509_VERIFY_PARAM_new, X509_VERIFY_PARAM_set1,
+    X509_VERIFY_PARAM_set1_host, X509_VERIFY_PARAM_set1_ip, X509_VERIFY_PARAM_set1_ip_asc,
+    X509_VERIFY_PARAM_set_depth, X509_VERIFY_PARAM_set_hostflags, X509_VERIFY_PARAM_set_purpose,
+    X509_VERIFY_PARAM_set_trust, X509_check_private_key, X509_free, X509_get0_pubkey,
+    X509_get_X509_PUBKEY, X509_get_extension_flags, X509_get_signature_info, X509_get_subject_name,
+    X509_up_ref, OPENSSL_STACK, X509, X509_NAME, X509_STORE, X509_VERIFY_PARAM,
+};
+
+/// What is known about the signature of a certificate, for the security callback.
+pub struct SignatureInfo {
+    /// The certificate is signed with its own key.
+    pub self_signed: bool,
+    /// The number of the digest, or zero.
+    pub digest_nid: c_int,
+    /// The number of the key type, or zero.
+    pub key_nid: c_int,
+    /// The strength of the signature, or -1 if it is not known.
+    pub security_bits: c_int,
+}
+
+impl SignatureInfo {
+    /// # Safety
+    /// `cert` is a valid certificate.
+    pub unsafe fn of(cert: *const X509) -> Self {
+        /// `EXFLAG_SS`
+        const SELF_SIGNED: u32 = 0x2000;
+        let mut info = Self {
+            self_signed: X509_get_extension_flags(cert) & SELF_SIGNED != 0,
+            digest_nid: 0,
+            key_nid: 0,
+            security_bits: 0,
+        };
+        let found = X509_get_signature_info(
+            cert,
+            &mut info.digest_nid,
+            &mut info.key_nid,
+            &mut info.security_bits,
+            ptr::null_mut(),
+        );
+        if found != 1 {
+            info.security_bits = -1;
+        }
+        info
+    }
+}
+
+/// A copy of a C string, or `None` for null.
+///
+/// # Safety
+/// `raw` is null or a valid string.
+unsafe fn text(raw: *const c_char) -> Option<Vec<u8>> {
+    (!raw.is_null()).then(|| CStr::from_ptr(raw).to_bytes().to_vec())
+}
 
 /// Safe, owning wrapper around an OpenSSL `STACK_OF(X509)` object.
 ///
@@ -153,10 +215,6 @@ impl Drop for OwnedX509Stack {
         }
     }
 }
-
-/// An X.509 distinguished name, owned by the stack or wrapper below.
-#[allow(non_camel_case_types)]
-pub enum X509_NAME {}
 
 /// Safe, owning wrapper around an OpenSSL `STACK_OF(X509_NAME)` object.
 ///
@@ -619,6 +677,41 @@ impl OwnedVerifyParam {
         unsafe { X509_VERIFY_PARAM_set_hostflags(self.raw, flags) }
     }
 
+    pub fn host_flags(&self) -> c_uint {
+        unsafe { X509_VERIFY_PARAM_get_hostflags(self.raw) }
+    }
+
+    /// The names that a certificate must have one of.
+    pub fn hosts(&self) -> Vec<Vec<u8>> {
+        // Asking for what is not there can raise an error.
+        let _mark = err::Mark::new();
+        (0..)
+            .map_while(|index| {
+                // SAFETY: a name is null, or a string that lives as long as the parameters.
+                unsafe { text(X509_VERIFY_PARAM_get0_host(self.raw, index)) }
+            })
+            .collect()
+    }
+
+    /// The address that a certificate must have. libcrypto only shows the first one.
+    pub fn ip(&self) -> Option<Vec<u8>> {
+        let _mark = err::Mark::new();
+        // SAFETY: the string is ours, and is freed after the copy.
+        unsafe {
+            let raw = X509_VERIFY_PARAM_get1_ip_asc(self.raw);
+            let copy = text(raw);
+            OPENSSL_free(raw.cast());
+            copy
+        }
+    }
+
+    /// The email address that a certificate must have.
+    pub fn email(&self) -> Option<Vec<u8>> {
+        let _mark = err::Mark::new();
+        // SAFETY: as in `hosts`.
+        unsafe { text(X509_VERIFY_PARAM_get0_email(self.raw)) }
+    }
+
     /// The name in the peer's certificate that matched. We retain ownership.
     pub fn peer_name(&self) -> *const c_char {
         unsafe { X509_VERIFY_PARAM_get0_peername(self.raw) }
@@ -720,86 +813,3 @@ unsafe impl Send for OwnedX509Name {}
 
 unsafe impl Send for OwnedX509Store {}
 unsafe impl Sync for OwnedX509Store {}
-
-extern "C" {
-    /// XXX: these missing from openssl-sys(?) investigate why that is.
-    fn OPENSSL_sk_pop_free(
-        st: *mut OPENSSL_STACK,
-        func: Option<unsafe extern "C" fn(arg1: *mut c_void)>,
-    );
-    fn OPENSSL_sk_dup(st: *const OPENSSL_STACK) -> *mut OPENSSL_STACK;
-    fn OPENSSL_sk_new(
-        comp: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
-    ) -> *mut OPENSSL_STACK;
-    fn X509_NAME_dup(a: *const X509_NAME) -> *mut X509_NAME;
-    fn X509_NAME_free(a: *mut X509_NAME);
-    fn X509_NAME_cmp(a: *const X509_NAME, b: *const X509_NAME) -> c_int;
-    fn i2d_X509_NAME(a: *const X509_NAME, out: *mut *mut c_uchar) -> c_int;
-    fn d2i_X509_NAME(
-        a: *mut *mut X509_NAME,
-        inp: *mut *const c_uchar,
-        len: c_long,
-    ) -> *mut X509_NAME;
-    fn X509_get_subject_name(a: *const X509) -> *const X509_NAME;
-    fn X509_check_private_key(cert: *const X509, key: *const EVP_PKEY) -> c_int;
-    fn X509_get_X509_PUBKEY(x: *const X509) -> *const c_void;
-    fn i2d_X509_PUBKEY(key: *const c_void, out: *mut *mut c_uchar) -> c_int;
-    fn X509_up_ref(x: *mut X509) -> c_int;
-    fn X509_STORE_up_ref(xs: *mut X509_STORE) -> c_int;
-    fn X509_STORE_load_file(xs: *mut X509_STORE, file: *const c_char) -> c_int;
-    fn X509_STORE_load_path(xs: *mut X509_STORE, path: *const c_char) -> c_int;
-    fn X509_STORE_load_store(xs: *mut X509_STORE, uri: *const c_char) -> c_int;
-    fn X509_STORE_set_default_paths(xs: *mut X509_STORE) -> c_int;
-    fn X509_STORE_add_lookup(xs: *mut X509_STORE, method: *mut X509LookupMethod)
-        -> *mut X509Lookup;
-    fn X509_LOOKUP_file() -> *mut X509LookupMethod;
-    fn X509_LOOKUP_hash_dir() -> *mut X509LookupMethod;
-    fn X509_LOOKUP_store() -> *mut X509LookupMethod;
-    fn X509_LOOKUP_ctrl(
-        lookup: *mut X509Lookup,
-        command: c_int,
-        argc: *const c_char,
-        argl: c_long,
-        ret: *mut *mut c_char,
-    ) -> c_int;
-    fn ERR_set_mark() -> c_int;
-    fn ERR_pop_to_mark() -> c_int;
-    fn X509_VERIFY_PARAM_new() -> *mut X509_VERIFY_PARAM;
-    fn X509_VERIFY_PARAM_free(param: *mut X509_VERIFY_PARAM);
-    fn X509_VERIFY_PARAM_inherit(
-        to: *mut X509_VERIFY_PARAM,
-        from: *const X509_VERIFY_PARAM,
-    ) -> c_int;
-    fn X509_VERIFY_PARAM_set1(to: *mut X509_VERIFY_PARAM, from: *const X509_VERIFY_PARAM) -> c_int;
-    fn X509_VERIFY_PARAM_set_purpose(param: *mut X509_VERIFY_PARAM, purpose: c_int) -> c_int;
-    fn X509_VERIFY_PARAM_set_trust(param: *mut X509_VERIFY_PARAM, trust: c_int) -> c_int;
-    fn X509_VERIFY_PARAM_set_hostflags(param: *mut X509_VERIFY_PARAM, flags: c_uint);
-    fn X509_VERIFY_PARAM_get0_peername(param: *const X509_VERIFY_PARAM) -> *const c_char;
-    fn X509_VERIFY_PARAM_get_depth(param: *const X509_VERIFY_PARAM) -> c_int;
-    fn X509_VERIFY_PARAM_set_depth(param: *mut X509_VERIFY_PARAM, depth: c_int);
-    fn X509_VERIFY_PARAM_set1_host(
-        param: *mut X509_VERIFY_PARAM,
-        name: *const c_char,
-        name_len: usize,
-    ) -> c_int;
-    fn X509_VERIFY_PARAM_set1_ip(
-        param: *mut X509_VERIFY_PARAM,
-        ip: *const c_uchar,
-        len: usize,
-    ) -> c_int;
-    fn X509_VERIFY_PARAM_get1_ip_asc(param: *mut X509_VERIFY_PARAM) -> *mut c_char;
-    fn X509_VERIFY_PARAM_add1_host(
-        param: *mut X509_VERIFY_PARAM,
-        name: *const c_char,
-        len: usize,
-    ) -> c_int;
-    #[cfg(ossl_abi = "4")]
-    fn X509_VERIFY_PARAM_add1_ip_asc(param: *mut X509_VERIFY_PARAM, ip: *const c_char) -> c_int;
-    fn a2i_IPADDRESS(address: *const c_char) -> *mut c_void;
-    fn ASN1_OCTET_STRING_free(string: *mut c_void);
-    fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509_VERIFY_PARAM, ip: *const c_char) -> c_int;
-    fn X509_get0_pubkey(x: *const X509) -> *mut EVP_PKEY;
-}
-
-pub enum X509Lookup {}
-pub enum X509LookupMethod {}

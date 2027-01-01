@@ -5,15 +5,16 @@
 //! The keys are made and read by libcrypto, as OpenSSL does, so nothing here depends on the crypto
 //! engine. The client half, which needs HPKE from the engine, is in `client.rs`.
 
-use core::ffi::{c_char, c_int, c_void};
-use std::ffi::{CStr, CString};
+use core::ffi::{c_int, c_void};
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::bio::BIO;
-use openssl_sys::EVP_PKEY;
-
 use crate::error::{Error, ERR_R_INTERNAL_ERROR, PASSED_INVALID_ARGUMENT};
+use crate::libcrypto;
+use crate::libcrypto::evp_pkey::EvpPkey;
+use crate::libcrypto::hpke;
+use crate::libcrypto::types::{Suite, BIO, EVP_PKEY};
 
 /// `OSSL_ECH_RFC9849_VERSION`, the only ECHConfig version that OpenSSL 4.0 supports.
 pub const VERSION: u16 = 0xfe0d;
@@ -25,8 +26,6 @@ const MAX_ECHCONFIG_LEN: usize = 1500;
 const MAX_PUBLIC_NAME: usize = 255;
 /// `OSSL_ECH_MAX_ECHCONFIGEXT_LEN`
 const MAX_EXTENSION_LEN: usize = 512;
-/// `OSSL_ECH_CRYPTO_VAR_SIZE`: the largest public key that is read or made.
-const CRYPTO_VAR_SIZE: usize = 2048;
 /// `OSSL_HPKE_AEAD_ID_EXPORTONLY`
 const AEAD_EXPORT_ONLY: u16 = 0xffff;
 /// `SSL_R_ECH_DECODE_ERROR`
@@ -36,64 +35,15 @@ pub const BAD_EXTENSION: c_int = 425;
 /// The PEM label of ECHConfig, `PEM_STRING_ECHCONFIG`
 const PEM_LABEL: &str = "ECHCONFIG";
 
-/// `OSSL_HPKE_SUITE`: a KEM, a KDF and an AEAD, as their identifiers.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Suite {
-    pub kem: u16,
-    pub kdf: u16,
-    pub aead: u16,
-}
-
-extern "C" {
-    fn OSSL_HPKE_keygen(
-        suite: Suite,
-        pub_key: *mut u8,
-        pub_len: *mut usize,
-        priv_key: *mut *mut EVP_PKEY,
-        ikm: *const u8,
-        ikm_len: usize,
-        libctx: *mut c_void,
-        propq: *const c_char,
-    ) -> c_int;
-    fn OSSL_HPKE_suite_check(suite: Suite) -> c_int;
-    fn EVP_PKEY_get1_encoded_public_key(pkey: *mut EVP_PKEY, ppub: *mut *mut u8) -> usize;
-    fn OSSL_HPKE_str2suite(text: *const c_char, suite: *mut Suite) -> c_int;
-    fn BIO_read_ex(bio: *mut BIO, data: *mut c_void, len: usize, read: *mut usize) -> c_int;
-    fn PEM_read_bio(
-        bio: *mut openssl_sys::BIO,
-        name: *mut *mut c_char,
-        header: *mut *mut c_char,
-        data: *mut *mut u8,
-        len: *mut std::ffi::c_long,
-    ) -> c_int;
-    fn PEM_read_bio_PrivateKey_ex(
-        bio: *mut openssl_sys::BIO,
-        key: *mut *mut EVP_PKEY,
-        cb: *mut c_void,
-        u: *mut c_void,
-        libctx: *mut c_void,
-        propq: *const c_char,
-    ) -> *mut EVP_PKEY;
-}
-
 /// `OSSL_HPKE_suite_check`: whether libcrypto has the suite.
 pub fn suite_supported(suite: Suite) -> bool {
-    // Safety: a plain value in, no pointers.
-    unsafe { OSSL_HPKE_suite_check(suite) == 1 }
+    hpke::suite_supported(suite)
 }
 
 /// `OSSL_HPKE_str2suite`: a suite from its text, such as `x25519,hkdf-sha256,aes-128-gcm`.
 pub fn str2suite(text: &str) -> Option<Suite> {
     let text = CString::new(text).ok()?;
-    let mut suite = Suite {
-        kem: 0,
-        kdf: 0,
-        aead: 0,
-    };
-    // Safety: the text is NUL-terminated, and the suite is written only on success.
-    let ok = unsafe { OSSL_HPKE_str2suite(text.as_ptr(), &mut suite) };
-    (ok == 1).then_some(suite)
+    hpke::str2suite(&text)
 }
 
 /// Raise `reason` on the error queue, as `ERR_raise` does in OpenSSL.
@@ -102,67 +52,23 @@ fn raise(reason: c_int) {
 }
 
 /// A private key, held as a reference, as `ee->keyshare` is in OpenSSL.
-pub struct Key(*mut EVP_PKEY);
-
-// Safety: an EVP_PKEY is reference counted, and the store only reads it after it is loaded.
-unsafe impl Send for Key {}
-unsafe impl Sync for Key {}
+#[derive(Clone)]
+pub struct Key(EvpPkey);
 
 impl Key {
-    /// Take the reference that `pkey` holds, with no count of its own.
-    fn donated(pkey: *mut EVP_PKEY) -> Option<Self> {
-        (!pkey.is_null()).then_some(Self(pkey))
-    }
-
     /// A new reference to a key that the application holds, or `None` for NULL.
     pub fn new_incref(pkey: *mut EVP_PKEY) -> Option<Self> {
-        if pkey.is_null() {
-            return None;
-        }
-        // Safety: the application's key is live, and the count goes up by one for this reference.
-        unsafe { openssl_sys::EVP_PKEY_up_ref(pkey) };
-        Some(Self(pkey))
+        (!pkey.is_null()).then(|| Self(EvpPkey::new_incref(pkey)))
     }
 
     /// The encoded public key, as `EVP_PKEY_get1_encoded_public_key` gives it: the raw key for X25519,
     /// and the point for an EC key. OpenSSL reads the same bytes when it matches an ECHConfig.
     fn public_bytes(&self) -> Option<Vec<u8>> {
-        let mut out = std::ptr::null_mut::<u8>();
-        // Safety: the key is live, and libcrypto allocates `out`, which is freed below.
-        let len = unsafe { EVP_PKEY_get1_encoded_public_key(self.0, &mut out) };
-        if out.is_null() {
-            return None;
-        }
-        // Safety: libcrypto gave `len` bytes at `out`, which are copied before the buffer is freed.
-        let bytes = (len > 0).then(|| unsafe { std::slice::from_raw_parts(out, len) }.to_vec());
-        // Safety: `out` came from libcrypto's allocator, through OPENSSL_malloc.
-        unsafe { openssl_sys::OPENSSL_free(out.cast()) };
-        bytes
+        hpke::encoded_public(&self.0)
     }
 
     fn matches(&self, other: &Self) -> bool {
-        // Safety: both are live keys.
-        unsafe { openssl_sys::EVP_PKEY_eq(self.0, other.0) == 1 }
-    }
-
-    /// The key itself, for `PEM_write_bio_PrivateKey` and the other libcrypto calls.
-    pub fn as_ptr(&self) -> *mut EVP_PKEY {
-        self.0
-    }
-}
-
-impl Clone for Key {
-    fn clone(&self) -> Self {
-        // Safety: `self.0` is a live key, and the count goes up by one.
-        unsafe { openssl_sys::EVP_PKEY_up_ref(self.0) };
-        Self(self.0)
-    }
-}
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        // Safety: this reference is ours, and is released once.
-        unsafe { openssl_sys::EVP_PKEY_free(self.0) };
+        self.0.is_same_as(&other.0)
     }
 }
 
@@ -316,55 +222,21 @@ pub fn pem_text(label: &str, data: &[u8]) -> String {
 
 /// Read everything that `in` has, until it reads nothing.
 pub fn read_bio(bio: *mut BIO) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let mut read = 0usize;
-        // Safety: `bio` is the application's BIO, and the buffer is `chunk.len()` long.
-        let ok = unsafe { BIO_read_ex(bio, chunk.as_mut_ptr().cast(), chunk.len(), &mut read) };
-        if ok != 1 || read == 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..read]);
-    }
-    data
+    // SAFETY: `bio` is the application's BIO, as the entry point passes it.
+    unsafe { libcrypto::store::read_bio(bio) }
 }
 
 /// The next PEM block of the BIO, with `PEM_read_bio`: its label and its decoded data. The BIO is left
 /// after the block. `None` at the end of the input, or for a block that libcrypto cannot read.
 fn next_pem(bio: *mut BIO) -> Option<(String, Vec<u8>)> {
-    let mut name: *mut c_char = std::ptr::null_mut();
-    let mut header: *mut c_char = std::ptr::null_mut();
-    let mut data: *mut u8 = std::ptr::null_mut();
-    let mut len: std::ffi::c_long = 0;
-    // Safety: the BIO is the application's, and the pointers are written by libcrypto, which
-    // allocates them. They are freed below.
-    let ok = unsafe { PEM_read_bio(bio.cast(), &mut name, &mut header, &mut data, &mut len) };
-    let result = (ok == 1 && !name.is_null() && !data.is_null()).then(|| {
-        // Safety: libcrypto gave `len` bytes at `data`, and `name` is a NUL-terminated string.
-        let label = unsafe { CStr::from_ptr(name) }
-            .to_string_lossy()
-            .into_owned();
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data, usize::try_from(len).unwrap_or(0)) }.to_vec();
-        (label, bytes)
-    });
-    // Safety: the allocations are libcrypto's, and each is freed once.
-    unsafe {
-        openssl_sys::OPENSSL_free(name.cast());
-        openssl_sys::OPENSSL_free(header.cast());
-        openssl_sys::OPENSSL_free(data.cast());
-    }
-    result
+    // SAFETY: `bio` is the application's BIO, as for `read_bio`.
+    unsafe { libcrypto::store::pem_block(bio) }
 }
 
 /// Write `text` to `bio`. Returns false when the BIO refuses it.
 pub fn write_bio(bio: *mut BIO, text: &[u8]) -> bool {
-    let Ok(len) = c_int::try_from(text.len()) else {
-        return false;
-    };
-    // Safety: `bio` is the application's BIO, and the slice is `len` bytes long.
-    unsafe { openssl_sys::BIO_write(bio.cast(), text.as_ptr().cast(), len) == len }
+    // SAFETY: `bio` is the application's BIO, as for `read_bio`.
+    unsafe { libcrypto::store::write_bio(bio, text) }
 }
 
 /// Whether `label` is a private key in a PEM file, as `PEM_read_bio_PrivateKey` accepts them.
@@ -374,31 +246,9 @@ fn is_key_label(label: &str) -> bool {
 
 /// Parse a private key from a PEM block, with libcrypto.
 fn parse_key(block: &[u8], libctx: *mut c_void, propq: Option<&CString>) -> Option<Key> {
-    let Ok(len) = c_int::try_from(block.len()) else {
-        return None;
-    };
-    // Safety: the block is `len` bytes long, and the BIO is freed below.
-    unsafe {
-        let bio = openssl_sys::BIO_new_mem_buf(block.as_ptr().cast(), len);
-        if bio.is_null() {
-            return None;
-        }
-        let propq = propq.map_or(std::ptr::null(), |q| q.as_ptr());
-        let mut pkey = std::ptr::null_mut();
-        let found = PEM_read_bio_PrivateKey_ex(
-            bio,
-            &mut pkey,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            libctx,
-            propq,
-        );
-        openssl_sys::BIO_free_all(bio);
-        if found.is_null() {
-            return None;
-        }
-        Key::donated(found)
-    }
+    // SAFETY: `libctx` is the library context of the store, as the application gave it.
+    let key = unsafe { hpke::key_from_pem(block, libctx, propq.map(CString::as_c_str)) };
+    key.map(Key)
 }
 
 impl Entry {
@@ -658,33 +508,16 @@ impl Store {
             return false;
         }
         let mut config_id = [0u8; 1];
-        // Safety: the buffer is one byte long.
-        if unsafe { openssl_sys::RAND_bytes(config_id.as_mut_ptr(), 1) } != 1 {
+        if !libcrypto::random(&mut config_id) {
             raise(ERR_R_INTERNAL_ERROR);
             return false;
         }
-        let mut public = vec![0u8; CRYPTO_VAR_SIZE];
-        let mut public_len = public.len();
-        let mut key = std::ptr::null_mut();
-        let propq = self.propq.as_ref().map_or(std::ptr::null(), |q| q.as_ptr());
-        // Safety: the buffers are as long as the lengths say, and `key` receives a new reference.
-        let made = unsafe {
-            OSSL_HPKE_keygen(
-                suite,
-                public.as_mut_ptr(),
-                &mut public_len,
-                &mut key,
-                std::ptr::null(),
-                0,
-                self.libctx,
-                propq,
-            )
-        };
-        let Some(key) = Key::donated(key).filter(|_| made == 1) else {
+        // SAFETY: the library context and the query are the store's, as `parse_key` uses them.
+        let made = unsafe { hpke::generate(suite, self.libctx, self.propq.as_deref()) };
+        let Some((public, key)) = made else {
             raise(ERR_R_INTERNAL_ERROR);
             return false;
         };
-        public.truncate(public_len);
         let encoded = encode_config(
             config_id[0],
             version,
@@ -704,7 +537,7 @@ impl Store {
             encoded,
             loaded: now_secs(),
             for_retry: false,
-            key: Some(key),
+            key: Some(Key(key)),
         };
         if !final_checks(&entry) {
             return false;
@@ -909,19 +742,9 @@ impl Store {
         };
         let entry = &self.entries[chosen];
         if let Some(key) = &entry.key {
-            // Safety: `bio` is the application's BIO, and the key is live.
-            let ok = unsafe {
-                openssl_sys::PEM_write_bio_PrivateKey(
-                    bio.cast(),
-                    key.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    None,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 1 {
+            // SAFETY: `bio` is the application's BIO, and the key is live.
+            let ok = unsafe { hpke::write_pem(bio, &key.0) };
+            if !ok {
                 raise(ERR_R_INTERNAL_ERROR);
                 return false;
             }

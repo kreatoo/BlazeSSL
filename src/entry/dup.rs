@@ -8,7 +8,7 @@
 use super::*;
 use crate::cipher_list::CipherConfig;
 use crate::client_session;
-use crate::x509::OwnedX509NameStack;
+use crate::libcrypto::x509::OwnedX509NameStack;
 use crate::Ssl;
 
 entry! {

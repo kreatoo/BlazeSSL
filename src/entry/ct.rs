@@ -109,6 +109,8 @@ entry! {
             Error::null_pointer().raise();
             return 0;
         }
+        // SAFETY: the caller passes a string that lives for the call.
+        let path = unsafe { core::ffi::CStr::from_ptr(path) };
         try_clone_arc!(ctx, 0).get().ctlog.load_file(path)
     }
 }

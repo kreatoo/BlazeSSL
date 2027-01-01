@@ -6,13 +6,12 @@
 use core::ffi::{c_char, c_int, c_uchar, c_void};
 use std::ffi::{CStr, CString};
 
-use openssl_sys::{CRYPTO_malloc, EVP_PKEY};
-
 use super::*;
-use crate::bio::BIO;
 use crate::ech::client;
-use crate::ech::store::{self, Store, Suite};
+use crate::ech::store::{self, Store};
 use crate::error::{from_lib, Error, ERR_R_INTERNAL_ERROR, PASSED_INVALID_ARGUMENT};
+use crate::libcrypto;
+use crate::libcrypto::types::{Suite, BIO, EVP_PKEY};
 use crate::ConnMode;
 use libc::time_t;
 
@@ -31,18 +30,9 @@ fn c_text<'a>(ptr: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
-/// A copy of `bytes` in memory from `CRYPTO_malloc`, which the application frees with `OPENSSL_free`.
+/// A copy of `bytes` and a zero, in memory from libcrypto, which the application frees with `OPENSSL_free`.
 fn c_copy(bytes: &[u8]) -> *mut c_void {
-    // Safety: the allocation is `bytes.len() + 1` long, and is filled before it is returned.
-    unsafe {
-        let out = CRYPTO_malloc(bytes.len() + 1, c"ech.rs".as_ptr(), 0).cast::<u8>();
-        if out.is_null() {
-            return out.cast();
-        }
-        ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
-        *out.add(bytes.len()) = 0;
-        out.cast()
-    }
+    libcrypto::mem::copy(&[bytes, &[0]].concat()).cast()
 }
 
 /// The store of an application's pointer, which is NULL or a live store.

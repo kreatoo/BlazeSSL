@@ -3,18 +3,23 @@
 //! libcrypto reads them, so that every format it knows works, and encrypted keys can ask the
 //! application for a password.
 
-use core::ffi::{c_int, c_long, c_ulong, c_void};
+use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 use std::ffi::CStr;
 
-use openssl_sys::{stack_st_X509, ERR_clear_error, EVP_PKEY, RSA, X509};
 use rustls::pki_types::CertificateDer;
 
-use crate::bio::{BIO, BIO_METHOD};
 use crate::entry::pem_password_cb;
 use crate::error::{self, Error};
-use crate::evp_pkey::EvpPkey;
-use crate::x509::{OwnedX509, OwnedX509Stack};
+use crate::libcrypto::err;
+use crate::libcrypto::evp_pkey::EvpPkey;
+use crate::libcrypto::sys::{
+    d2i_PrivateKey_bio, d2i_PrivateKey_ex, d2i_RSAPrivateKey, d2i_RSAPrivateKey_bio, d2i_X509,
+    d2i_X509_bio, stack_st_X509, BIO_ctrl, BIO_free_all, BIO_new, BIO_s_file, EVP_PKEY_assign,
+    EVP_PKEY_free, EVP_PKEY_new, PEM_read_bio_PrivateKey, PEM_read_bio_RSAPrivateKey,
+    PEM_read_bio_X509, PEM_read_bio_X509_AUX, RSA_free, RSA_up_ref, BIO, EVP_PKEY, RSA, X509,
+};
+use crate::libcrypto::x509::{OwnedX509, OwnedX509Stack};
 
 pub const FILETYPE_PEM: c_int = 1;
 pub const FILETYPE_DER: c_int = 2;
@@ -106,7 +111,7 @@ pub fn certificate_chain(
     /// `PEM_R_NO_START_LINE`
     const NO_START_LINE: c_int = 108;
 
-    unsafe { ERR_clear_error() };
+    err::clear();
     let file = File::open(path)?;
     let mut chain = Vec::new();
     loop {
@@ -131,9 +136,9 @@ pub fn certificate_chain(
     if chain.is_empty() {
         return Err(Error::ssl(error::from_lib(error::LIB_PEM)));
     }
-    match error::lib_and_reason(unsafe { ERR_peek_last_error() }) {
+    match error::lib_and_reason(err::newest()) {
         (error::LIB_PEM, NO_START_LINE) => {
-            unsafe { ERR_clear_error() };
+            err::clear();
             Ok(chain)
         }
         _ => Err(Error::queued()),
@@ -296,54 +301,4 @@ pub fn rsa_private_key(
         _ => return Err(Error::ssl(error::BAD_SSL_FILETYPE)),
     };
     rsa_key_owned(rsa, lib)
-}
-
-extern "C" {
-    fn BIO_new(method: *const BIO_METHOD) -> *mut BIO;
-    fn BIO_s_file() -> *const BIO_METHOD;
-    fn BIO_free_all(bio: *mut BIO);
-    fn BIO_ctrl(bio: *mut BIO, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
-    fn PEM_read_bio_X509(
-        bio: *mut BIO,
-        out: *mut *mut X509,
-        callback: pem_password_cb,
-        userdata: *mut c_void,
-    ) -> *mut X509;
-    fn PEM_read_bio_X509_AUX(
-        bio: *mut BIO,
-        out: *mut *mut X509,
-        callback: pem_password_cb,
-        userdata: *mut c_void,
-    ) -> *mut X509;
-    fn d2i_X509_bio(bio: *mut BIO, out: *mut *mut X509) -> *mut X509;
-    fn PEM_read_bio_PrivateKey(
-        bio: *mut BIO,
-        out: *mut *mut EVP_PKEY,
-        callback: pem_password_cb,
-        userdata: *mut c_void,
-    ) -> *mut EVP_PKEY;
-    fn d2i_PrivateKey_bio(bio: *mut BIO, out: *mut *mut EVP_PKEY) -> *mut EVP_PKEY;
-    fn ERR_peek_last_error() -> c_ulong;
-    fn d2i_X509(cert: *mut *mut X509, pp: *mut *const u8, len: c_long) -> *mut X509;
-    fn d2i_PrivateKey_ex(
-        key_type: c_int,
-        out: *mut *mut EVP_PKEY,
-        pp: *mut *const u8,
-        len: c_long,
-        libctx: *mut c_void,
-        propq: *const core::ffi::c_char,
-    ) -> *mut EVP_PKEY;
-    fn d2i_RSAPrivateKey(rsa: *mut *mut RSA, pp: *mut *const u8, len: c_long) -> *mut RSA;
-    fn d2i_RSAPrivateKey_bio(bio: *mut BIO, rsa: *mut *mut RSA) -> *mut RSA;
-    fn PEM_read_bio_RSAPrivateKey(
-        bio: *mut BIO,
-        out: *mut *mut RSA,
-        callback: pem_password_cb,
-        userdata: *mut c_void,
-    ) -> *mut RSA;
-    fn RSA_up_ref(rsa: *mut RSA) -> c_int;
-    fn RSA_free(rsa: *mut RSA);
-    fn EVP_PKEY_new() -> *mut EVP_PKEY;
-    fn EVP_PKEY_free(pkey: *mut EVP_PKEY);
-    fn EVP_PKEY_assign(pkey: *mut EVP_PKEY, key_type: c_int, key: *mut c_void) -> c_int;
 }

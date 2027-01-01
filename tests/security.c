@@ -1,6 +1,7 @@
 #include "certs.h"
 #include "engine_gaps.h"
 #include "security_util.h"
+#include <openssl/x509v3.h>
 
 static void defaults(void) {
   SSL_CTX *ctx = SSL_CTX_new(TLS_method());
@@ -169,8 +170,25 @@ static void permissive(void) {
   print_error("load");
   X509_free(sha1_cert);
   EVP_PKEY_free(sha1_key);
-  SSL_CTX_free(ctx);
   allow_all = 0;
+  /* The same for a CA certificate of a chain. The signature of a self-signed
+   * certificate is not checked. */
+  for (int self_signed = 0; self_signed <= 1; self_signed++) {
+    EVP_PKEY *key = EVP_EC_gen("P-256");
+    EVP_PKEY *signer = self_signed ? key : ca_key;
+    X509 *cert = make_cert("sha1 ca", key, self_signed ? NULL : ca, signer, 3);
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, NID_basic_constraints,
+                                              "critical,CA:TRUE");
+    check(ext != NULL && X509_add_ext(cert, ext, -1) == 1, "CA extension");
+    X509_EXTENSION_free(ext);
+    check(X509_sign(cert, signer, EVP_sha1()) > 0, "sign sha1 ca");
+    printf("SHA-1 CA certificate, self-signed %d: %ld\n", self_signed,
+           SSL_CTX_add1_chain_cert(ctx, cert));
+    print_error("add");
+    X509_free(cert);
+    EVP_PKEY_free(key);
+  }
+  SSL_CTX_free(ctx);
 }
 
 /* The ciphers that the callback does not allow are not listed. */
