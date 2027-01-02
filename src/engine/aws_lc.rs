@@ -78,18 +78,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "runs the crypto engine, which Miri does not run")]
     fn p521_exchanges_with_itself() {
         // one tag byte and two coordinates of 66 bytes
         exchange(NamedGroup::secp521r1, 133);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "runs the crypto engine, which Miri does not run")]
     fn secp384r1mlkem1024_exchanges_with_itself() {
         // P-384 point (97 bytes) and ML-KEM-1024 key or ciphertext (1568 bytes), in both shares
         exchange(NamedGroup::secp384r1MLKEM1024, 97 + 1568);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "runs the crypto engine, which Miri does not run")]
     fn a_share_of_the_wrong_length_is_refused() {
         let p521 = group(NamedGroup::secp521r1);
         assert!(p521.start_and_complete(&[0x04u8; 132]).is_err());
@@ -103,6 +106,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "runs the crypto engine, which Miri does not run")]
     fn a_p521_point_that_is_not_uncompressed_or_not_on_the_curve_is_refused() {
         let p521 = group(NamedGroup::secp521r1);
         let share = p521.start().unwrap().pub_key().to_vec();

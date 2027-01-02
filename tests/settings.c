@@ -302,10 +302,14 @@ static void report(SSL *client, SSL *server) {
          client_nid, server_got, server_nid, peer_got, peer_nid);
 
   // only the groups both libraries have
+  int lacks_p521 = engine_lacks("p-521");
   printf("  shared groups:");
   long shared = SSL_get_shared_group(server, -1);
   for (long i = 0; i < shared; i++) {
     long group = SSL_get_shared_group(server, i);
+    if (group == NID_secp521r1 && lacks_p521) {
+      continue;
+    }
     switch (group) {
     case NID_X25519:
     case NID_X9_62_prime256v1:

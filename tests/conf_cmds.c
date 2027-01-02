@@ -59,10 +59,12 @@ struct cmd_case {
   unsigned long crashes_below;
 };
 
-#define CASE(cmd, value) {cmd, value, 1, 0, 0}
-#define NOT_COMPARED(cmd, value) {cmd, value, 0, 0, 0}
+#define CASE(cmd, value)                                                       \
+  { cmd, value, 1, 0, 0 }
+#define NOT_COMPARED(cmd, value)                                               \
+  { cmd, value, 0, 0, 0 }
 #define CRASHES_WITHOUT_TARGET(cmd, value, from, below)                        \
-  {cmd, value, 1, from, below}
+  { cmd, value, 1, from, below }
 
 static const struct cmd_case cases[] = {
     /* Protocol versions. */

@@ -298,6 +298,7 @@ fn config() {
 fn constants() {
     let openssl_output = Command::new("tests/maybe-valgrind.sh")
         .args(["target/constants"])
+        .env("BLAZESSL_ENGINE_GAPS", engine_gaps())
         .env("LD_LIBRARY_PATH", "")
         .stdout(Stdio::piped())
         .output()
@@ -306,6 +307,7 @@ fn constants() {
 
     let rustls_output = compat_command()
         .args(["target/constants"])
+        .env("BLAZESSL_ENGINE_GAPS", engine_gaps())
         .stdout(Stdio::piped())
         .output()
         .map(print_output)
