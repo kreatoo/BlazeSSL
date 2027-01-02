@@ -976,8 +976,8 @@ impl ResolvesServerCert for ResolverByAlgorithm {
 /// Whether a TLS 1.2 cipher suite needs an RSA or an ECDSA certificate.
 pub fn signed_by_rsa(suite: u16) -> Option<bool> {
     match suite {
-        0xc02f | 0xc030 | 0xcca8 => Some(true),
-        0xc02b | 0xc02c | 0xcca9 => Some(false),
+        0xc02f | 0xc030 | 0xcca8 | 0xc013 | 0xc014 | 0xc027 | 0xc028 => Some(true),
+        0xc02b | 0xc02c | 0xcca9 | 0xc009 | 0xc00a | 0xc023 | 0xc024 => Some(false),
         _ => None,
     }
 }

@@ -212,6 +212,140 @@ fn cipher_strings() {
     compare("cipher_strings");
 }
 
+/// The ECDHE CBC suites, which are off by default: handshakes and application data in both directions,
+/// with sizes from 0 to 40000 bytes, for each suite with its RSA or ECDSA certificate. See `tests/cbc.c`.
+#[test]
+#[ignore]
+fn cbc_pairs() {
+    compare_with("cbc", &["pairs"]);
+}
+
+/// A record of a CBC connection that is changed in flight: the server's reason, the alert it sends, and
+/// what the client reads.
+#[test]
+#[ignore]
+fn cbc_tamper() {
+    compare_with("cbc", &["tamper"]);
+}
+
+/// Resumption of the CBC suites, with tickets and with session IDs.
+#[test]
+#[ignore]
+fn cbc_resume() {
+    compare_with("cbc", &["resume"]);
+}
+
+/// Cipher lists that name the CBC suites exactly, or remove them by name: the suites that each list gives,
+/// and the handshakes with RSA and ECDSA servers. OpenSSL is the reference.
+#[test]
+#[ignore]
+fn cbc_ciphers() {
+    compare_with("cbc", &["ciphers"]);
+}
+
+/// The names, bits, NIDs, description and security level results of each CBC suite.
+#[test]
+#[ignore]
+fn cbc_properties() {
+    compare_with("cbc", &["properties"]);
+}
+
+/// Cipher lists with aliases. OpenSSL adds the CBC suites to ALL, DEFAULT, HIGH and AES128, and
+/// we do not, so this is checked against BlazeSSL alone: the count of CBC suites in each list.
+/// The reason is in docs/manual/compatibility.md.
+#[test]
+#[ignore]
+fn cbc_aliases() {
+    if engine_gaps().split(',').any(|gap| gap == "cbc") {
+        println!("skipped cbc_aliases: the crypto engine lacks cbc, which OpenSSL has");
+        return;
+    }
+    let program = build("cbc", "cbc_aliases");
+    let out = output(&program, &["aliases"], &library_path());
+    for (list, count) in [
+        ("DEFAULT", "0"),
+        ("HIGH", "0"),
+        ("AES128", "0"),
+        ("!SHA1", "0"),
+        ("!ECDHE-RSA-AES128-SHA", "0"),
+        ("ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA384:-AES", "0"),
+        ("ALL:ECDHE-RSA-AES128-SHA", "1"),
+        (
+            "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA384:@STRENGTH",
+            "2",
+        ),
+    ] {
+        assert_eq!(cbc_count(&out, list), Some(count), "{list} in:\n{out}");
+    }
+}
+
+/// Each CBC suite between OpenSSL and BlazeSSL, in both roles. Both ends must print what they print
+/// when OpenSSL talks to itself.
+#[test]
+#[ignore]
+fn cbc_between_libraries() {
+    if engine_gaps().split(',').any(|gap| gap == "cbc") {
+        println!("skipped cbc_between_libraries: the crypto engine lacks cbc, which OpenSSL has");
+        return;
+    }
+    let program = build("cbc", "cbc_between_libraries");
+    let ours = library_path();
+    for suite in CBC_SUITES {
+        let expected = cbc_connection(&program, suite, "", "");
+        for (server, client) in [("", ours.as_str()), (ours.as_str(), "")] {
+            let actual = cbc_connection(&program, suite, server, client);
+            assert_eq!(
+                expected, actual,
+                "{suite}, server {server:?}, client {client:?}"
+            );
+        }
+    }
+}
+
+/// The outputs of a server and a client, which are `tests/cbc.c` with these library paths.
+fn cbc_connection(program: &str, suite: &str, server: &str, client: &str) -> [String; 2] {
+    let port = next_port().to_string();
+    let start = |mode: &str, library_path: &str| {
+        Command::new(program)
+            .args([mode, port.as_str(), suite])
+            .env("LD_LIBRARY_PATH", library_path)
+            .env("BLAZESSL_ENGINE_GAPS", engine_gaps())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("failed to start the cbc program")
+    };
+    let server = start("serve", server);
+    let client = start("connect", client);
+    // The client ends first, and a server without a client is closed by it.
+    [client, server].map(|end| {
+        let out = end.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{suite}: {text}");
+        text
+    })
+}
+
+/// The ECDHE CBC suites, as OpenSSL names them.
+const CBC_SUITES: [&str; 8] = [
+    "ECDHE-ECDSA-AES128-SHA",
+    "ECDHE-ECDSA-AES256-SHA",
+    "ECDHE-RSA-AES128-SHA",
+    "ECDHE-RSA-AES256-SHA",
+    "ECDHE-ECDSA-AES128-SHA256",
+    "ECDHE-RSA-AES128-SHA256",
+    "ECDHE-ECDSA-AES256-SHA384",
+    "ECDHE-RSA-AES256-SHA384",
+];
+
+/// The count of CBC suites that the line of `list` in the output of `cbc aliases` gives, or None.
+fn cbc_count<'a>(out: &'a str, list: &str) -> Option<&'a str> {
+    let head = format!("list \"{list}\": ");
+    out.lines()
+        .find(|line| line.starts_with(&head))
+        .and_then(|line| line.rsplit_once(", cbc "))
+        .map(|(_, count)| count)
+}
+
 #[test]
 #[ignore]
 fn client_session() {

@@ -12,6 +12,9 @@ use rustls::SupportedCipherSuite;
 
 pub use rustls::crypto::ring::{ALL_CIPHER_SUITES as CIPHER_SUITES, ALL_KX_GROUPS as GROUPS};
 
+/// ring has no TLS 1.2 ECDHE CBC suites, so this engine has none. See `engine.rs`.
+pub static CBC_CIPHER_SUITES: &[SupportedCipherSuite] = &[];
+
 /// rustls marks its ring provider as deprecated, because ring has no post-quantum algorithms. This
 /// engine offers none, and its suites and groups are the same ones as in the AWS-LC engine.
 #[allow(deprecated)]

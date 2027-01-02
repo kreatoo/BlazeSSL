@@ -8,6 +8,9 @@ use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::SupportedKxGroup;
 use rustls::SupportedCipherSuite;
 
+mod cbc;
+
+pub use cbc::CBC_CIPHER_SUITES;
 pub use rustls::crypto::aws_lc_rs::{
     default_provider as provider, ALL_CIPHER_SUITES as CIPHER_SUITES,
 };

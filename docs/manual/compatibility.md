@@ -36,16 +36,40 @@ Other differences in the handshake and in the records:
 
 ## Ciphers
 
-BlazeSSL has nine cipher suites. Its lists of suites are shorter than OpenSSL's lists. BlazeSSL refuses these suites by design:
+BlazeSSL's default lists of suites are shorter than OpenSSL's lists. BlazeSSL refuses these suites by design:
 
-- CBC suites.
+- CBC suites, except the eight ECDHE CBC suites below.
 - Static RSA suites. In TLS 1.2, with an RSA certificate and no shared group, OpenSSL falls back to RSA key exchange and connects. BlazeSSL refuses.
 
-The programs that need them fail in their TLS tests. See the [programs](https://kreatoo.github.io/BlazeSSL/ssl/manual/programs/index.html) chapter.
+The programs that need the refused suites fail in their TLS tests. See the [programs](https://kreatoo.github.io/BlazeSSL/ssl/manual/programs/index.html) chapter.
+
+### ECDHE CBC suites
+
+BlazeSSL has eight TLS 1.2 ECDHE CBC suites. They are off by default.
+
+- `ECDHE-ECDSA-AES128-SHA` (`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA`)
+- `ECDHE-ECDSA-AES256-SHA` (`TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA`)
+- `ECDHE-RSA-AES128-SHA` (`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`)
+- `ECDHE-RSA-AES256-SHA` (`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA`)
+- `ECDHE-ECDSA-AES128-SHA256` (`TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256`)
+- `ECDHE-ECDSA-AES256-SHA384` (`TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384`)
+- `ECDHE-RSA-AES128-SHA256` (`TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256`)
+- `ECDHE-RSA-AES256-SHA384` (`TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384`)
+
+These rules apply to them:
+
+- A cipher string selects a suite only when it names the suite, by its OpenSSL name or its standard name. The name may be in a list, as in `ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA384`.
+- No alias adds them. `ALL`, `DEFAULT`, `HIGH`, `CBC`, `AES`, `SHA1`, `SHA256`, `ECDHE` and `ECDH` leave them out.
+- Aliases and rules can still remove or order them. `!SHA1` and `-AES` remove them, and `@STRENGTH` sorts them.
+- OpenSSL's aliases do add them. This is a difference. An application that wants them must name them.
+- The suites are weaker than the AEAD suites. Enable them only when a peer needs them.
+- Encrypt-then-MAC (RFC 7366) is not negotiated. OpenSSL can negotiate it. This is a difference.
+- When a record cannot be decrypted, OpenSSL queues an error of libcrypto before its own. BlazeSSL queues only the error of libssl.
+- A build with the crypto engine ring does not have these suites. A name for one of them gives no cipher match.
 
 The differences in cipher strings are these:
 
-- A cipher string that matches only suites that BlazeSSL lacks fails with "no cipher match". Examples are `MEDIUM` and `SHA`.
+- A cipher string that matches only suites that BlazeSSL lacks, or that are off by default, fails with "no cipher match". Examples are `MEDIUM`, `SHA` and `CBC`.
 - BlazeSSL refuses Suite B strings.
 - With an empty list for TLS 1.3, connections use TLS 1.2 if both sides allow it. OpenSSL fails in this case.
 - At security levels 4 and 5, BlazeSSL lacks X448, which OpenSSL has, so a handshake can use another group. With TLS 1.2 at these levels, a refused handshake can have another error reason than in OpenSSL.
@@ -219,7 +243,7 @@ One thread can read from an `SSL` while another writes to it. These are the limi
 
 `SSL_CONF_cmd` has the commands of OpenSSL's table for the release that is loaded. The names of the options and the values are those of OpenSSL 3.0 to 4.1, and the system's `openssl.cnf` has the same effect in `SSL_CTX_new`. These are the differences that remain:
 
-- A command for a CBC cipher suite, or for a finite-field group, does not work, as BlazeSSL has neither. A cipher string with only such suites fails here, and OpenSSL accepts it.
+- A command for a finite-field group does not work, as BlazeSSL has no such group. A cipher string with only suites that BlazeSSL lacks, or that are off by default, fails here, and OpenSSL accepts it. `SHA` is one example.
 - `DHParameters` checks that the file can be read. It does not check its contents, and the parameters have no effect. A missing file gives the errors that OpenSSL queues for it.
 - `ServerInfoFile` fails for a context, as `SSL_CTX_use_serverinfo_file` is not supported. A missing file gives the errors of OpenSSL. For an SSL it has no effect.
 - The CA store commands (`VerifyCAPath`, `VerifyCAFile`, `VerifyCAStore`, `ChainCA*`) give an SSL a store of its own, as OpenSSL does. The SSL checks its own store before the context's.

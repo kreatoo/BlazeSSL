@@ -21,6 +21,8 @@
 
 #include <openssl/core_dispatch.h>
 
+#include "engine_gaps.h"
+
 #define LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define LEVELS 4
 
@@ -50,7 +52,8 @@ struct options {
   /* the server sets its transport parameters when it makes the handshake
    * secret for writing, which is after its ServerHello */
   int secret_params;
-  /* the first thing that the server sends takes at most this many bytes, or 0 */
+  /* the first thing that the server sends takes at most this many bytes, or 0
+   */
   size_t first_piece;
   enum fault client_fault, server_fault;
   int client_certificate;
@@ -118,8 +121,9 @@ static void look(SSL *ssl, const struct end *end) {
   SSL_get0_alpn_selected(ssl, &protocol, &len);
   const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
   printf("    sees protocol %.*s, group %d, %s, reused %d, name %s\n", (int)len,
-         protocol ? (const char *)protocol : "", (int)SSL_get_negotiated_group(ssl),
-         SSL_get_version(ssl), SSL_session_reused(ssl), name ? name : "(none)");
+         protocol ? (const char *)protocol : "",
+         (int)SSL_get_negotiated_group(ssl), SSL_get_version(ssl),
+         SSL_session_reused(ssl), name ? name : "(none)");
 }
 
 static int send_data(SSL *ssl, const unsigned char *data, size_t len,
@@ -216,7 +220,8 @@ static int yield_secret(SSL *ssl, uint32_t level, int direction,
          cipher ? SSL_CIPHER_get_name(cipher) : "(none)");
   look(ssl, end);
   /* level 2 is the handshake, and the write secret is made after the
-   * ServerHello. The parameters may be set here, before the EncryptedExtensions. */
+   * ServerHello. The parameters may be set here, before the
+   * EncryptedExtensions. */
   if (end->server && end->options->secret_params && level == 2 && direction) {
     printf("  server: sets its own %d\n",
            SSL_set_quic_tls_transport_params(ssl, secret_params,
@@ -347,6 +352,10 @@ static SSL_CTX *new_context(int is_server) {
      * not check. */
     SSL_CTX_set_options(ctx, SSL_OP_NO_TX_CERTIFICATE_COMPRESSION);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+  }
+  if (engine_lacks("post-quantum")) {
+    /* The default groups differ then, and the callbacks print the group. */
+    check(SSL_CTX_set1_groups_list(ctx, "X25519:P-256"), "groups");
   }
   return ctx;
 }

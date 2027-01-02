@@ -25,8 +25,9 @@ pub(crate) mod pq;
 /// Using software keys for authentication.
 pub mod sign;
 
+/// Hash functions of the suites, with their `crypto::hash::Hash` values.
 #[path = "../ring/hash.rs"]
-pub(crate) mod hash;
+pub mod hash;
 #[path = "../ring/hmac.rs"]
 pub(crate) mod hmac;
 #[path = "../ring/kx.rs"]
@@ -36,8 +37,9 @@ pub(crate) mod p521;
 pub(crate) mod quic;
 #[cfg(feature = "std")]
 pub(crate) mod ticketer;
+/// TLS 1.2 pseudo-random functions, as `crypto::tls12::Prf` values.
 #[cfg(feature = "tls12")]
-pub(crate) mod tls12;
+pub mod tls12;
 pub(crate) mod tls13;
 
 /// A `CryptoProvider` backed by aws-lc-rs.

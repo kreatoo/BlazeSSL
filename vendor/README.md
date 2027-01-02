@@ -181,4 +181,13 @@ directory with the new release in one commit, and apply the changes that are sti
   `src/common_state.rs`, `src/hash_hs.rs`, `src/tls13/key_schedule.rs`, `src/msgs/handshake.rs`, `src/lib.rs`. The
   handshake's certificate checks and decompression are now shared helpers in `src/server/tls13.rs`.
 
+- `src/crypto/cipher.rs`, `src/tls12/mod.rs`, `src/crypto/aws_lc_rs/{mod,tls12}.rs`, `src/crypto/ring/hash.rs`: MAC keys for
+  TLS 1.2 suites that are not AEAD, for the CBC suites. `Tls12AeadAlgorithm::mac_key_len` is zero by default, so nothing
+  changes for AEAD suites. When it is not zero, the key block starts with the client's and then the server's MAC key,
+  in the order of RFC 5246 section 6.3, and each direction's MAC key is the `iv` argument of the encrypter, the
+  decrypter and `extract_keys`. The fixed IV is then empty. This is needed because an AEAD key holds at most 32 bytes,
+  and a MAC key can be 48. `crypto::aws_lc_rs::hash` and `crypto::aws_lc_rs::tls12` are public, with `SHA256`,
+  `SHA384`, `PRF_SHA256` and `PRF_SHA384`, so that BlazeSSL's engine can build the CBC suites from the same hash and
+  PRF values. The ring copy of `hash.rs` is shared by path, so it allows `unreachable_pub`. The key block is zeroized.
+
 `ci/rustls-tests.sh` runs rustls's own unit tests on this copy. Run it after each change here.

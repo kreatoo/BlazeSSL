@@ -14,6 +14,8 @@
 //!
 //! - `provider()`: a `CryptoProvider` with the engine's random numbers, key loading and signature checks.
 //! - `CIPHER_SUITES`: its TLS 1.3 and TLS 1.2 cipher suites, without the pre-shared key suites.
+//! - `CBC_CIPHER_SUITES`: its TLS 1.2 ECDHE CBC cipher suites. They are not in the default list, and an
+//!   engine may have none (ring has none).
 //! - `psk_cipher_suites()`: its TLS 1.2 pre-shared key suites. It may return none.
 //! - `GROUPS`: its key exchange groups.
 //! - `RECORD_PADDING`: whether its TLS 1.3 encrypters write `OutboundPlainMessage::padding`. The vendored
@@ -94,6 +96,7 @@ pub fn cipher_suite(id: CipherSuite) -> Option<SupportedCipherSuite> {
     backend::CIPHER_SUITES
         .iter()
         .copied()
+        .chain(backend::CBC_CIPHER_SUITES.iter().copied())
         .chain(backend::psk_cipher_suites())
         .find(|suite| suite.suite() == id)
 }
@@ -142,6 +145,7 @@ mod tests {
         let suites = backend::CIPHER_SUITES
             .iter()
             .copied()
+            .chain(backend::CBC_CIPHER_SUITES.iter().copied())
             .chain(backend::psk_cipher_suites());
         for suite in suites {
             let id = suite.suite();

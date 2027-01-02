@@ -241,6 +241,30 @@ impl SslCipher {
             CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => {
                 Some(&TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
             }
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA => {
+                Some(&TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA)
+            }
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA => {
+                Some(&TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA)
+            }
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA => {
+                Some(&TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA)
+            }
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA => {
+                Some(&TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA)
+            }
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 => {
+                Some(&TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256)
+            }
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 => {
+                Some(&TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384)
+            }
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 => {
+                Some(&TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256)
+            }
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 => {
+                Some(&TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384)
+            }
             CipherSuite::TLS13_AES_128_GCM_SHA256 => Some(&TLS13_AES_128_GCM_SHA256),
             CipherSuite::TLS13_AES_256_GCM_SHA384 => Some(&TLS13_AES_256_GCM_SHA384),
             CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => Some(&TLS13_CHACHA20_POLY1305_SHA256),
@@ -288,6 +312,15 @@ impl SslCipher {
 
     pub fn is_scsv(&self) -> bool {
         self.protocol_id == 0x00ff || self.protocol_id == 0x5600
+    }
+
+    /// The CBC suites that only an exact name selects. No alias adds them, and DEFAULT does not.
+    /// OpenSSL's aliases do add them: this is a documented difference.
+    pub fn is_cbc_opt_in(&self) -> bool {
+        matches!(
+            self.protocol_id,
+            0xc009 | 0xc00a | 0xc013 | 0xc014 | 0xc023 | 0xc024 | 0xc027 | 0xc028
+        )
     }
 }
 
@@ -355,6 +388,94 @@ static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SslCipher = SslCipher {
     standard_name: c"TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
     version: c"TLSv1.2",
     description: c"ECDHE-RSA-CHACHA20-POLY1305    TLSv1.2 Kx=ECDH     Au=RSA   Enc=CHACHA20/POLY1305(256) Mac=AEAD\n",
+};
+
+static TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA: SslCipher = SslCipher {
+    protocol_id: 0xc009,
+    auth: constants::NID_AUTH_ECDSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 128,
+    openssl_name: c"ECDHE-ECDSA-AES128-SHA",
+    standard_name: c"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+    version: c"TLSv1.0",
+    description: c"ECDHE-ECDSA-AES128-SHA         TLSv1   Kx=ECDH     Au=ECDSA Enc=AES(128)               Mac=SHA1\n",
+};
+
+static TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA: SslCipher = SslCipher {
+    protocol_id: 0xc00a,
+    auth: constants::NID_AUTH_ECDSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 256,
+    openssl_name: c"ECDHE-ECDSA-AES256-SHA",
+    standard_name: c"TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+    version: c"TLSv1.0",
+    description: c"ECDHE-ECDSA-AES256-SHA         TLSv1   Kx=ECDH     Au=ECDSA Enc=AES(256)               Mac=SHA1\n",
+};
+
+static TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA: SslCipher = SslCipher {
+    protocol_id: 0xc013,
+    auth: constants::NID_AUTH_RSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 128,
+    openssl_name: c"ECDHE-RSA-AES128-SHA",
+    standard_name: c"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+    version: c"TLSv1.0",
+    description: c"ECDHE-RSA-AES128-SHA           TLSv1   Kx=ECDH     Au=RSA   Enc=AES(128)               Mac=SHA1\n",
+};
+
+static TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA: SslCipher = SslCipher {
+    protocol_id: 0xc014,
+    auth: constants::NID_AUTH_RSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 256,
+    openssl_name: c"ECDHE-RSA-AES256-SHA",
+    standard_name: c"TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+    version: c"TLSv1.0",
+    description: c"ECDHE-RSA-AES256-SHA           TLSv1   Kx=ECDH     Au=RSA   Enc=AES(256)               Mac=SHA1\n",
+};
+
+static TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256: SslCipher = SslCipher {
+    protocol_id: 0xc023,
+    auth: constants::NID_AUTH_ECDSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 128,
+    openssl_name: c"ECDHE-ECDSA-AES128-SHA256",
+    standard_name: c"TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
+    version: c"TLSv1.2",
+    description: c"ECDHE-ECDSA-AES128-SHA256      TLSv1.2 Kx=ECDH     Au=ECDSA Enc=AES(128)               Mac=SHA256\n",
+};
+
+static TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384: SslCipher = SslCipher {
+    protocol_id: 0xc024,
+    auth: constants::NID_AUTH_ECDSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 256,
+    openssl_name: c"ECDHE-ECDSA-AES256-SHA384",
+    standard_name: c"TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384",
+    version: c"TLSv1.2",
+    description: c"ECDHE-ECDSA-AES256-SHA384      TLSv1.2 Kx=ECDH     Au=ECDSA Enc=AES(256)               Mac=SHA384\n",
+};
+
+static TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256: SslCipher = SslCipher {
+    protocol_id: 0xc027,
+    auth: constants::NID_AUTH_RSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 128,
+    openssl_name: c"ECDHE-RSA-AES128-SHA256",
+    standard_name: c"TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+    version: c"TLSv1.2",
+    description: c"ECDHE-RSA-AES128-SHA256        TLSv1.2 Kx=ECDH     Au=RSA   Enc=AES(128)               Mac=SHA256\n",
+};
+
+static TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384: SslCipher = SslCipher {
+    protocol_id: 0xc028,
+    auth: constants::NID_AUTH_RSA,
+    kx: constants::NID_KX_ECDHE,
+    bits: 256,
+    openssl_name: c"ECDHE-RSA-AES256-SHA384",
+    standard_name: c"TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
+    version: c"TLSv1.2",
+    description: c"ECDHE-RSA-AES256-SHA384        TLSv1.2 Kx=ECDH     Au=RSA   Enc=AES(256)               Mac=SHA384\n",
 };
 
 static TLS_PSK_WITH_AES_128_GCM_SHA256: SslCipher = SslCipher {
@@ -482,6 +603,14 @@ static ALL_CIPHERS: &[&SslCipher] = &[
     &TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     &TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     &TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+    &TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+    &TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+    &TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+    &TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+    &TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+    &TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+    &TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
     &TLS_PSK_WITH_AES_128_GCM_SHA256,
     &TLS_PSK_WITH_AES_256_GCM_SHA384,
     &TLS_PSK_WITH_CHACHA20_POLY1305_SHA256,
@@ -490,8 +619,9 @@ static ALL_CIPHERS: &[&SslCipher] = &[
     &TLS_FALLBACK_SCSV,
 ];
 
-/// OpenSSL's order for the default list: the PSK suites come after the ECDHE ones, and the suites
-/// with a plain PSK key exchange last.
+/// OpenSSL's order. The ECDHE suites with AEAD come first, then the ECDHE CBC suites, each with 256 bits before
+/// 128 bits. The PSK suites follow, and those with a plain PSK key exchange are last. The CBC suites are not in
+/// the default list, see `SslCipher::is_cbc_opt_in`.
 static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
     &TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     &TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
@@ -499,6 +629,14 @@ static TLS12_PREFERENCE_ORDER: &[&SslCipher] = &[
     &TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     &TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     &TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    &TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+    &TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+    &TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+    &TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+    &TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+    &TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+    &TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+    &TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
     &TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256,
     &TLS_PSK_WITH_AES_256_GCM_SHA384,
     &TLS_PSK_WITH_CHACHA20_POLY1305_SHA256,

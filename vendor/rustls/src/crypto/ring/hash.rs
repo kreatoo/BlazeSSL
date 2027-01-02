@@ -1,4 +1,6 @@
-#![allow(clippy::duplicate_mod)]
+// This file is also included by the aws-lc-rs provider, where `hash` is public. Here it is not,
+// so `unreachable_pub` would fire on the public items below.
+#![allow(clippy::duplicate_mod, unreachable_pub)]
 
 use alloc::boxed::Box;
 
@@ -6,10 +8,13 @@ use super::ring_like::digest;
 use crate::crypto;
 use crate::msgs::enums::HashAlgorithm;
 
-pub(crate) static SHA256: Hash = Hash(&digest::SHA256, HashAlgorithm::SHA256);
-pub(crate) static SHA384: Hash = Hash(&digest::SHA384, HashAlgorithm::SHA384);
+/// The SHA-256 hash function.
+pub static SHA256: Hash = Hash(&digest::SHA256, HashAlgorithm::SHA256);
+/// The SHA-384 hash function.
+pub static SHA384: Hash = Hash(&digest::SHA384, HashAlgorithm::SHA384);
 
-pub(crate) struct Hash(&'static digest::Algorithm, HashAlgorithm);
+/// A hash function, from the provider's digest implementation.
+pub struct Hash(&'static digest::Algorithm, HashAlgorithm);
 
 impl crypto::hash::Hash for Hash {
     fn start(&self) -> Box<dyn crypto::hash::Context> {

@@ -121,18 +121,140 @@ struct SuiteRules {
 
 fn suite_rules(cipher: &SslCipher) -> Option<SuiteRules> {
     let id = cipher.protocol_id();
-    let gcm = if CASE_INSENSITIVE { 0 } else { SSL_FIPS };
-    let (mkey, auth, enc, algo_strength, strength_bits) = match id {
-        0xc02b => (SSL_kECDHE, SSL_aECDSA, SSL_AES128GCM, SSL_HIGH | gcm, 128),
-        0xc02c => (SSL_kECDHE, SSL_aECDSA, SSL_AES256GCM, SSL_HIGH | gcm, 256),
-        0xcca9 => (SSL_kECDHE, SSL_aECDSA, SSL_CHACHA20, SSL_HIGH, 256),
-        0xc02f => (SSL_kECDHE, SSL_aRSA, SSL_AES128GCM, SSL_HIGH | gcm, 128),
-        0xc030 => (SSL_kECDHE, SSL_aRSA, SSL_AES256GCM, SSL_HIGH | gcm, 256),
-        0xcca8 => (SSL_kECDHE, SSL_aRSA, SSL_CHACHA20, SSL_HIGH, 256),
-        0x00a8 => (SSL_kPSK, SSL_aPSK, SSL_AES128GCM, SSL_HIGH | gcm, 128),
-        0x00a9 => (SSL_kPSK, SSL_aPSK, SSL_AES256GCM, SSL_HIGH | gcm, 256),
-        0xccab => (SSL_kPSK, SSL_aPSK, SSL_CHACHA20, SSL_HIGH, 256),
-        0xccac => (SSL_kECDHEPSK, SSL_aPSK, SSL_CHACHA20, SSL_HIGH, 256),
+    // OpenSSL 4 drops the FIPS flag from these suites. Earlier builds keep it.
+    let fips = if CASE_INSENSITIVE { 0 } else { SSL_FIPS };
+    let (mkey, auth, enc, mac, algo_strength, strength_bits) = match id {
+        0xc02b => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_AES128GCM,
+            SSL_AEAD,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0xc02c => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_AES256GCM,
+            SSL_AEAD,
+            SSL_HIGH | fips,
+            256,
+        ),
+        0xcca9 => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_CHACHA20,
+            SSL_AEAD,
+            SSL_HIGH,
+            256,
+        ),
+        0xc02f => (
+            SSL_kECDHE,
+            SSL_aRSA,
+            SSL_AES128GCM,
+            SSL_AEAD,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0xc030 => (
+            SSL_kECDHE,
+            SSL_aRSA,
+            SSL_AES256GCM,
+            SSL_AEAD,
+            SSL_HIGH | fips,
+            256,
+        ),
+        0xcca8 => (SSL_kECDHE, SSL_aRSA, SSL_CHACHA20, SSL_AEAD, SSL_HIGH, 256),
+        0x00a8 => (
+            SSL_kPSK,
+            SSL_aPSK,
+            SSL_AES128GCM,
+            SSL_AEAD,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0x00a9 => (
+            SSL_kPSK,
+            SSL_aPSK,
+            SSL_AES256GCM,
+            SSL_AEAD,
+            SSL_HIGH | fips,
+            256,
+        ),
+        0xccab => (SSL_kPSK, SSL_aPSK, SSL_CHACHA20, SSL_AEAD, SSL_HIGH, 256),
+        0xccac => (
+            SSL_kECDHEPSK,
+            SSL_aPSK,
+            SSL_CHACHA20,
+            SSL_AEAD,
+            SSL_HIGH,
+            256,
+        ),
+        // The CBC suites. The MAC is the HMAC of the suite name.
+        0xc009 => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_AES128,
+            SSL_SHA1,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0xc00a => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_AES256,
+            SSL_SHA1,
+            SSL_HIGH | fips,
+            256,
+        ),
+        0xc013 => (
+            SSL_kECDHE,
+            SSL_aRSA,
+            SSL_AES128,
+            SSL_SHA1,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0xc014 => (
+            SSL_kECDHE,
+            SSL_aRSA,
+            SSL_AES256,
+            SSL_SHA1,
+            SSL_HIGH | fips,
+            256,
+        ),
+        0xc023 => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_AES128,
+            SSL_SHA256,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0xc024 => (
+            SSL_kECDHE,
+            SSL_aECDSA,
+            SSL_AES256,
+            SSL_SHA384,
+            SSL_HIGH | fips,
+            256,
+        ),
+        0xc027 => (
+            SSL_kECDHE,
+            SSL_aRSA,
+            SSL_AES128,
+            SSL_SHA256,
+            SSL_HIGH | fips,
+            128,
+        ),
+        0xc028 => (
+            SSL_kECDHE,
+            SSL_aRSA,
+            SSL_AES256,
+            SSL_SHA384,
+            SSL_HIGH | fips,
+            256,
+        ),
         _ => return None,
     };
     Some(SuiteRules {
@@ -140,8 +262,12 @@ fn suite_rules(cipher: &SslCipher) -> Option<SuiteRules> {
         mkey,
         auth,
         enc,
-        mac: SSL_AEAD,
-        min_tls: TLS1_2_VERSION,
+        mac,
+        // The SHA-1 suites came with TLS 1.0. BlazeSSL uses them with TLS 1.2 only.
+        min_tls: match mac {
+            SSL_SHA1 => TLS1_VERSION,
+            _ => TLS1_2_VERSION,
+        },
         algo_strength,
         strength_bits,
     })
@@ -383,7 +509,11 @@ impl CipherConfig {
             .filter_map(SslCipher::find_by_protocol_id)
             .filter(|cipher| cipher.is_selectable())
             .collect();
-        Self::new(tls13, crate::tls12_ciphers().collect())
+        // The opt-in suites are left out. See `SslCipher::is_cbc_opt_in`.
+        let tls12 = crate::tls12_ciphers()
+            .filter(|cipher| !cipher.is_cbc_opt_in())
+            .collect();
+        Self::new(tls13, tls12)
     }
 
     pub(crate) fn stack_ptr(&self) -> *mut stack_st_SSL_CIPHER {
@@ -681,7 +811,9 @@ impl ParseState {
             }
             match rule {
                 Rule::Add => {
-                    if !self.nodes[c].active {
+                    // An opt-in suite is added only when the selector names it exactly.
+                    let by_name_only = self.nodes[c].cipher.is_cbc_opt_in() && selector.id == 0;
+                    if !self.nodes[c].active && !by_name_only {
                         self.append_tail(c);
                         self.nodes[c].active = true;
                     }
@@ -1127,6 +1259,177 @@ mod tests {
             assert_eq!(parsed.error, Some(ParseError::InvalidCommand));
             assert_eq!(parsed.security_level, None);
         }
+    }
+
+    /// Whether the engine has the CBC suites. With the ring backend it has none.
+    fn cbc_available() -> bool {
+        SslCipher::find_by_protocol_id(0xc013).is_some_and(|c| c.rustls_suite().is_some())
+    }
+
+    fn expect_cbc(names: &[&'static str]) -> Vec<&'static str> {
+        if cbc_available() {
+            names.to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    const CBC_NAMES: [&str; 8] = [
+        "ECDHE-ECDSA-AES128-SHA",
+        "ECDHE-ECDSA-AES256-SHA",
+        "ECDHE-RSA-AES128-SHA",
+        "ECDHE-RSA-AES256-SHA",
+        "ECDHE-ECDSA-AES128-SHA256",
+        "ECDHE-ECDSA-AES256-SHA384",
+        "ECDHE-RSA-AES128-SHA256",
+        "ECDHE-RSA-AES256-SHA384",
+    ];
+
+    #[test]
+    fn cbc_suites_need_their_exact_name() {
+        assert_eq!(
+            parse_names("ECDHE-RSA-AES128-SHA"),
+            expect_cbc(&["ECDHE-RSA-AES128-SHA"])
+        );
+        assert_eq!(
+            parse_names("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"),
+            expect_cbc(&["ECDHE-RSA-AES128-SHA"])
+        );
+        assert_eq!(
+            parse_names("ECDHE-ECDSA-AES256-SHA384"),
+            expect_cbc(&["ECDHE-ECDSA-AES256-SHA384"])
+        );
+        assert_eq!(
+            parse_names("ECDHE-ECDSA-AES256-SHA384:ECDHE-ECDSA-AES128-SHA256"),
+            expect_cbc(&["ECDHE-ECDSA-AES256-SHA384", "ECDHE-ECDSA-AES128-SHA256"])
+        );
+        assert_eq!(
+            parse_names("ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES128-GCM-SHA256"),
+            if cbc_available() {
+                vec!["ECDHE-RSA-AES128-SHA", "ECDHE-RSA-AES128-GCM-SHA256"]
+            } else {
+                vec!["ECDHE-RSA-AES128-GCM-SHA256"]
+            }
+        );
+    }
+
+    #[test]
+    fn cbc_suites_are_not_added_by_aliases() {
+        let rules = [
+            "ALL",
+            "DEFAULT",
+            "HIGH",
+            "MEDIUM",
+            "FIPS",
+            "CBC",
+            "AES",
+            "AES128",
+            "AES256",
+            "SHA1",
+            "SHA",
+            "SHA256",
+            "SHA384",
+            "ECDHE",
+            "ECDH",
+            "kECDHE",
+            "EECDH",
+            "aECDSA",
+            "aRSA",
+            "ECDSA",
+            "RSA",
+            "COMPLEMENTOFDEFAULT",
+            "ECDHE+AES",
+            "ECDHE+SHA",
+            "AES128+SHA256",
+            "ECDHE+ECDSA+AES128+SHA256",
+            "!CHACHA20",
+        ];
+        for rule in rules {
+            let names = parse_names(rule);
+            for cbc in CBC_NAMES {
+                assert!(!names.contains(&cbc), "{rule} adds {cbc}");
+            }
+        }
+        let default = CipherConfig::default_config();
+        assert!(!default.tls12.iter().any(|c| c.is_cbc_opt_in()));
+    }
+
+    #[test]
+    fn cbc_suites_are_removed_by_kill_and_del_rules() {
+        assert!(parse_names("ECDHE-RSA-AES128-SHA:!SHA1").is_empty());
+        assert!(parse_names("ECDHE-RSA-AES128-SHA:-AES").is_empty());
+        assert!(parse_names("ECDHE-RSA-AES128-SHA:-SHA1").is_empty());
+        assert!(parse_names("ECDHE-ECDSA-AES256-SHA384:!SHA384").is_empty());
+        assert_eq!(
+            parse_names("ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES128-GCM-SHA256:!SHA1"),
+            ["ECDHE-RSA-AES128-GCM-SHA256"]
+        );
+        assert_eq!(
+            parse_names("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA:-AES128"),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn cbc_suites_keep_their_order_in_a_list() {
+        // A named suite goes after the ones before it, as with any other name.
+        assert_eq!(
+            parse_names("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA"),
+            if cbc_available() {
+                vec!["ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA"]
+            } else {
+                vec!["ECDHE-RSA-AES128-GCM-SHA256"]
+            }
+        );
+        // `@STRENGTH` sorts by strength and keeps the order within a strength.
+        assert_eq!(
+            parse_names(
+                "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:@STRENGTH"
+            ),
+            if cbc_available() {
+                vec![
+                    "ECDHE-RSA-AES256-SHA",
+                    "ECDHE-RSA-AES256-GCM-SHA384",
+                    "ECDHE-RSA-AES128-SHA",
+                    "ECDHE-RSA-AES128-GCM-SHA256",
+                ]
+            } else {
+                vec!["ECDHE-RSA-AES256-GCM-SHA384", "ECDHE-RSA-AES128-GCM-SHA256"]
+            }
+        );
+    }
+
+    #[test]
+    fn tls12_order_puts_cbc_like_openssl() {
+        // The full table order, with the PSK suites in their places. Without the engine's CBC
+        // suites, only the AEAD suites remain.
+        let all = [
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            "ECDHE-RSA-AES256-GCM-SHA384",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-AES256-SHA",
+            "ECDHE-RSA-AES256-SHA",
+            "ECDHE-ECDSA-AES256-SHA384",
+            "ECDHE-RSA-AES256-SHA384",
+            "ECDHE-ECDSA-AES128-SHA",
+            "ECDHE-RSA-AES128-SHA",
+            "ECDHE-ECDSA-AES128-SHA256",
+            "ECDHE-RSA-AES128-SHA256",
+        ];
+        let expected: Vec<&str> = all
+            .into_iter()
+            .filter(|n| cbc_available() || !CBC_NAMES.contains(n))
+            .chain(["ECDHE-PSK-CHACHA20-POLY1305"])
+            .chain(["PSK-AES256-GCM-SHA384", "PSK-CHACHA20-POLY1305"])
+            .chain(["PSK-AES128-GCM-SHA256"])
+            .collect();
+        let got: Vec<&str> = crate::tls12_ciphers()
+            .map(|c| c.openssl_name.to_str().unwrap())
+            .collect();
+        assert_eq!(got, expected);
     }
 
     #[test]

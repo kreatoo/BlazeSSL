@@ -63,11 +63,23 @@ pub trait Tls12AeadAlgorithm: Send + Sync + 'static {
     /// is split up prior to calling `encrypter()`, `decrypter()` and/or `extract_keys()`.
     fn key_block_shape(&self) -> KeyBlockShape;
 
+    /// Return the length of the MAC key of this suite, in bytes.
+    ///
+    /// This is zero for AEAD suites, which have no MAC key. For a suite with a MAC key (such as
+    /// the CBC suites), the key block starts with the client's and then the server's MAC key,
+    /// as RFC 5246 section 6.3 orders them, before the keys. The MAC key of each direction is then
+    /// passed as the `iv` argument of `encrypter()`, `decrypter()` and `extract_keys()`, and the
+    /// fixed IV is empty.
+    fn mac_key_len(&self) -> usize {
+        0
+    }
+
     /// Convert the key material from `key`/`iv`, into a `ConnectionTrafficSecrets` item.
     ///
     /// The length of `key` is set by [`KeyBlockShape::enc_key_len`].
     ///
-    /// The length of `iv` is set by [`KeyBlockShape::fixed_iv_len`].
+    /// The length of `iv` is set by [`KeyBlockShape::fixed_iv_len`], or by
+    /// [`Tls12AeadAlgorithm::mac_key_len`] for a suite with a MAC key.
     ///
     /// The length of `extra` is set by [`KeyBlockShape::explicit_nonce_len`].
     ///
@@ -107,7 +119,8 @@ impl std::error::Error for UnsupportedOperationError {}
 
 /// How a TLS1.2 `key_block` is partitioned.
 ///
-/// Note: ciphersuites with non-zero `mac_key_length` are  not currently supported.
+/// The MAC keys of a suite with a MAC key are not in this shape. They come before these keys, and
+/// their length is given by [`Tls12AeadAlgorithm::mac_key_len`].
 pub struct KeyBlockShape {
     /// How long keys are.
     ///

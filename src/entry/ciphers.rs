@@ -395,7 +395,7 @@ entry! {
         let Some(cipher) = try_from(cipher) else {
             return 0;
         };
-        (!cipher.is_scsv()) as c_int
+        (!cipher.is_scsv() && !cipher.is_cbc_opt_in()) as c_int
     }
 }
 
@@ -461,6 +461,8 @@ entry! {
         match cipher.protocol_id() {
             0xc02b | 0xc02f | 0x1301 | 0x00a8 => types::NID_aes_128_gcm,
             0xc02c | 0xc030 | 0x1302 | 0x00a9 => types::NID_aes_256_gcm,
+            0xc009 | 0xc013 | 0xc023 | 0xc027 => types::NID_aes_128_cbc,
+            0xc00a | 0xc014 | 0xc024 | 0xc028 => types::NID_aes_256_cbc,
             0xcca8 | 0xcca9 | 0x1303 | 0xccab | 0xccac => types::NID_chacha20_poly1305,
             _ => NID_undef,
         }
@@ -472,11 +474,13 @@ entry! {
         let Some(cipher) = try_from(cipher) else {
             return NID_undef;
         };
-        if cipher.is_scsv() {
-            types::NID_md5_sha1
-        } else {
-            // All suites rustls implements use AEAD records.
-            NID_undef
+        match cipher.protocol_id() {
+            0x00ff | 0x5600 => types::NID_md5_sha1,
+            0xc009 | 0xc00a | 0xc013 | 0xc014 => types::NID_sha1,
+            0xc023 | 0xc027 => types::NID_sha256,
+            0xc024 | 0xc028 => types::NID_sha384,
+            // The AEAD suites have no MAC digest.
+            _ => NID_undef,
         }
     }
 }
@@ -487,10 +491,11 @@ entry! {
             return ptr::null();
         };
         let nid = match cipher.protocol_id() {
-            0xc02c | 0xc030 | 0x1302 | 0x00a9 => types::NID_sha384,
-            0xc02b | 0xc02f | 0xcca8 | 0xcca9 | 0x1301 | 0x1303 | 0x00a8 | 0xccab | 0xccac => {
-                types::NID_sha256
-            }
+            0xc02c | 0xc030 | 0x1302 | 0x00a9 | 0xc024 | 0xc028 => types::NID_sha384,
+            0xc02b | 0xc02f | 0xcca8 | 0xcca9 | 0x1301 | 0x1303 | 0x00a8 | 0xccab | 0xccac
+            | 0xc023 | 0xc027 => types::NID_sha256,
+            // What these suites have in TLS 1.0, which OpenSSL gives for them.
+            0xc009 | 0xc00a | 0xc013 | 0xc014 => types::NID_md5_sha1,
             0x00ff | 0x5600 => types::NID_md5,
             _ => return ptr::null(),
         };

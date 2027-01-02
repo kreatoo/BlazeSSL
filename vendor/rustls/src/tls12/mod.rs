@@ -9,7 +9,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::common_state::{CommonState, Side};
 use crate::conn::ConnectionRandoms;
 use crate::crypto;
-use crate::crypto::cipher::{AeadKey, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm};
+use crate::crypto::cipher::{
+    AeadKey, KeyBlockShape, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm,
+};
 use crate::crypto::hash;
 use crate::enums::{AlertDescription, SignatureScheme};
 use crate::error::{Error, InvalidMessage};
@@ -199,46 +201,33 @@ impl ConnectionSecrets {
     /// and the session's `secrets`.
     pub(crate) fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
         // Make a key block, and chop it up.
-        // Note: we don't implement any ciphersuites with nonzero mac_key_len.
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();
+        let parts = split_key_block(&key_block, self.suite.aead_alg.mac_key_len(), &shape);
 
-        let (client_write_key, key_block) = key_block.split_at(shape.enc_key_len);
-        let (server_write_key, key_block) = key_block.split_at(shape.enc_key_len);
-        let (client_write_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
-        let (server_write_iv, extra) = key_block.split_at(shape.fixed_iv_len);
-
-        let (write_key, write_iv, read_key, read_iv) = match side {
-            Side::Client => (
-                client_write_key,
-                client_write_iv,
-                server_write_key,
-                server_write_iv,
-            ),
-            Side::Server => (
-                server_write_key,
-                server_write_iv,
-                client_write_key,
-                client_write_iv,
-            ),
+        let (write, read) = match side {
+            Side::Client => (parts.client, parts.server),
+            Side::Server => (parts.server, parts.client),
         };
 
         (
             self.suite
                 .aead_alg
-                .decrypter(AeadKey::new(read_key), read_iv),
+                .decrypter(AeadKey::new(read.key), read.iv),
             self.suite
                 .aead_alg
-                .encrypter(AeadKey::new(write_key), write_iv, extra),
+                .encrypter(AeadKey::new(write.key), write.iv, parts.extra),
         )
     }
 
-    fn make_key_block(&self) -> Vec<u8> {
+    fn make_key_block(&self) -> Zeroizing<Vec<u8>> {
         let shape = self.suite.aead_alg.key_block_shape();
+        let mac_key_len = self.suite.aead_alg.mac_key_len();
 
-        let len = (shape.enc_key_len + shape.fixed_iv_len) * 2 + shape.explicit_nonce_len;
+        let len =
+            2 * (mac_key_len + shape.enc_key_len + shape.fixed_iv_len) + shape.explicit_nonce_len;
 
-        let mut out = vec![0u8; len];
+        let mut out = Zeroizing::new(vec![0u8; len]);
 
         // NOTE: opposite order to above for no good reason.
         // Don't design security protocols on drugs, kids.
@@ -306,21 +295,17 @@ impl ConnectionSecrets {
         // Make a key block, and chop it up
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();
-
-        let (client_key, key_block) = key_block.split_at(shape.enc_key_len);
-        let (server_key, key_block) = key_block.split_at(shape.enc_key_len);
-        let (client_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
-        let (server_iv, explicit_nonce) = key_block.split_at(shape.fixed_iv_len);
+        let parts = split_key_block(&key_block, self.suite.aead_alg.mac_key_len(), &shape);
 
         let client_secrets = self.suite.aead_alg.extract_keys(
-            AeadKey::new(client_key),
-            client_iv,
-            explicit_nonce,
+            AeadKey::new(parts.client.key),
+            parts.client.iv,
+            parts.extra,
         )?;
         let server_secrets = self.suite.aead_alg.extract_keys(
-            AeadKey::new(server_key),
-            server_iv,
-            explicit_nonce,
+            AeadKey::new(parts.server.key),
+            parts.server.iv,
+            parts.extra,
         )?;
 
         let (tx, rx) = match side {
@@ -359,6 +344,58 @@ fn join_randoms(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
     randoms[..32].copy_from_slice(first);
     randoms[32..].copy_from_slice(second);
     randoms
+}
+
+/// The keys of one direction, from a key block.
+#[derive(Clone, Copy)]
+struct DirectionKeys<'a> {
+    /// The AEAD key, or the cipher key of a suite with a MAC key.
+    key: &'a [u8],
+
+    /// The `iv` argument of the suite's encrypter, decrypter and `extract_keys`: the MAC key when
+    /// the suite has one, and the fixed IV otherwise.
+    iv: &'a [u8],
+}
+
+impl<'a> DirectionKeys<'a> {
+    fn new(mac_key: &'a [u8], key: &'a [u8], fixed_iv: &'a [u8]) -> Self {
+        // No suite has both, and there is one argument for them.
+        debug_assert!(mac_key.is_empty() || fixed_iv.is_empty());
+        let iv = if mac_key.is_empty() { fixed_iv } else { mac_key };
+        Self { key, iv }
+    }
+}
+
+/// A key block, split as RFC 5246 section 6.3 orders it.
+struct KeyBlockParts<'a> {
+    client: DirectionKeys<'a>,
+    server: DirectionKeys<'a>,
+
+    /// The explicit nonce bytes, which are the `extra` argument of the encrypter.
+    extra: &'a [u8],
+}
+
+/// Split `key_block` into the client MAC key, the server MAC key, the client key, the server key,
+/// the client fixed IV, the server fixed IV and the explicit nonce bytes, in that order.
+///
+/// `mac_key_len` is zero for AEAD suites, and then the MAC keys are empty.
+fn split_key_block<'a>(
+    key_block: &'a [u8],
+    mac_key_len: usize,
+    shape: &KeyBlockShape,
+) -> KeyBlockParts<'a> {
+    let (client_mac, key_block) = key_block.split_at(mac_key_len);
+    let (server_mac, key_block) = key_block.split_at(mac_key_len);
+    let (client_key, key_block) = key_block.split_at(shape.enc_key_len);
+    let (server_key, key_block) = key_block.split_at(shape.enc_key_len);
+    let (client_fixed_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
+    let (server_fixed_iv, extra) = key_block.split_at(shape.fixed_iv_len);
+
+    KeyBlockParts {
+        client: DirectionKeys::new(client_mac, client_key, client_fixed_iv),
+        server: DirectionKeys::new(server_mac, server_key, server_fixed_iv),
+        extra,
+    }
 }
 
 type MessageCipherPair = (Box<dyn MessageDecrypter>, Box<dyn MessageEncrypter>);
@@ -446,5 +483,47 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod key_block_tests {
+    use super::*;
+
+    #[test]
+    fn key_block_with_mac_keys_splits_in_rfc5246_order() {
+        // 20 byte MAC keys, 16 byte keys and 8 explicit bytes. No suite has a MAC key and a fixed IV.
+        let shape = KeyBlockShape {
+            enc_key_len: 16,
+            fixed_iv_len: 0,
+            explicit_nonce_len: 8,
+        };
+        let key_block: Vec<u8> = (0..2 * (20 + 16) + 8)
+            .map(|i| i as u8)
+            .collect();
+
+        let parts = split_key_block(&key_block, 20, &shape);
+        assert_eq!(parts.client.iv, &key_block[0..20]);
+        assert_eq!(parts.server.iv, &key_block[20..40]);
+        assert_eq!(parts.client.key, &key_block[40..56]);
+        assert_eq!(parts.server.key, &key_block[56..72]);
+        assert_eq!(parts.extra, &key_block[72..80]);
+    }
+
+    #[test]
+    fn key_block_without_mac_keys_keeps_fixed_ivs() {
+        let shape = KeyBlockShape {
+            enc_key_len: 16,
+            fixed_iv_len: 4,
+            explicit_nonce_len: 0,
+        };
+        let key_block: Vec<u8> = (0..2 * (16 + 4)).map(|i| i as u8).collect();
+
+        let parts = split_key_block(&key_block, 0, &shape);
+        assert_eq!(parts.client.key, &key_block[0..16]);
+        assert_eq!(parts.server.key, &key_block[16..32]);
+        assert_eq!(parts.client.iv, &key_block[32..36]);
+        assert_eq!(parts.server.iv, &key_block[36..40]);
+        assert!(parts.extra.is_empty());
     }
 }

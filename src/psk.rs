@@ -105,7 +105,8 @@ pub(crate) fn offers_tls13(ssl: &Ssl) -> bool {
 pub(crate) fn hash_of(cipher: &SslCipher) -> Option<HashAlgorithm> {
     match cipher.protocol_id() {
         0x1301 | 0x1303 | 0xc02b | 0xc02f | 0xcca8 | 0xcca9 => Some(HashAlgorithm::SHA256),
-        0x1302 | 0xc02c | 0xc030 => Some(HashAlgorithm::SHA384),
+        0xc009 | 0xc00a | 0xc013 | 0xc014 | 0xc023 | 0xc027 => Some(HashAlgorithm::SHA256),
+        0x1302 | 0xc02c | 0xc030 | 0xc024 | 0xc028 => Some(HashAlgorithm::SHA384),
         _ => None,
     }
 }

@@ -88,7 +88,13 @@ const TLS1_1_VERSION: c_int = 0x0302;
 const MIN_BITS: [c_int; 6] = [0, 80, 112, 128, 192, 256];
 
 /// The ECDHE suites, which are forward secret. At level 3 only these and TLS 1.3 are allowed.
-const FORWARD_SECRET_IDS: [u16; 7] = [0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8, 0xccac];
+const FORWARD_SECRET_IDS: [u16; 15] = [
+    0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8, 0xccac, // AEAD suites
+    0xc009, 0xc00a, 0xc013, 0xc014, 0xc023, 0xc024, 0xc027, 0xc028, // CBC suites
+];
+
+/// The suites whose MAC is HMAC-SHA1, which is 160 bits of security.
+const SHA1_MAC_IDS: [u16; 4] = [0xc009, 0xc00a, 0xc013, 0xc014];
 
 pub(crate) fn min_bits(level: c_int) -> c_int {
     MIN_BITS[level.clamp(0, 5) as usize]
@@ -114,11 +120,14 @@ pub(crate) fn default_allows(
             let Some(cipher) = (unsafe { other.cast::<SslCipher>().as_ref() }) else {
                 return false;
             };
-            // Every suite that BlazeSSL has is an AEAD suite, so there is no NULL authentication,
-            // MD5 or SHA-1 MAC to refuse.
-            let tls13 = (0x1301..=0x1305).contains(&cipher.protocol_id());
+            // No NULL authentication or MD5 MAC exists in BlazeSSL. An HMAC-SHA1 suite is refused
+            // above 160 bits, as OpenSSL refuses it.
+            let id = cipher.protocol_id();
+            let tls13 = (0x1301..=0x1305).contains(&id);
+            let sha1_too_weak = minbits > 160 && SHA1_MAC_IDS.contains(&id);
             bits >= minbits
-                && (level < 3 || tls13 || FORWARD_SECRET_IDS.contains(&cipher.protocol_id()))
+                && !sha1_too_weak
+                && (level < 3 || tls13 || FORWARD_SECRET_IDS.contains(&id))
         }
         // OpenSSL 3.0 itself refuses TLS 1.0 from level 3 and TLS 1.1 from level 4 only, and later
         // releases, and 3.0 in Ubuntu, from level 1. BlazeSSL has neither version.
@@ -429,10 +438,10 @@ fn server_queries(
 impl Ssl {
     pub(crate) fn cipher_refused(&self, id: u16) -> bool {
         // The TLS 1.2 suites whose authentication has no allowed signature algorithm are out.
-        let masked = match id {
-            0xc02f | 0xc030 | 0xcca8 => self.refusals.refused(&[SIGALG_MASK], AUTH_RSA),
-            0xc02b | 0xc02c | 0xcca9 => self.refusals.refused(&[SIGALG_MASK], AUTH_ECDSA),
-            _ => false,
+        let masked = match crate::sign::signed_by_rsa(id) {
+            Some(true) => self.refusals.refused(&[SIGALG_MASK], AUTH_RSA),
+            Some(false) => self.refusals.refused(&[SIGALG_MASK], AUTH_ECDSA),
+            None => false,
         };
         masked || self.refusals.refused(&CIPHER_OPS, id)
     }

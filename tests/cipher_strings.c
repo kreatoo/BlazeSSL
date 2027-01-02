@@ -632,7 +632,7 @@ static void connections(void) {
                            .ssl_ciphers = AES256_FIRST,
                            SERVER_ORDER},
              1);
-  connection("suites we lack in the list", "rsa",
+  connection("a CBC suite in the list", "rsa",
              (struct side){.ciphers = "ECDHE-RSA-AES128-SHA256:"
                                       "ECDHE-RSA-AES256-GCM-SHA384",
                            TLS12},

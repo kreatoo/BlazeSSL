@@ -78,7 +78,7 @@ Ubuntu 26.10 with OpenSSL 4.0.3, `libssl.so.4`. HAProxy 3.2.31 does not compile 
 
 ## What fails
 
-These tests need cipher suites that rustls does not have, by design: static RSA, Diffie-Hellman, CBC, and suites
+These tests need cipher suites that BlazeSSL does not have, by design: static RSA, Diffie-Hellman, CBC other than the ECDHE CBC suites, and suites
 without a certificate.
 
 - Redis and Valkey: `TLS: Verify tls-ciphers behaves as expected` and `TLS: Verify tls-prefer-server-ciphers

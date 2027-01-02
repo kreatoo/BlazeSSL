@@ -107,8 +107,8 @@ static const struct cmd_case cases[] = {
     CASE("Options", "Bogus"),
     CASE("Options", ""),
     CASE("Options", NULL),
-    /* Cipher suites. The CBC string is not compared: BlazeSSL has no CBC
-       suites. */
+    /* Cipher suites. The static RSA string is not compared: BlazeSSL has no
+       static RSA suites. */
     CASE("CipherString", "ECDHE-RSA-AES128-GCM-SHA256"),
     CASE("CipherString", "DEFAULT:!aNULL:@SECLEVEL=1"),
     CASE("CipherString", "bogus-cipher"),
@@ -245,8 +245,9 @@ static int names_one_cipher(const char *value) {
 }
 
 /* The TLS 1.3 suites of the list, and whether the named suite is in it. A list
- * of TLS 1.2 suites differs from BlazeSSL's, which has no CBC or static suites,
- * so it is not printed. Only for a command that applied. */
+ * of TLS 1.2 suites differs from BlazeSSL's, which has no static suites and
+ * no CBC suite in its default list, so it is not printed. Only for a command
+ * that applied. */
 static void print_ciphers(STACK_OF(SSL_CIPHER) * list, const struct cmd_case *c,
                           int rv) {
   if (!is_cipher_command(c->cmd) || rv != 2) {

@@ -2799,11 +2799,7 @@ impl NotThreadSafe<Ssl> {
     ///
     /// None means that nothing is sent: a callback failed, or the application refused the session.
     /// See `ServerHelloHook`.
-    fn server_hello_made(
-        &self,
-        initial: Vec<u8>,
-        common: &rustls::CommonState,
-    ) -> Option<Vec<u8>> {
+    fn server_hello_made(&self, initial: Vec<u8>, common: &rustls::CommonState) -> Option<Vec<u8>> {
         {
             let mut ssl = self.get_mut();
             ssl.suite_snapshot = common.negotiated_cipher_suite().map(|suite| suite.suite());

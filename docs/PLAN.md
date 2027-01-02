@@ -36,13 +36,13 @@ Phases 0, 1 and 2 are done. Each row below is the output of `ci/test.sh` on x86-
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 173 of 173 | 137 of 137 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 173 of 173 | 137 of 137 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 185 of 185 | 137 of 137 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 185 of 185 | 137 of 137 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 186 of 186 | 144 of 144 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 186 of 186 | 144 of 144 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 198 of 198 | 144 of 144 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 198 of 198 | 144 of 144 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04. It passed 11 of 20 on Debian 13.
-The 116 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
+The 123 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -139,7 +139,7 @@ New handshake code is where security bugs appear. The counts are packages that c
 - **DTLS.** dimpl is made for WebRTC. It has no RSA certificates and no session resumption, and it leaves
   certificate checks to us. RSA at least has to be added, upstream if they want it.
 - **OpenSSL's own QUIC connections** need about 40 functions, for hardly any programs.
-- **SRP** is deprecated in OpenSSL. It has only CBC and 3DES suites, which rustls refuses by design.
+- **SRP** is deprecated in OpenSSL. It has only CBC and 3DES suites. BlazeSSL has none of them.
 
 ## Moving to rustls 0.24
 

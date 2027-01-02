@@ -3,7 +3,8 @@
  *
  * `capabilities` prints what the library linked into this program can do, which
  * not every engine can: the hybrid post-quantum group, an ECDSA P-521
- * certificate, and ECDSA with SHA-512 on a P-256 key. The harness runs it with
+ * certificate, ECDSA with SHA-512 on a P-256 key, Encrypted Client Hello, and
+ * the ECDHE CBC suites. The harness runs it with
  * OpenSSL and with BlazeSSL, and skips the cases that need a part which only
  * OpenSSL has. The answers differ between the libraries by design, so they are
  * not compared. See tests/common/mod.rs.
@@ -157,6 +158,31 @@ static int has_group(const char *name) {
   return ok;
 }
 
+/* Whether a cipher list that names `list` is accepted. */
+static int has_ciphers(const char *list) {
+  SSL_CTX *ctx = SSL_CTX_new(TLS_method());
+  int ok = ctx != NULL && SSL_CTX_set_cipher_list(ctx, list) == 1;
+  ERR_clear_error();
+  SSL_CTX_free(ctx);
+  return ok;
+}
+
+/* Whether every ECDHE CBC suite of `cbc.c` is accepted by name. */
+static int has_cbc_suites(void) {
+  static const char *const names[] = {
+      "ECDHE-ECDSA-AES128-SHA",    "ECDHE-ECDSA-AES256-SHA",
+      "ECDHE-RSA-AES128-SHA",      "ECDHE-RSA-AES256-SHA",
+      "ECDHE-ECDSA-AES128-SHA256", "ECDHE-RSA-AES128-SHA256",
+      "ECDHE-ECDSA-AES256-SHA384", "ECDHE-RSA-AES256-SHA384",
+  };
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (!has_ciphers(names[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static void capabilities(void) {
   /* OpenSSL 3.5 and later know the hybrid group, and BlazeSSL knows it when its
    * engine has it. */
@@ -171,6 +197,7 @@ static void capabilities(void) {
   printf("capability ecdsa-sha512 %s\n",
          connects("ecdsa-p256", TLS1_2_VERSION, "ECDSA+SHA512") ? "yes" : "no");
   printf("capability ech %s\n", ech_offered() ? "yes" : "no");
+  printf("capability cbc %s\n", has_cbc_suites() ? "yes" : "no");
 }
 
 static void connection(const char *name, int version, const char *groups_client,

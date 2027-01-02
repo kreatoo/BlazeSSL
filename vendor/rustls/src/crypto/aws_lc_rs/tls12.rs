@@ -485,7 +485,14 @@ fn gcm_iv(write_iv: &[u8], explicit: &[u8]) -> Iv {
     Iv::new(iv)
 }
 
-struct Tls12Prf(&'static tls_prf::Algorithm);
+/// A TLS 1.2 PRF, from aws-lc-rs.
+pub struct Tls12Prf(&'static tls_prf::Algorithm);
+
+/// The TLS 1.2 PRF with SHA-256.
+pub static PRF_SHA256: Tls12Prf = Tls12Prf(&tls_prf::P_SHA256);
+
+/// The TLS 1.2 PRF with SHA-384.
+pub static PRF_SHA384: Tls12Prf = Tls12Prf(&tls_prf::P_SHA384);
 
 impl Prf for Tls12Prf {
     fn for_secret(&self, output: &mut [u8], secret: &[u8], label: &[u8], seed: &[u8]) {
