@@ -1,7 +1,7 @@
 //! ring 0.17, through rustls's `ring` provider. See `engine.rs`.
 //!
-//! ring has no post-quantum groups, and no ECDSA with P-521. Those are missing here, and the library
-//! leaves them out. See `docs/manual/compatibility.md`.
+//! ring has no post-quantum groups, no P-521 group, and no ECDSA with P-521. Those are missing here,
+//! and the library leaves them out. See `docs/manual/compatibility.md`.
 
 use rustls::crypto::ring::cipher_suite::{
     TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, TLS_PSK_WITH_AES_128_GCM_SHA256,

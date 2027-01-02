@@ -67,19 +67,23 @@ extern "C" {
     pub fn BIO_copy_next_retry(bio: *mut BIO);
     pub fn BIO_ctrl(b: *mut BIO, cmd: c_int, larg: c_long, parg: *mut c_void) -> c_long;
     pub fn BIO_dump_indent(bio: *mut BIO, data: *const c_char, len: c_int, indent: c_int) -> c_int;
+    #[cfg(ossl_abi = "4")]
+    pub fn BIO_eof(b: *mut BIO) -> c_int;
     pub fn BIO_f_buffer() -> *const BIO_METHOD;
     pub fn BIO_find_type(b: *mut BIO, typ: c_int) -> *mut BIO;
     pub fn BIO_free(b: *mut BIO) -> c_int;
+    pub fn BIO_get_callback_ex(b: *const BIO) -> Option<unsafe extern "C" fn()>;
     pub fn BIO_get_data(bio: *mut BIO) -> *mut c_void;
     pub fn BIO_get_init(bio: *mut BIO) -> c_int;
     pub fn BIO_get_retry_reason(b: *mut BIO) -> c_int;
     pub fn BIO_get_shutdown(bio: *mut BIO) -> c_int;
     pub fn BIO_method_type(b: *const BIO) -> c_int;
     pub fn BIO_new(meth: *const BIO_METHOD) -> *mut BIO;
-    pub fn BIO_new_fd(fd: c_int, close_flag: c_int) -> *mut BIO;
     pub fn BIO_new_fp(stream: *mut FILE, close_flag: c_int) -> *mut BIO;
     pub fn BIO_next(bio: *mut BIO) -> *mut BIO;
     pub fn BIO_push(bio: *mut BIO, next: *mut BIO) -> *mut BIO;
+    pub fn BIO_read(b: *mut BIO, data: *mut c_void, dlen: c_int) -> c_int;
+    #[cfg(ossl_abi = "4")]
     pub fn BIO_read_ex(b: *mut BIO, data: *mut c_void, dlen: usize, readbytes: *mut usize)
         -> c_int;
     pub fn BIO_s_connect() -> *const BIO_METHOD;

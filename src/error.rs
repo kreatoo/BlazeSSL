@@ -37,6 +37,10 @@ pub const BAD_PSK: c_int = 219;
 pub const PSK_IDENTITY_NOT_FOUND: c_int = 223;
 pub const MISSING_SIGALGS_EXTENSION: c_int = 112;
 pub const NO_SUITABLE_SIGNATURE_ALGORITHM: c_int = 118;
+pub const PACKET_LENGTH_TOO_LONG: c_int = 198;
+pub const NO_SHARED_SIGNATURE_ALGORITHMS: c_int = 376;
+/// `SSL_R_BAD_RECORD_TYPE`, from `abi/ssl-reasons-3.txt`.
+pub const BAD_RECORD_TYPE: c_int = 443;
 pub const TOO_MANY_KEY_UPDATES: c_int = 132;
 pub const INVALID_KEY_UPDATE_TYPE: c_int = 120;
 pub const STILL_IN_INIT: c_int = 121;
@@ -72,6 +76,11 @@ pub const BINDER_DOES_NOT_VERIFY: c_int = 253;
 pub const UNSUPPORTED_PROTOCOL: c_int = 258;
 pub const WRONG_CIPHER_RETURNED: c_int = 261;
 pub const WRONG_SSL_VERSION: c_int = 266;
+pub const NOT_SERVER: c_int = 284;
+pub const EXTENSION_NOT_RECEIVED: c_int = 279;
+pub const INVALID_CONFIG: c_int = 283;
+pub const REQUEST_PENDING: c_int = 285;
+pub const REQUEST_SENT: c_int = 286;
 pub const WRONG_VERSION_NUMBER: c_int = 267;
 pub const X509_LIB: c_int = 268;
 pub const BAD_LENGTH: c_int = 271;
@@ -91,6 +100,7 @@ pub const UNEXPECTED_EOF_WHILE_READING: c_int = 294;
 #[cfg(not(miri))]
 pub const RECORD_LAYER_FAILURE: c_int = 313;
 pub const WRONG_SIGNATURE_TYPE: c_int = 370;
+pub const WRONG_CURVE: c_int = 378;
 pub const CERT_CB_ERROR: c_int = 377;
 pub const COPY_PARAMETERS_FAILED: c_int = 296;
 pub const EE_KEY_TOO_SMALL: c_int = 399;
@@ -220,6 +230,11 @@ impl Error {
         }
     }
 
+    /// The text that says what failed, for the errors that have one.
+    pub(crate) fn hint(&self) -> Option<&str> {
+        self.string.as_deref()
+    }
+
     /// An error that is on the queue already.
     pub fn queued() -> Self {
         Self {
@@ -306,9 +321,9 @@ impl Error {
     /// The alert to send when we refuse a client because of this error.
     pub fn alert(&self) -> AlertDescription {
         match self.reason {
-            Reason::Ssl(NO_SHARED_CIPHER | NO_SUITABLE_SIGNATURE_ALGORITHM) => {
-                AlertDescription::HandshakeFailure
-            }
+            Reason::Ssl(
+                NO_SHARED_CIPHER | NO_SUITABLE_SIGNATURE_ALGORITHM | NO_SHARED_SIGNATURE_ALGORITHMS,
+            ) => AlertDescription::HandshakeFailure,
             Reason::Ssl(NO_SUITABLE_KEY_SHARE) => AlertDescription::HandshakeFailure,
             Reason::Ssl(NO_PROTOCOLS_AVAILABLE) => AlertDescription::ProtocolVersion,
             _ => AlertDescription::InternalError,
@@ -389,6 +404,9 @@ fn reason_for(err: &rustls::Error) -> c_int {
             InvalidMessage::InvalidContentType => UNEXPECTED_RECORD,
             InvalidMessage::UnexpectedMessage(_) => UNEXPECTED_MESSAGE,
             InvalidMessage::MessageTooLarge => ENCRYPTED_LENGTH_TOO_LONG,
+            // OpenSSL reports a certificate list that is over max_cert_list this way.
+            InvalidMessage::CertificatePayloadTooLarge
+            | InvalidMessage::HandshakePayloadTooLarge => EXCESSIVE_MESSAGE_SIZE,
             InvalidMessage::DuplicateExtension(_) => BAD_EXTENSION,
             _ => LENGTH_MISMATCH,
         },
@@ -415,6 +433,7 @@ fn reason_for(err: &rustls::Error) -> c_int {
             | PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry => WRONG_CIPHER_RETURNED,
             PeerMisbehaved::SignedKxWithWrongAlgorithm
             | PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme => WRONG_SIGNATURE_TYPE,
+            PeerMisbehaved::SignedHandshakeWithUnofferedCurve => WRONG_CURVE,
             PeerMisbehaved::TooManyWarningAlertsReceived => TOO_MANY_WARN_ALERTS,
             PeerMisbehaved::TooManyKeyUpdateRequests => TOO_MANY_KEY_UPDATES,
             PeerMisbehaved::IncorrectBinder => BINDER_DOES_NOT_VERIFY,

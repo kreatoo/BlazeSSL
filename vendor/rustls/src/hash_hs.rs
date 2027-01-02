@@ -154,6 +154,14 @@ impl HandshakeHash {
         self.add_raw(&old_handshake_hash_msg.get_encoding());
     }
 
+    /// A copy of this transcript that does not keep the messages for client authentication. The
+    /// copy starts a post-handshake authentication, as `pha_dgst` does in OpenSSL.
+    pub(crate) fn snapshot(&self) -> HandshakeHash {
+        let mut copy = self.clone();
+        copy.abandon_client_auth();
+        copy
+    }
+
     /// Get the current hash value.
     pub(crate) fn current_hash(&self) -> hash::Output {
         self.ctx.fork_finish()

@@ -145,3 +145,32 @@ directory with the new release in one commit, and apply the changes that are sti
   ticket whose age is more than its lifetime hint is not offered (`is_too_old`). A TLS 1.2 ticket is judged as before.
   A server's early data is judged with `recv_max_early_data`: it skips rejected records within `recv_max_early_data`
   plus `EARLY_DATA_CIPHERTEXT_OVERHEAD` (104 bytes, `ssl_local.h`), as OpenSSL's `ossl_early_data_count_ok` does.
+- `src/common_state.rs`, `src/client/tls13.rs`, `src/client/tls12.rs`, `src/server/tls13.rs`, `src/server/tls12.rs`:
+  `CommonState::own_key_share` and `peer_key_share`, which give the group and the public key shares of the key
+  exchange, for `SSL_get_tmp_key` and `SSL_get_peer_tmp_key`. `record_key_exchange` keeps one copy of each share when
+  a key exchange is made, which is two small allocations per handshake. It does not change the key exchange. The
+  private keys are not kept. A resumption without a key exchange has no shares.
+- `src/crypto/aws_lc_rs/p521.rs` (new), `src/crypto/aws_lc_rs/mod.rs`: the secp521r1 key exchange group, ECDH on P-521 with
+  aws-lc-rs, as `kx_group::SECP521R1`. `kx.rs` has the other ECDH groups, but it is shared with ring, and ring has no P-521.
+  The group checks that the peer's point is uncompressed and of 133 bytes. The AWS-LC engine lists it, and the ring engine
+  does not. Nothing else changes. The hybrid groups, including SECP384R1MLKEM1024, were already exported by `kx_group`.
+- `src/error.rs`: `PeerMisbehaved::SignedHandshakeWithUnofferedCurve`, for BlazeSSL's verifier. In TLS 1.2, OpenSSL refuses an
+  ECDSA key on a curve that is not one of the offered groups.
+- Post-handshake client authentication (RFC 8446 section 4.6.2), as OpenSSL does it. `ClientConfig::post_handshake_auth`
+  is `false` by default. When it is `true`, TLS 1.3 connections send the empty `post_handshake_auth` extension, which
+  is not sent with QUIC. `ServerConnection::request_client_auth` (with `ClientAuthRequest`) queues a
+  `CertificateRequest` with a random 32 byte context, encrypted with the current traffic keys, and
+  `ServerConnection::offers_post_handshake_auth` says whether the client offered the extension. The client answers at
+  once with its Certificate, CertificateVerify and Finished, and the answer uses the current client traffic secret. No
+  key changes. The transcript of an answer starts from a copy of the hash through the client's Finished
+  (`HandshakeHash::snapshot`, as OpenSSL's `pha_dgst`). Tickets and KeyUpdates are not in it. The server keeps a copy of
+  the resumption secret only when the client offered the extension. The server accepts application data and KeyUpdate
+  between its request and the answer, and nothing but the Certificate, CertificateVerify and Finished after a
+  Certificate. A wrong context is a decode error, as OpenSSL sends. `CommonState::post_handshake_auths` and
+  `client_auth_pending` count the authentications. The answer is judged by the verifier of the request, and after a
+  good answer the server sends the tickets that the request asks for, with the original resumption secret.
+  Changed: `src/client/{builder,client_conn,hs,tls13,test}.rs`, `src/server/{hs,server_conn,tls13,test}.rs`,
+  `src/common_state.rs`, `src/hash_hs.rs`, `src/tls13/key_schedule.rs`, `src/msgs/handshake.rs`, `src/lib.rs`. The
+  handshake's certificate checks and decompression are now shared helpers in `src/server/tls13.rs`.
+
+`ci/rustls-tests.sh` runs rustls's own unit tests on this copy. Run it after each change here.

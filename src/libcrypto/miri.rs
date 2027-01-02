@@ -12,6 +12,12 @@ pub extern "C" fn OpenSSL_version_num() -> std::ffi::c_ulong {
     0x3050_0000
 }
 
+/// Nothing is initialized under Miri, and every step succeeds.
+#[no_mangle]
+pub extern "C" fn OPENSSL_init_crypto(_opts: u64, _settings: *const c_void) -> c_int {
+    1
+}
+
 /// Writes nothing, and says that all was written.
 #[no_mangle]
 pub extern "C" fn BIO_write(_bio: *mut c_void, _data: *const c_void, len: c_int) -> c_int {

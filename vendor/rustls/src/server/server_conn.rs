@@ -13,7 +13,6 @@ use super::hs;
 #[cfg(feature = "std")]
 use crate::WantsVerifier;
 use crate::builder::ConfigBuilder;
-#[cfg(feature = "std")]
 use crate::common_state::State;
 use crate::common_state::{CommonState, Protocol, Side};
 use crate::conn::{ConnectionCommon, ConnectionCore, UnbufferedConnectionCommon};
@@ -737,7 +736,7 @@ mod connection {
     use std::io;
 
     use super::{
-        Accepted, Accepting, EarlyDataState, ServerConfig, ServerConnectionData,
+        Accepted, Accepting, ClientAuthRequest, EarlyDataState, ServerConfig, ServerConnectionData,
         ServerExtensionsInput,
     };
     use crate::common_state::{CommonState, Context, Side};
@@ -882,6 +881,29 @@ mod connection {
         /// Whether the early data was accepted and its end, EndOfEarlyData, has not come yet.
         pub fn is_early_data_pending(&self) -> bool {
             self.inner.core.data.early_data.is_pending()
+        }
+
+        /// Whether the client offered post-handshake client authentication and TLS 1.3 was
+        /// negotiated. The client offers it with [`crate::ClientConfig::post_handshake_auth`].
+        pub fn offers_post_handshake_auth(&self) -> bool {
+            let common = &self.inner.core.common_state;
+            common.post_handshake_auth_offered
+                && common.negotiated_version == Some(crate::enums::ProtocolVersion::TLSv1_3)
+        }
+
+        /// Asks the client to authenticate again after the handshake, as RFC 8446 section 4.6.2
+        /// describes. The `CertificateRequest` is queued now and is sent with the current traffic
+        /// keys. The client's answer is processed while reading.
+        ///
+        /// The request has a random context of 32 bytes. Its answer is judged by
+        /// `request.verifier`. After a successful answer, `request.tickets` session tickets are sent
+        /// with the original resumption secret.
+        ///
+        /// Fails with `HandshakeNotComplete` during the handshake. Fails with `General`, and changes
+        /// nothing, for TLS 1.2, QUIC, a client that did not offer the extension, or a request that
+        /// is still pending.
+        pub fn request_client_auth(&mut self, request: ClientAuthRequest) -> Result<(), Error> {
+            self.inner.core.request_client_auth(request)
         }
 
         /// Return true if the connection was made with a `ServerConfig` that is FIPS compatible.
@@ -1403,7 +1425,39 @@ impl Debug for EarlyDataState {
     }
 }
 
+/// What a post-handshake authentication asks the client for. See
+/// [`ServerConnection::request_client_auth`].
+pub struct ClientAuthRequest {
+    /// Judges the client's answer. It also gives the signature schemes and the CA names of the
+    /// request.
+    pub verifier: Arc<dyn verify::ClientCertVerifier>,
+    /// How many session tickets to send after the answer.
+    pub tickets: usize,
+    /// Whether the peer's earlier certificates stay when it answers without one. Otherwise such an
+    /// answer removes them.
+    pub keep_peer_certificates: bool,
+}
+
 impl ConnectionCore<ServerConnectionData> {
+    /// Queues a `CertificateRequest` for post-handshake authentication, as
+    /// [`ServerConnection::request_client_auth`] describes.
+    pub(crate) fn request_client_auth(&mut self, request: ClientAuthRequest) -> Result<(), Error> {
+        if self.common_state.is_handshaking() {
+            return Err(Error::HandshakeNotComplete);
+        }
+        if self.common_state.is_quic()
+            || self.common_state.negotiated_version != Some(ProtocolVersion::TLSv1_3)
+        {
+            return Err(Error::General(
+                "post-handshake client authentication needs TLS 1.3 over TCP".into(),
+            ));
+        }
+        match &mut self.state {
+            Ok(st) => st.request_client_auth(&mut self.common_state, request),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
     pub(crate) fn for_server(
         config: Arc<ServerConfig>,
         extra_exts: ServerExtensionsInput<'static>,

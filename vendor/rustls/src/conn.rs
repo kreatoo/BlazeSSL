@@ -9,7 +9,7 @@ use kernel::KernelConnection;
 
 use crate::common_state::{CommonState, Context, DEFAULT_BUFFER_LIMIT, IoState, State};
 use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
-use crate::error::{Error, PeerMisbehaved};
+use crate::error::{Error, InvalidMessage, PeerMisbehaved};
 use crate::log::trace;
 use crate::msgs::deframer::DeframerIter;
 use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
@@ -49,6 +49,13 @@ mod connection {
     }
 
     impl Connection {
+        /// Queue a fatal alert for a record that the caller refused before rustls read its body.
+        ///
+        /// The alert is encrypted once the keys are in place. The caller fails the connection itself.
+        pub fn queue_fatal_alert(&mut self, alert: crate::enums::AlertDescription) {
+            self.send_application_alert(alert);
+        }
+
         /// Read TLS content from `rd`.
         ///
         /// See [`ConnectionCommon::read_tls()`] for more information.
@@ -1180,8 +1187,21 @@ impl<Data> ConnectionCore<Data> {
                     self.common_state.quic.alert = Some(AlertDescription::DecodeError);
                     error
                 } else {
-                    self.common_state
-                        .send_fatal_alert(AlertDescription::DecodeError, error)
+                    // As OpenSSL sends them: a bad content type is an unexpected message, and a bad
+                    // version or length is a protocol version or record overflow error.
+                    let alert = match &error {
+                        Error::InvalidMessage(InvalidMessage::InvalidContentType) => {
+                            AlertDescription::UnexpectedMessage
+                        }
+                        Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion) => {
+                            AlertDescription::ProtocolVersion
+                        }
+                        Error::InvalidMessage(InvalidMessage::MessageTooLarge) => {
+                            AlertDescription::RecordOverflow
+                        }
+                        _ => AlertDescription::DecodeError,
+                    };
+                    self.common_state.send_fatal_alert(alert, error)
                 }
             }
             Error::PeerSentOversizedRecord => self

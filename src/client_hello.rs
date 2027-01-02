@@ -146,6 +146,8 @@ pub struct HelloInfo {
     pub key_shares: Vec<u16>,
     /// The client asked for a stapled OCSP response.
     pub wants_ocsp: bool,
+    /// The first host name of the SNI extension, as the client sent it.
+    pub server_name: Option<Vec<u8>>,
     /// The client's QUIC transport parameters.
     pub quic_params: Option<Vec<u8>>,
 }
@@ -165,6 +167,8 @@ impl HelloInfo {
         for (typ, data) in hello.extensions() {
             let mut data = Reader(data);
             match typ {
+                // server_name: the first host_name, whatever it holds
+                0 => out.server_name = host_name(data),
                 // status_request, of type ocsp
                 5 => out.wants_ocsp = data.u8() == Some(1),
                 // signature_algorithms
@@ -190,6 +194,19 @@ impl HelloInfo {
         }
         Some(out)
     }
+}
+
+/// The first host_name of a server_name extension. OpenSSL keeps any bytes,
+/// so they are not checked.
+fn host_name(mut data: Reader<'_>) -> Option<Vec<u8>> {
+    let mut names = Reader(data.vector16()?);
+    while let Some(kind) = names.u8() {
+        let name = names.vector16()?;
+        if kind == 0 {
+            return Some(name.to_vec());
+        }
+    }
+    None
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -257,6 +274,7 @@ mod tests {
             offers_tls13: true,
             key_shares: vec![29],
             wants_ocsp: true,
+            server_name: None,
             quic_params: Some(vec![4, 1, 7]),
             ciphers: vec![0x1301],
             signature_algorithms: vec![],

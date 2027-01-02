@@ -73,6 +73,14 @@ fn state_names(state: HandshakeState) -> (&'static CStr, &'static CStr) {
         HandshakeState::Error => (c"error", c"SSLERR"),
         HandshakeState::ClientAwaitingServerHello => (c"SSLv3/TLS write client hello", c"TWCH"),
         HandshakeState::ServerAwaitingClientHello => (c"SSLv3/TLS read client hello", c"TRCH"),
+        HandshakeState::ClientReadingCertRequest => {
+            (c"SSLv3/TLS read server certificate request", c"TRCR")
+        }
+        HandshakeState::FailedCert => (c"SSLv3/TLS read client certificate", c"TRCC"),
+        HandshakeState::FailedCompressedCert => {
+            (c"TLSv1.3 read client compressed certificate", c"TRCCC")
+        }
+        HandshakeState::FailedCertVerify => (c"SSLv3/TLS read certificate verify", c"TRCV"),
     }
 }
 

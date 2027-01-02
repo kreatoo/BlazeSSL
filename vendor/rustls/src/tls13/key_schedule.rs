@@ -575,6 +575,14 @@ impl KeyScheduleTraffic {
         Ok(())
     }
 
+    /// The `verify_data` of a Finished over `hs_hash` that is keyed with the current client traffic
+    /// secret, the secret of the client's sending direction. Post-handshake authentication uses it,
+    /// and no key changes. See RFC 8446 section 4.4.4.
+    pub(crate) fn sign_current_client_finish(&self, hs_hash: &hash::Output) -> hmac::Tag {
+        self.ks
+            .sign_finish(&self.current_client_traffic_secret, hs_hash)
+    }
+
     pub(crate) fn update_decrypter(&mut self, common: &mut CommonState) {
         let secret = self.next_application_traffic_secret(common.side.peer());
         self.ks.set_decrypter(&secret, common);

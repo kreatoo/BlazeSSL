@@ -31,6 +31,7 @@ pub(crate) mod hash;
 pub(crate) mod hmac;
 #[path = "../ring/kx.rs"]
 pub(crate) mod kx;
+pub(crate) mod p521;
 #[path = "../ring/quic.rs"]
 pub(crate) mod quic;
 #[cfg(feature = "std")]
@@ -246,6 +247,7 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
 /// [`DEFAULT_KX_GROUPS`] is provided as an array of this provider's defaults.
 pub mod kx_group {
     pub use super::kx::{SECP256R1, SECP384R1, X25519};
+    pub use super::p521::SECP521R1;
     pub use super::pq::{
         MLKEM768, MLKEM1024, SECP256R1MLKEM768, SECP384R1MLKEM1024, X25519MLKEM768,
     };

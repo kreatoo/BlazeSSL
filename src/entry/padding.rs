@@ -3,6 +3,8 @@
 //! busy then, as it is for the other callbacks, and the `SSL` is not borrowed. See `msg_callback.rs`.
 
 use super::*;
+use crate::not_thread_safe::{NotThreadSafe, Shared};
+use crate::{Ssl, SslContext};
 
 /// `SSL3_RT_MAX_PLAIN_LENGTH`, the largest block size that OpenSSL accepts.
 const MAX_BLOCK_SIZE: usize = 16384;
@@ -59,18 +61,27 @@ entry! {
         let Some(ctx) = clone_arc(ctx) else {
             return 0;
         };
-        if padding_refused(app_block_size, hs_block_size) {
-            return 0;
-        }
-        let mut guard = ctx.get_mut();
-        let fields = &mut *guard;
-        store_block_sizes(
-            app_block_size,
-            hs_block_size,
-            &mut fields.block_padding,
-            &mut fields.handshake_padding,
-        )
+        set_ctx_block_padding(&ctx, app_block_size, hs_block_size)
     }
+}
+
+/// `SSL_CTX_set_block_padding_ex` on a context. Returns 1 on success, and 0 when the sizes are refused.
+pub(crate) fn set_ctx_block_padding(
+    ctx: &Shared<SslContext>,
+    app_block_size: usize,
+    hs_block_size: usize,
+) -> c_int {
+    if padding_refused(app_block_size, hs_block_size) {
+        return 0;
+    }
+    let mut guard = ctx.get_mut();
+    let fields = &mut *guard;
+    store_block_sizes(
+        app_block_size,
+        hs_block_size,
+        &mut fields.block_padding,
+        &mut fields.handshake_padding,
+    )
 }
 
 entry! {
@@ -89,22 +100,31 @@ entry! {
         let Some(ssl) = clone_arc(ssl) else {
             return 0;
         };
-        // QUIC pads whole packets itself, so record padding is refused there, as in OpenSSL.
-        if ssl.get().quic.is_some() && (app_block_size > 1 || hs_block_size > 1) {
-            return 0;
-        }
-        if padding_refused(app_block_size, hs_block_size) {
-            return 0;
-        }
-        let mut guard = ssl.get_mut();
-        let fields = &mut *guard;
-        store_block_sizes(
-            app_block_size,
-            hs_block_size,
-            &mut fields.block_padding,
-            &mut fields.handshake_padding,
-        )
+        set_ssl_block_padding(&ssl, app_block_size, hs_block_size)
     }
+}
+
+/// `SSL_set_block_padding_ex` on an SSL. Returns 1 on success, and 0 when the sizes are refused.
+pub(crate) fn set_ssl_block_padding(
+    ssl: &NotThreadSafe<Ssl>,
+    app_block_size: usize,
+    hs_block_size: usize,
+) -> c_int {
+    // QUIC pads whole packets itself, so record padding is refused there, as in OpenSSL.
+    if ssl.get().quic.is_some() && (app_block_size > 1 || hs_block_size > 1) {
+        return 0;
+    }
+    if padding_refused(app_block_size, hs_block_size) {
+        return 0;
+    }
+    let mut guard = ssl.get_mut();
+    let fields = &mut *guard;
+    store_block_sizes(
+        app_block_size,
+        hs_block_size,
+        &mut fields.block_padding,
+        &mut fields.handshake_padding,
+    )
 }
 
 entry! {

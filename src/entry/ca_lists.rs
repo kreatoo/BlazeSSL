@@ -120,25 +120,16 @@ pub(crate) fn names_from_der(subjects: &[&[u8]]) -> Option<OwnedX509NameStack> {
 
 /// Remember the names a client received in a CertificateRequest.
 pub(crate) fn remember_peer_ca_names(ssl: &NotThreadSafe<Ssl>, subjects: &[&[u8]]) {
-    let parsed = names_from_der(subjects);
+    // A request of TLS 1.3 without names has no extension for them, and OpenSSL has no list then. One of
+    // TLS 1.2 has an empty list.
+    let has_list = !subjects.is_empty() || !ssl.get().certreq_is_tls13;
+    let parsed = match has_list {
+        true => names_from_der(subjects),
+        false => None,
+    };
     let old = {
         let mut inner = ssl.get_mut();
         mem::replace(&mut inner.peer_ca_names, parsed)
-    };
-    drop(old);
-}
-
-/// In TLS 1.3, a server that sends no certificate_authorities extension leaves
-/// `peer_ca_names` NULL.  rustls calls the client certificate resolver with an
-/// empty list in both that case and a TLS 1.2 CertificateRequest with an empty
-/// CA list, so correct the TLS 1.3 case once the version is known.
-pub(crate) fn clear_empty_peer_ca_names(ssl: &NotThreadSafe<Ssl>) {
-    let old = {
-        let mut inner = ssl.get_mut();
-        match inner.peer_ca_names.as_ref() {
-            Some(list) if list.len() == 0 => inner.peer_ca_names.take(),
-            _ => None,
-        }
     };
     drop(old);
 }
@@ -169,7 +160,8 @@ unsafe fn load_client_ca_file(
     // SAFETY: `file` is not null, and is a string, as the caller promises.
     let file = unsafe { CStr::from_ptr(file) };
     // SAFETY: `list` is new, and nothing else uses it.
-    let read = unsafe { read_subjects(list.pointer(), file, Some(cert), &mut HashSet::new()) };
+    let read =
+        unsafe { read_subjects(list.pointer(), file, Some(cert), &mut HashSet::new(), false) };
     // Without a certificate in the file, the error from reading it stays on the queue.
     if !read || list.len() == 0 {
         return ptr::null_mut();
@@ -203,9 +195,25 @@ unsafe fn push(stack: *mut stack_st_X509_NAME, name: OwnedX509Name) -> bool {
     false
 }
 
+/// OpenSSL looks for a name in the application's list before it adds one. Before OpenSSL 3.5, that sorts
+/// the list, so the order that the application sees depends on it.
+///
+/// # Safety
+/// `stack` is null, or a valid stack of names that the application owns.
+unsafe fn sort_as_lookup(stack: *mut stack_st_X509_NAME) {
+    #[cfg(ossl_abi = "3")]
+    if crate::libcrypto::version() < 0x3050_0000 {
+        // SAFETY: as the caller promises.
+        unsafe { crate::libcrypto::x509::sort_names(stack) };
+    }
+    #[cfg(not(ossl_abi = "3"))]
+    let _ = stack;
+}
+
 /// Add the subjects of the certificates in a PEM file to `stack`, except those in `seen`.
 ///
-/// `cert` is None, or a certificate to read into. It is freed here.
+/// `cert` is None, or a certificate to read into. It is freed here. `sorts` is whether each lookup sorts the
+/// stack, see `sort_as_lookup`.
 ///
 /// # Safety
 /// `stack` is a valid stack of names that the application owns.
@@ -214,6 +222,7 @@ unsafe fn read_subjects(
     file: &CStr,
     cert: Option<OwnedX509>,
     seen: &mut HashSet<Vec<u8>>,
+    sorts: bool,
 ) -> bool {
     let mut certs = match CertFile::open(file, cert) {
         Ok(certs) => certs,
@@ -228,6 +237,10 @@ unsafe fn read_subjects(
         let Some(cert) = certs.next_cert() else {
             break;
         };
+        if sorts {
+            // SAFETY: `stack` is valid, as the caller promises.
+            unsafe { sort_as_lookup(stack) };
+        }
         // SAFETY: the certificate is read from the file, and lives until the reader is dropped.
         ok = match unsafe { subject(cert) } {
             Some((_, der)) if seen.contains(&der) => true,
@@ -272,7 +285,7 @@ unsafe fn add_file_subjects(
     seen: &mut HashSet<Vec<u8>>,
 ) -> bool {
     // SAFETY: as for `read_subjects`.
-    let ok = unsafe { read_subjects(stack, file, None, seen) };
+    let ok = unsafe { read_subjects(stack, file, None, seen, true) };
     if ok {
         err::clear();
     }
@@ -313,6 +326,8 @@ unsafe fn add_uris_recursive(
                     break;
                 };
                 // SAFETY: `stack` is valid, as the caller promises.
+                unsafe { sort_as_lookup(stack) };
+                // SAFETY: as above.
                 let known = unsafe { stack_ders(stack) }.contains(&der);
                 if !known {
                     // SAFETY: as above.

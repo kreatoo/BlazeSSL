@@ -30,7 +30,8 @@ use crate::msgs::ccs::ChangeCipherSpecPayload;
 use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::{ExtensionType, KeyUpdateRequest, NamedGroup};
 use crate::msgs::handshake::{
-    CERTIFICATE_MAX_SIZE_LIMIT, CertificatePayloadTls13, ClientExtensions, EchConfigPayload,
+    CERTIFICATE_MAX_SIZE_LIMIT, CertificatePayloadTls13, CertificateRequestPayloadTls13,
+    ClientExtensions, EchConfigPayload,
     HandshakeMessagePayload, HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13,
     PresharedKeyBinder, PresharedKeyIdentity, PresharedKeyOffer, ServerExtensions,
     ServerHelloPayload,
@@ -203,6 +204,9 @@ pub(super) fn handle_server_hello(
     };
 
     cx.common.kx_state.complete();
+    if let Some(own) = our_key_share.public_key() {
+        cx.common.record_key_exchange(group.name(), own, &their_key_share.payload.0);
+    }
     let shared_secret = our_key_share
         .complete(&their_key_share.payload.0)
         .map_err(|err| {
@@ -417,6 +421,15 @@ enum KeyExchangeChoice {
 }
 
 impl KeyExchangeChoice {
+    /// Our public key share in the group that the server chose: the classical share of a hybrid
+    /// when only its component is chosen.
+    fn public_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Whole(akx) => Some(akx.pub_key()),
+            Self::Component(akx) => akx.hybrid_component().map(|(_, key)| key),
+        }
+    }
+
     fn complete(self, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
         match self {
             Self::Whole(akx) => akx.complete(peer_pub_key),
@@ -1163,6 +1176,76 @@ impl State<ClientConnectionData> for ExpectCertificateOrCertReq {
     }
 }
 
+/// Chooses the client auth answer for a TLS 1.3 `CertificateRequest`. It keeps the signature
+/// schemes we can use, picks the compressor, and asks the resolver for a certificate. The
+/// handshake and post-handshake authentication both use it.
+fn client_auth_for_certificate_request(
+    config: &ClientConfig,
+    common: &mut CommonState,
+    certreq: &CertificateRequestPayloadTls13,
+) -> Result<ClientAuthDetails, Error> {
+    let requested = certreq
+        .extensions
+        .signature_algorithms
+        .as_deref()
+        .unwrap_or_default();
+    config
+        .client_auth_cert_resolver
+        .requested_schemes(ProtocolVersion::TLSv1_3, requested);
+    let compat_sigschemes = requested
+        .iter()
+        .cloned()
+        .filter(SignatureScheme::supported_in_tls13)
+        .collect::<Vec<SignatureScheme>>();
+
+    if compat_sigschemes.is_empty() {
+        return Err(common.send_fatal_alert(
+            AlertDescription::HandshakeFailure,
+            PeerIncompatible::NoCertificateRequestSignatureSchemesInCommon,
+        ));
+    }
+
+    let compat_compressor = certreq
+        .extensions
+        .certificate_compression_algorithms
+        .as_deref()
+        .and_then(|offered| {
+            // As OpenSSL does, the server's first algorithm, in its order, that we have.
+            offered.iter().find_map(|alg| {
+                config
+                    .cert_compressors
+                    .iter()
+                    .find(|compressor| compressor.algorithm() == *alg)
+            })
+        })
+        .cloned();
+
+    let client_auth = ClientAuthDetails::resolve(
+        config
+            .client_auth_cert_resolver
+            .as_ref(),
+        certreq
+            .extensions
+            .authority_names
+            .as_deref(),
+        &compat_sigschemes,
+        Some(certreq.context.0.clone()),
+        compat_compressor,
+        common.negotiated_client_cert_type,
+    );
+    if config
+        .client_auth_cert_resolver
+        .has_failed()
+    {
+        return Err(common.send_fatal_alert(
+            AlertDescription::InternalError,
+            Error::General("client certificate resolver failed".into()),
+        ));
+    }
+
+    Ok(client_auth)
+}
+
 // TLS1.3 version of CertificateRequest handling.  We then move to expecting the server
 // Certificate. Unfortunately the CertificateRequest type changed in an annoying way
 // in TLS1.3.
@@ -1207,61 +1290,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             ));
         }
 
-        let compat_sigschemes = certreq
-            .extensions
-            .signature_algorithms
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .cloned()
-            .filter(SignatureScheme::supported_in_tls13)
-            .collect::<Vec<SignatureScheme>>();
-
-        if compat_sigschemes.is_empty() {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::HandshakeFailure,
-                PeerIncompatible::NoCertificateRequestSignatureSchemesInCommon,
-            ));
-        }
-
-        let compat_compressor = certreq
-            .extensions
-            .certificate_compression_algorithms
-            .as_deref()
-            .and_then(|offered| {
-                // As OpenSSL does, the server's first algorithm, in its order, that we have.
-                offered.iter().find_map(|alg| {
-                    self.config
-                        .cert_compressors
-                        .iter()
-                        .find(|compressor| compressor.algorithm() == *alg)
-                })
-            })
-            .cloned();
-
-        let client_auth = ClientAuthDetails::resolve(
-            self.config
-                .client_auth_cert_resolver
-                .as_ref(),
-            certreq
-                .extensions
-                .authority_names
-                .as_deref(),
-            &compat_sigschemes,
-            Some(certreq.context.0.clone()),
-            compat_compressor,
-            cx.common.negotiated_client_cert_type,
-        );
-        if self
-            .config
-            .client_auth_cert_resolver
-            .has_failed()
-        {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::InternalError,
-                Error::General("client certificate resolver failed".into()),
-            ));
-        }
+        let client_auth = client_auth_for_certificate_request(&self.config, cx.common, certreq)?;
 
         Ok(if self.offered_cert_compression {
             Box::new(ExpectCertificateOrCompressedCertificate {
@@ -1803,6 +1832,15 @@ impl State<ClientConnectionData> for ExpectFinished {
         emit_finished_tls13(&mut flight, &verify_data);
         flight.finish(cx.common);
 
+        // A post-handshake authentication starts from this transcript, which holds our Finished.
+        // QUIC does not use the extension, so it keeps no transcript.
+        let post_handshake = match cx.common.post_handshake_auth_offered && !cx.common.is_quic() {
+            true => Some(PostHandshakeAuth {
+                transcript: st.transcript.snapshot(),
+            }),
+            false => None,
+        };
+
         // Remember what KX group the server liked for next time.
         st.config
             .resumption
@@ -1844,6 +1882,7 @@ impl State<ClientConnectionData> for ExpectFinished {
             _cert_verified: st.cert_verified,
             _sig_verified: st.sig_verified,
             _fin_verified: fin,
+            post_handshake,
         };
 
         Ok(match cx.common.is_quic() {
@@ -1870,6 +1909,14 @@ struct ExpectTraffic {
     _cert_verified: verify::ServerCertVerified,
     _sig_verified: verify::HandshakeSignatureValid,
     _fin_verified: verify::FinishedMessageVerified,
+    /// Set when the client offered post-handshake authentication, and not for QUIC.
+    post_handshake: Option<PostHandshakeAuth>,
+}
+
+/// The transcript that each post-handshake authentication starts from. It holds the messages
+/// through the client's Finished of the handshake. See RFC 8446, section 4.6.2.
+struct PostHandshakeAuth {
+    transcript: HandshakeHash,
 }
 
 impl ExpectTraffic {
@@ -1970,6 +2017,84 @@ impl ExpectTraffic {
     }
 }
 
+impl ExpectTraffic {
+    /// Answers a `CertificateRequest` that arrives after the handshake. The answer starts from the
+    /// transcript kept at the end of the handshake. Each answer is a copy, so the base stays the
+    /// same.
+    fn handle_certificate_request(
+        &self,
+        cx: &mut ClientContext<'_>,
+        certreq: &CertificateRequestPayloadTls13,
+        encoded: &[u8],
+    ) -> Result<(), Error> {
+        // Mustn't be interleaved with other handshake messages.
+        cx.common.check_aligned_handshake()?;
+
+        let base = match &self.post_handshake {
+            Some(post_handshake) => &post_handshake.transcript,
+            None => {
+                return Err(Error::General(
+                    "post-handshake authentication was not offered".to_owned(),
+                ));
+            }
+        };
+
+        // After our close_notify there is nothing to answer with, so the request is ignored.
+        if cx.common.has_sent_close_notify {
+            return Ok(());
+        }
+
+        // The copy starts with the request. The answer messages are added to the copy only.
+        let mut transcript = base.clone();
+        transcript.add(encoded);
+
+        let client_auth = client_auth_for_certificate_request(&self.config, cx.common, certreq)?;
+
+        let mut flight = HandshakeFlightTls13::new(&mut transcript);
+        match client_auth {
+            ClientAuthDetails::Empty {
+                auth_context_tls13: auth_context,
+            } => {
+                emit_certificate_tls13(&mut flight, None, auth_context);
+            }
+            ClientAuthDetails::Verify {
+                certkey,
+                signer,
+                auth_context_tls13: auth_context,
+                compressor,
+            } => {
+                if let Some(compressor) = compressor {
+                    emit_compressed_certificate_tls13(
+                        &mut flight,
+                        &certkey,
+                        auth_context,
+                        compressor,
+                        &self.config,
+                    );
+                } else {
+                    emit_certificate_tls13(&mut flight, Some(&certkey), auth_context);
+                }
+                emit_certverify_tls13(&mut flight, signer.as_ref())?;
+            }
+        }
+
+        // The Finished uses the current client traffic secret. No key changes.
+        let verify_data = self
+            .key_schedule
+            .sign_current_client_finish(&flight.transcript.current_hash());
+        cx.common
+            .set_sent_finished(verify_data.as_ref());
+        emit_finished_tls13(&mut flight, &verify_data);
+        flight.finish(cx.common);
+
+        cx.common.post_handshake_auths = cx
+            .common
+            .post_handshake_auths
+            .saturating_add(1);
+        Ok(())
+    }
+}
+
 impl State<ClientConnectionData> for ExpectTraffic {
     fn handle<'m>(
         mut self: Box<Self>,
@@ -1980,9 +2105,12 @@ impl State<ClientConnectionData> for ExpectTraffic {
         Self: 'm,
     {
         match m.payload {
-            MessagePayload::ApplicationData(payload) => cx
-                .common
-                .take_received_plaintext(payload),
+            MessagePayload::ApplicationData(payload) => {
+                // It may not come between the parts of a handshake message.
+                cx.common.check_aligned_handshake()?;
+                cx.common
+                    .take_received_plaintext(payload)
+            }
             MessagePayload::Handshake {
                 parsed: HandshakeMessagePayload(HandshakePayload::NewSessionTicketTls13(new_ticket)),
                 ..
@@ -1991,6 +2119,12 @@ impl State<ClientConnectionData> for ExpectTraffic {
                 parsed: HandshakeMessagePayload(HandshakePayload::KeyUpdate(key_update)),
                 ..
             } => self.handle_key_update(cx.common, &key_update)?,
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::CertificateRequestTls13(certreq)),
+                encoded,
+            } if self.post_handshake.is_some() => {
+                self.handle_certificate_request(cx, &certreq, encoded.bytes())?
+            }
             payload => {
                 return Err(inappropriate_handshake_message(
                     &payload,

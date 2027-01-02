@@ -306,6 +306,8 @@ pub enum PeerMisbehaved {
     ServerNameMustContainOneHostName,
     SignedKxWithWrongAlgorithm,
     SignedHandshakeWithUnadvertisedSigScheme,
+    /// Used by BlazeSSL's verifier: the curve of a TLS 1.2 ECDSA key is not one of the offered groups.
+    SignedHandshakeWithUnofferedCurve,
     TooManyEmptyFragments,
     TooManyKeyUpdateRequests,
     TooManyRenegotiationRequests,

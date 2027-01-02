@@ -159,6 +159,13 @@ impl VerifyState {
         self.set_peer_key(None);
     }
 
+    /// Forgets the raw key and the key that checks the peer's signatures. The chain stays, which
+    /// `SSL_get0_verified_chain` shows until the next check, as in OpenSSL.
+    pub fn forget_key(&self) {
+        self.clear_peer_rpk();
+        self.set_peer_key(None);
+    }
+
     /// The SubjectPublicKeyInfo of the peer's raw public key, if it sent one.
     pub fn peer_rpk_spki(&self) -> Option<Vec<u8>> {
         let slot = self.peer_rpk.lock().ok()?;
@@ -250,6 +257,12 @@ pub struct VerifyPolicy {
     /// only refused for checking the peer's signature is still offered, as in OpenSSL.
     pub refused_offers: Vec<SignatureScheme>,
 
+    /// The TLS numbers of our groups. In TLS 1.2, they also limit the curves of the peer's ECDSA key.
+    pub groups: Vec<u16>,
+
+    /// The groups that the client offered, when we are the server. None are there without the extension.
+    pub peer_groups: Vec<u16>,
+
     /// Maximum size of the peer's certificate chain in bytes.
     pub max_cert_list: core::ffi::c_long,
 
@@ -270,6 +283,10 @@ pub struct VerifyPolicy {
 
     /// `SSL_CERT_FLAG_TLS_STRICT`: a SHA-1 signature is refused unless the list names it.
     pub strict: bool,
+
+    /// Whether `offer_client_auth` answers yes. It is worked out by `Ssl::verifier`, which knows the
+    /// version and whether the request is for after the handshake.
+    pub offer_client_auth: bool,
 }
 
 impl fmt::Debug for VerifyPolicy {
@@ -605,6 +622,17 @@ impl Verifier {
                 PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
             ));
         }
+        if let (false, peer_sigalg::KeyKind::Ec(curve)) = (tls13, kind) {
+            // `tls1_check_group_id`, for the key of the peer's certificate
+            let theirs = &self.policy.peer_groups;
+            if !self.policy.groups.contains(&curve)
+                || !(theirs.is_empty() || theirs.contains(&curve))
+            {
+                return Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SignedHandshakeWithUnofferedCurve,
+                ));
+            }
+        }
         if !self.scheme_allowed(dss.scheme) {
             return Err(Error::General(UNOFFERED_SCHEME.to_string()));
         }
@@ -837,7 +865,7 @@ impl ServerCertVerifier for Verifier {
 
 impl ClientCertVerifier for Verifier {
     fn offer_client_auth(&self) -> bool {
-        self.policy.mode.server_must_attempt_client_auth()
+        self.policy.offer_client_auth
     }
 
     fn client_auth_mandatory(&self) -> bool {

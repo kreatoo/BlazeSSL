@@ -26,9 +26,8 @@ use crate::{SslCipher, SslSession};
 pub(crate) const TLS1_2: c_int = 0x0303;
 pub(crate) const TLS1_3: c_int = 0x0304;
 
-/// A TLS 1.3 ticket, which rustls lets us offer once.
-///
-/// Copies of a session share it.
+/// A TLS 1.3 ticket. Each offer takes a copy, so a session is offered as often as the application
+/// sets it, as in OpenSSL. Copies of a session share it.
 pub type Ticket13 = Arc<Mutex<Option<Tls13ClientSessionValue>>>;
 
 /// What a client needs to resume.
@@ -39,13 +38,6 @@ pub enum ClientValue {
 }
 
 impl ClientValue {
-    pub(crate) fn spent(&self) -> bool {
-        match self {
-            Self::Tls12(_) => false,
-            Self::Tls13(slot) => slot.lock().map(|slot| slot.is_none()).unwrap_or(true),
-        }
-    }
-
     pub fn version(&self) -> c_int {
         match self {
             Self::Tls12(_) => TLS1_2,
@@ -143,9 +135,7 @@ impl SslSession {
     }
 
     pub(crate) fn is_resumable(&self) -> bool {
-        !self.extra.not_resumable
-            && (!self.id.is_empty() || !self.extra.ticket.is_empty())
-            && !self.extra.client.as_ref().is_some_and(ClientValue::spent)
+        !self.extra.not_resumable && (!self.id.is_empty() || !self.extra.ticket.is_empty())
     }
 
     /// The TLS 1.2 master secret, which OpenSSL calls the master key. Only a server's session has

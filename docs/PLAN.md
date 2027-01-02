@@ -36,13 +36,13 @@ Phases 0, 1 and 2 are done. Each row below is the output of `ci/test.sh` on x86-
 
 | System | OpenSSL | Exported functions | Unit tests | Integration tests | Programs that load |
 |---|---|---:|---:|---:|---|
-| Ubuntu 24.04 | 3.0 | 607 of 607 | 155 of 155 | 122 of 122 | nginx, haproxy, curl, python3, openssl |
-| Debian 13 | 3.5 | 607 of 607 | 155 of 155 | 122 of 122 | nginx, haproxy, curl, python3, openssl |
-| Ubuntu 26.10 | 4.0 | 628 of 628 | 167 of 167 | 122 of 122 | nginx, haproxy, curl, python3, openssl |
-| Arch | 4.1 | 628 of 628 | 167 of 167 | 122 of 122 | nginx, haproxy, curl, openssl |
+| Ubuntu 24.04 | 3.0 | 607 of 607 | 173 of 173 | 137 of 137 | nginx, haproxy, curl, python3, openssl |
+| Debian 13 | 3.5 | 607 of 607 | 173 of 173 | 137 of 137 | nginx, haproxy, curl, python3, openssl |
+| Ubuntu 26.10 | 4.0 | 628 of 628 | 185 of 185 | 137 of 137 | nginx, haproxy, curl, python3, openssl |
+| Arch | 4.1 | 628 of 628 | 185 of 185 | 137 of 137 | nginx, haproxy, curl, openssl |
 
 Upstream's code at `744124a` passed 20 of 20 integration tests on Ubuntu 24.04. It passed 11 of 20 on Debian 13.
-The 101 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
+The 116 tests in `tests/compare.rs` are new. Python on Arch still uses OpenSSL 3.
 
 Phase 1:
 
@@ -77,7 +77,31 @@ Phase 2:
 - [x] Raw public keys.
 - [x] Early data.
 - [x] Encrypted Client Hello for clients, in `libssl.so.4`.
+- [x] Post-handshake client authentication.
+- [x] TLS tests of Python, Ruby, PHP, Node.js, nginx, Apache, HAProxy and curl. What fails is a legacy protocol, a
+  cipher suite that rustls does not have, or a row of the table below.
 - [x] Session callbacks: sessions that may not be resumed, session IDs, and application data in tickets.
+
+## The drop-in goal
+
+A program must work with BlazeSSL at once, without a change and without a check of a list of differences first. So
+a documented difference is still work to do. Only legacy protocols are exceptions: SSLv3, TLS 1.0, TLS 1.1,
+renegotiation, SRP and NPN. They give a clear error.
+
+This is the order of the work. A feature is done when `tests/compare.rs` gives the same output with OpenSSL 3.0,
+3.5, 4.0 and 4.1, and the tests of the programs that use it pass.
+
+| Order | Gap | Who notices |
+|---:|---|---|
+| 1 | Cipher lists that name only suites we lack, when TLS 1.3 is allowed | nginx, Node.js |
+| 2 | Callbacks that pause: `SSL_set_retry_verify`, and the client certificate callback | curl, event loops |
+| 3 | Sessions in the format of OpenSSL, which other processes can read | Ruby, tools that save sessions |
+| 4 | Custom extensions, `serverinfo`, `SSL_check_chain`, `SSL_new_session_ticket`, `SSL_CTX_sessions`, stateless cookies, and the other single functions | Various |
+| 5 | Certificates with ML-DSA and with more curves, X448, finite-field groups, and handshake messages over 64 KiB | New, special and long certificates |
+| 5 | Compression of certificates with Brotli and zstd | Node.js |
+| 6 | Encrypted Client Hello on a server, early data with QUIC, and HAProxy as an HTTP/3 server | nginx, HAProxy |
+| 7 | DTLS and SRTP | VPN and WebRTC programs |
+| 8 | OpenSSL's own QUIC connections | Hardly any program today |
 
 ## Filling the gaps in rustls
 
@@ -93,7 +117,7 @@ New handshake code is where security bugs appear. The counts are packages that c
 | 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`. Works in nginx, curl and libngtcp2, not yet in HAProxy |
 | 3 | External pre-shared keys, TLS 1.2 and 1.3 | 27 | 21 | 3 | Done, with a patched rustls. See [vendor/README.md](https://github.com/kreatoo/BlazeSSL/blob/main/vendor/README.md) |
 | 4 | DTLS 1.2 and 1.3 | 21 | 23 | 5 | [dimpl](https://github.com/algesten/dimpl) |
-| - | OpenSSL's own QUIC connections | 2 | 1 | Not planned | `quinn-proto` could do it |
+| 5 | OpenSSL's own QUIC connections | 2 | 1 | 5 | `quinn-proto` could do it |
 | - | SRP | 6 | 2 | Not planned | |
 
 - **QUIC in other libraries.** `src/quic.rs` does this. `rustls::quic` hides the raw traffic secrets, but it

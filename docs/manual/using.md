@@ -84,7 +84,7 @@ BlazeSSL uses `env_logger`. It reads the `RUST_LOG` variable. Logs go to standar
 rustls uses one crypto engine for the cipher suites, the key exchange groups and the signatures. Build it with a cargo feature. Exactly one must be on:
 
 - `engine-aws-lc`, the default. It is AWS-LC. It has the post-quantum groups.
-- `engine-ring`. It is ring 0.17. It has no post-quantum groups, and no ECDSA with P-521. See [compatibility](https://kreatoo.github.io/BlazeSSL/ssl/manual/compatibility/index.html#crypto-engines).
+- `engine-ring`. It is ring 0.17. It has no post-quantum groups, no P-521 group, and no ECDSA with P-521. See [compatibility](https://kreatoo.github.io/BlazeSSL/ssl/manual/compatibility/index.html#crypto-engines).
 
 To build the ring engine:
 
@@ -149,6 +149,49 @@ The packages install the library in `/usr/lib/x86_64-linux-gnu/rustls-libssl/`, 
 - `rustls-libssl-nginx` turns the library on or off for the nginx service. It uses a systemd drop-in file.
 
 `dist/nfpm.yaml` names the x86-64 library path. The `test-package-*` targets run the packages in containers, and need Docker.
+
+## Nix
+
+`flake.nix` gives a package that replaces nixpkgs' `openssl`. It has BlazeSSL's libssl, and OpenSSL's own libcrypto, headers and `openssl` command. It supports `x86_64-linux` and `aarch64-linux`.
+
+Add the flake to your inputs:
+
+```nix
+inputs.blazessl.url = "github:kreatoo/BlazeSSL";
+inputs.blazessl.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+Then use one of these ways.
+
+**A whole NixOS system.** Add the module, and turn it on:
+
+```nix
+modules = [
+  blazessl.nixosModules.default
+  { security.blazessl.enable = true; }
+];
+```
+
+Nix compiles BlazeSSL only. In all other programs, it replaces the path of OpenSSL. To go back, set the option to `false`, or start an older generation of the system. If the system has more than one OpenSSL, list them all in `security.blazessl.packages`. The default is `[ pkgs.openssl ]`.
+
+**One program.** This does not compile the program again:
+
+```nix
+blazessl.lib.useIn pkgs { package = pkgs.curl.bin; }
+```
+
+Give the output that has the program, such as `curl.bin`. If the program uses another OpenSSL, add `openssl = pkgs.openssl_3_5;`.
+
+**An overlay.** `blazessl.overlays.default` replaces `pkgs.openssl`. Nix then compiles every package that uses OpenSSL again, which takes very long. Use it only if you must build against the package.
+
+**A build of your own.** Use `blazessl.packages.${system}.openssl` in `buildInputs`, in place of `pkgs.openssl`.
+
+These limits apply:
+
+- A program that contains libssl (static linking) keeps OpenSSL's code.
+- The module and `useIn` read build results during evaluation. They do not work if `allow-import-from-derivation` is off.
+
+`nix flake check` builds the package. It also makes TLS 1.2 and TLS 1.3 connections with curl and the `openssl` command. `nix develop` opens a shell with the build tools.
 
 ## Run the tests
 

@@ -49,10 +49,6 @@ static SSL_CTX *new_context(int server, const char *kind) {
   } else {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
   }
-  /* 3.0 has other default groups: no ML-KEM, and no tuples */
-  if (old_openssl()) {
-    check(SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384"), "groups");
-  }
   return ctx;
 }
 
@@ -314,8 +310,10 @@ static void report(SSL *client, SSL *server) {
     case NID_X25519:
     case NID_X9_62_prime256v1:
     case NID_secp384r1:
+    case NID_secp521r1:
     case TLSEXT_nid_unknown | 0x11eb:
     case TLSEXT_nid_unknown | 0x11ec:
+    case TLSEXT_nid_unknown | 0x11ed:
       printf(" %ld", group);
       break;
     default:
@@ -342,9 +340,20 @@ static int may_offer_post_quantum(const char *groups) {
   return groups == NULL || strstr(groups, "MLKEM") != NULL;
 }
 
+/* Whether a side's groups name P-521. */
+static int names_p521(const char *groups) {
+  return groups != NULL && strstr(groups, "P-521") != NULL;
+}
+
 static void connection(const char *name, const char *kind, struct side client,
                        struct side server) {
   if (too_new(client.groups) || too_new(server.groups)) {
+    return;
+  }
+  /* A list that names P-521 needs the group, which the engine may lack. */
+  if ((names_p521(client.groups) || names_p521(server.groups)) &&
+      engine_lacks("p-521")) {
+    printf("%s\n", name);
     return;
   }
   /* Both sides must be able to offer the hybrid group for it to be chosen. */
@@ -389,6 +398,7 @@ static void handshakes(void) {
       "X25519",
       "P-256",
       "P-384",
+      "P-521",
       "X25519MLKEM768",
       "SecP256r1MLKEM768",
       "SecP384r1MLKEM1024",
@@ -396,6 +406,7 @@ static void handshakes(void) {
       "P-384:X25519",
       "X25519:P-384",
       "P-256:X25519",
+      "P-521:X25519",
   };
   for (size_t i = 0; i < LEN(groups); i++) {
     printf("-- %s\n", groups[i]);
@@ -411,6 +422,8 @@ static void handshakes(void) {
 
   connection("client order", "rsa", SIDE(.groups = "P-384:X25519"),
              SIDE(.groups = "X25519:P-384"));
+  connection("client order, P-521", "rsa", SIDE(.groups = "P-521:P-384"),
+             SIDE(.groups = "P-384:P-521"));
   connection(
       "server order", "rsa", SIDE(.groups = "P-384:X25519"),
       SIDE(.groups = "X25519:P-384", .options = SSL_OP_SERVER_PREFERENCE));

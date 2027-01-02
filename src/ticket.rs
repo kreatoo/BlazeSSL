@@ -7,6 +7,7 @@
 //! session was made, its timeout and the context are stored in front of it, inside the
 //! encryption, and checked here. A TLS 1.2 ticket that replaces a resumed one keeps the first
 //! time, so that a session does not live for ever. TLS 1.3 starts again, as in OpenSSL.
+//! A TLS 1.3 ticket also holds the session ID of its session, so a resumed session has it.
 
 use core::ffi::{c_int, c_uchar, c_void};
 use core::{fmt, ptr};
@@ -87,6 +88,8 @@ const MAX_LIFETIME: u64 = 7 * 24 * 60 * 60;
 
 /// The length of `SSL_CTX_get_tlsext_ticket_keys`: key name, HMAC key and AES key.
 pub const TICKET_KEYS_LEN: usize = 80;
+/// The length of a TLS 1.3 session ID, as `SSL3_SSL_SESSION_ID_LENGTH`.
+const TLS13_ID_LEN: usize = 32;
 
 /// Ticket keys and callbacks of one `SSL_CTX`.
 pub struct TicketKeyState {
@@ -139,17 +142,18 @@ type Session = Arc<Shared<SslSession>>;
 
 /// The version of the encoding, the first byte of a body. Other values are refused, so an old or
 /// changed encoding is never read as this one.
-const BODY_VERSION: u8 = 1;
+const BODY_VERSION: u8 = 2;
 
 /// What a ticket's encryption holds besides the session: when the session was made, its timeout,
-/// the session ID context, and the application's data for the ticket.
+/// the session ID, the session ID context, and the application's data for the ticket.
 ///
-/// The encoding is `version || created || time_out || context_len || context || appdata_len ||
-/// appdata || session`, with the integers big endian. Only this library reads it, inside the
-/// encryption.
+/// The encoding is `version || created || time_out || context_len || context || id_len || id ||
+/// appdata_len || appdata || session`, with the integers big endian. Only this library reads it,
+/// inside the encryption.
 struct Body<'a> {
     created: u64,
     time_out: u64,
+    id: &'a [u8],
     context: &'a [u8],
     appdata: &'a [u8],
     session: &'a [u8],
@@ -159,18 +163,23 @@ impl<'a> Body<'a> {
     fn encode(
         created: TimeBase,
         time_out: u64,
+        id: &[u8],
         context: &[u8],
         appdata: &[u8],
         session: &[u8],
     ) -> Option<Vec<u8>> {
         let context_len = u8::try_from(context.len()).ok()?;
+        let id_len = u8::try_from(id.len()).ok()?;
         let appdata_len = u32::try_from(appdata.len()).ok()?;
-        let mut body = Vec::with_capacity(22 + context.len() + appdata.len() + session.len());
+        let mut body =
+            Vec::with_capacity(23 + context.len() + id.len() + appdata.len() + session.len());
         body.push(BODY_VERSION);
         body.extend_from_slice(&created.0.to_be_bytes());
         body.extend_from_slice(&time_out.to_be_bytes());
         body.push(context_len);
         body.extend_from_slice(context);
+        body.push(id_len);
+        body.extend_from_slice(id);
         body.extend_from_slice(&appdata_len.to_be_bytes());
         body.extend_from_slice(appdata);
         body.extend_from_slice(session);
@@ -186,11 +195,14 @@ impl<'a> Body<'a> {
         let (time_out, rest) = rest.split_first_chunk::<8>()?;
         let (&context_len, rest) = rest.split_first()?;
         let (context, rest) = take(rest, usize::from(context_len))?;
+        let (&id_len, rest) = rest.split_first()?;
+        let (id, rest) = take(rest, usize::from(id_len))?;
         let (appdata_len, rest) = rest.split_first_chunk::<4>()?;
         let (appdata, session) = take(rest, u32::from_be_bytes(*appdata_len) as usize)?;
         Some(Self {
             created: u64::from_be_bytes(*created),
             time_out: u64::from_be_bytes(*time_out),
+            id,
             context,
             appdata,
             session,
@@ -269,14 +281,37 @@ impl OpenSslTicketer {
         }
         self.connection
             .renewing(TimeBase(body.created), body.time_out);
+        // The session that the ticket holds, with its ID.
+        session.get_mut().id = body.id.to_vec();
         self.connection.accept_resumed(session);
         Some(body.session.to_vec())
+    }
+
+    /// The session ID that a new ticket holds. As OpenSSL, a TLS 1.3 session gets a new random ID
+    /// for each ticket. A TLS 1.2 session has none here, as OpenSSL does when the client asks for
+    /// tickets.
+    fn ticket_id(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        if session::is_tls12_value(plain) {
+            return Some(Vec::new());
+        }
+        let mut id = vec![0u8; TLS13_ID_LEN];
+        if libcrypto::random(&mut id) {
+            return Some(id);
+        }
+        self.connection.fail(error::INTERNAL_ERROR);
+        None
     }
 
     /// The application's data for a new ticket of `plain`. The generate callback sets it, on the
     /// session that `SSL_get_session` shows while the callback runs. Without the callback, a
     /// resumed session keeps its data, as OpenSSL does. `None` if the callback failed.
-    fn make_appdata(&self, plain: &[u8], created: TimeBase, time_out: u64) -> Option<Vec<u8>> {
+    fn make_appdata(
+        &self,
+        plain: &[u8],
+        created: TimeBase,
+        time_out: u64,
+        id: &[u8],
+    ) -> Option<Vec<u8>> {
         let (generate, _, arg) = self.app_callbacks();
         let inherited = self.connection.resumed_appdata();
         let Some(generate) = generate else {
@@ -285,6 +320,7 @@ impl OpenSslTicketer {
         let body = Body {
             created: created.0,
             time_out,
+            id,
             context: self.connection.context(),
             appdata: inherited.as_deref().unwrap_or(&[]),
             session: plain,
@@ -303,13 +339,8 @@ impl OpenSslTicketer {
             return None;
         }
         let appdata = session.get().extra.ticket_appdata.clone();
-        // As OpenSSL, a TLS 1.3 session has an ID, which the handshake makes.
-        if session.get().extra.version == session::TLS1_3 {
-            let mut id = vec![0u8; 32];
-            if libcrypto::random(&mut id) {
-                session.get_mut().id = id;
-            }
-        }
+        // The ID that the ticket holds, which is the one the connection shows.
+        session.get_mut().id = id.to_vec();
         self.connection.issued(session);
         Some(appdata.unwrap_or_default())
     }
@@ -359,10 +390,12 @@ impl ProducesTickets for OpenSslTicketer {
 
         // Not holding the lock while the application's callback runs.
         let keys = self.keys_and_callbacks()?;
-        let appdata = self.make_appdata(plain, created, time_out)?;
+        let id = self.ticket_id(plain)?;
+        let appdata = self.make_appdata(plain, created, time_out, &id)?;
         let mut body = Body::encode(
             created,
             time_out,
+            &id,
             self.connection.context(),
             &appdata,
             plain,
@@ -371,7 +404,10 @@ impl ProducesTickets for OpenSslTicketer {
         wipe(&mut body);
         match sealed {
             // A ticket that does not fit in a handshake message cannot be sent.
-            Ok(ticket) if u16::try_from(ticket.len()).is_ok() => Some(ticket),
+            Ok(ticket) if u16::try_from(ticket.len()).is_ok() => {
+                self.connection.ticket_sent(id, plain, &ticket, &appdata);
+                Some(ticket)
+            }
             Ok(_) => {
                 self.connection.fail(error::INTERNAL_ERROR);
                 None
@@ -387,7 +423,7 @@ impl ProducesTickets for OpenSslTicketer {
 
     fn decrypt(&self, ticket: &[u8]) -> Option<Vec<u8>> {
         // The body of the ticket, if it opened. An empty ticket has none.
-        let mut body = Vec::new();
+        let mut body = Secret(Vec::new());
         let mut key_result = None;
         // Without usable keys the ticket is not read, and the callback is told NO_DECRYPT, as
         // OpenSSL tells it when a ticket does not decrypt.
@@ -405,7 +441,7 @@ impl ProducesTickets for OpenSslTicketer {
             }
         }
         let plain = {
-            let parsed = Body::parse(&body);
+            let parsed = Body::parse(&body.0);
             let is_tls13 = parsed
                 .as_ref()
                 .is_some_and(|parsed| !session::is_tls12_value(parsed.session));
@@ -477,8 +513,16 @@ impl ProducesTickets for OpenSslTicketer {
             let now = unix_time()?;
             self.accept(&parsed, session, now)
         };
-        wipe(&mut body);
         plain
+    }
+}
+
+/// What a ticket decrypted to. It is wiped when it is dropped.
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
     }
 }
 
@@ -620,7 +664,7 @@ impl Keys {
         Some(ticket)
     }
 
-    fn open(&self, ticket: &[u8]) -> Result<(Vec<u8>, c_int), c_int> {
+    fn open(&self, ticket: &[u8]) -> Result<(Secret, c_int), c_int> {
         // the callback may read a full key name and IV before we know the IV length
         if ticket.len() < KEY_NAME_LEN + MAX_IV_LEN {
             return Err(0);
@@ -636,7 +680,7 @@ impl Keys {
             .ok_or(0)
     }
 
-    fn open_with(ticket: &[u8], cipher: &mut CipherCtx, mut mac: Mac) -> Option<Vec<u8>> {
+    fn open_with(ticket: &[u8], cipher: &mut CipherCtx, mut mac: Mac) -> Option<Secret> {
         let iv_len = iv_len_of(cipher)?;
 
         let mac_len = mac.len();
@@ -650,10 +694,10 @@ impl Keys {
         }
 
         let encrypted = &signed[KEY_NAME_LEN + iv_len..];
-        let mut plain = vec![0u8; encrypted.len() + 64];
-        let len = cipher.decrypt_update(&mut plain, encrypted)?;
-        let final_len = cipher.decrypt_final(&mut plain[len as usize..])?;
-        plain.truncate(len as usize + final_len as usize);
+        let mut plain = Secret(vec![0u8; encrypted.len() + 64]);
+        let len = cipher.decrypt_update(&mut plain.0, encrypted)?;
+        let final_len = cipher.decrypt_final(&mut plain.0[len as usize..])?;
+        plain.0.truncate(len as usize + final_len as usize);
         Some(plain)
     }
 }
@@ -742,7 +786,15 @@ mod tests {
         time_out: u64,
         appdata: &[u8],
     ) -> Vec<u8> {
-        Body::encode(created, time_out, t.connection.context(), appdata, session).unwrap()
+        Body::encode(
+            created,
+            time_out,
+            &[],
+            t.connection.context(),
+            appdata,
+            session,
+        )
+        .unwrap()
     }
 
     /// Whether `t` accepts `body` after the decrypt callback, as `decrypt` does.
@@ -760,7 +812,8 @@ mod tests {
     }
 
     fn open(t: &OpenSslTicketer, ticket: &[u8]) -> Vec<u8> {
-        t.keys_and_callbacks().unwrap().open(ticket).unwrap().0
+        let (body, _) = t.keys_and_callbacks().unwrap().open(ticket).unwrap();
+        body.0.clone()
     }
 
     #[test]
@@ -858,6 +911,17 @@ mod tests {
     }
 
     #[test]
+    fn the_session_id_is_inside_the_encrypted_body() {
+        let t = ticketer(b"ctx", 300);
+        let id = [7u8; TLS13_ID_LEN];
+        let body = Body::encode(TimeBase(1000), 300, &id, b"ctx", &[], b"a session").unwrap();
+        let opened = open(&t, &seal(&t, &body));
+        let parsed = Body::parse(&opened).unwrap();
+        assert_eq!(parsed.id, &id[..]);
+        assert_eq!(parsed.session, b"a session");
+    }
+
+    #[test]
     fn the_appdata_is_inside_the_encrypted_body() {
         let t = ticketer(b"ctx", 300);
         let body = body_of(&t, b"a session", TimeBase(1000), 300, b"app");
@@ -874,7 +938,7 @@ mod tests {
 
     #[test]
     fn only_the_current_version_of_a_body_is_read() {
-        let body = Body::encode(TimeBase(1), 2, b"c", b"", b"s").unwrap();
+        let body = Body::encode(TimeBase(1), 2, &[], b"c", b"", b"s").unwrap();
         assert_eq!(body[0], BODY_VERSION);
         for version in [0, BODY_VERSION + 1, 0x03, 0xff] {
             let mut changed = body.clone();
@@ -887,12 +951,12 @@ mod tests {
 
     #[test]
     fn a_short_body_does_not_parse() {
-        let body = Body::encode(TimeBase(1), 2, b"c", b"ab", b"s").unwrap();
-        // version, created, time-out, context length, context, appdata length and appdata
-        for len in 0..25 {
+        let body = Body::encode(TimeBase(1), 2, &[], b"c", b"ab", b"s").unwrap();
+        // version, created, time-out, context, id, appdata length and appdata
+        for len in 0..26 {
             assert!(Body::parse(&body[..len]).is_none(), "length {len}");
         }
-        let parsed = Body::parse(&body[..25]).unwrap();
+        let parsed = Body::parse(&body[..26]).unwrap();
         assert_eq!(parsed.session, b"");
         assert_eq!(Body::parse(&body).unwrap().session, b"s");
     }

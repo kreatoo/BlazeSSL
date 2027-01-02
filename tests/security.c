@@ -431,7 +431,10 @@ static void level_cases(void) {
       level_case(version, level, 2, 0, "P-384:P-256");
       level_case(version, 2, level, 0, "P-384:P-256");
       level_case(version, level, level, 1, "P-256");
-      /* OpenSSL also has X448 and P-521, which level 4 and 5 allow. */
+      if (!engine_lacks("p-521")) {
+        level_case(version, level, level, 1, "P-521");
+      }
+      /* OpenSSL also has X448, which level 4 and 5 allow. */
       if (level < 4 && !engine_lacks("post-quantum")) {
         level_case(version, level, level, 1, NULL);
       }

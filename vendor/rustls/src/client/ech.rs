@@ -1225,6 +1225,10 @@ mod tests {
                     extensions: vec![],
                 }),
                 suite: &MockHpke,
+                outer_name_override: None,
+                outer_alpn: None,
+                random_config_id: false,
+                rejected_flag: None,
             };
 
             EchState::new(&config, inner_name(), false, &FixedRandom, true).unwrap()
@@ -1363,6 +1367,10 @@ mod tests {
                 extensions: vec![],
             }),
             suite: &MockHpke,
+            outer_name_override: None,
+            outer_alpn: None,
+            random_config_id: false,
+            rejected_flag: None,
         };
 
         EchState::new(

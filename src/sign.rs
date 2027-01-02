@@ -324,6 +324,16 @@ impl CertifiedKeySet {
     ) -> Result<(), error::Error> {
         let cert = OwnedX509::parse_der(end.as_ref())
             .ok_or_else(|| error::Error::bad_data("cannot parse certificate"))?;
+        self.stage_certificate_x509(end, cert)
+    }
+
+    /// As `stage_certificate_end_entity`, for a certificate object that the application gave, as
+    /// `SSL_CTX_use_certificate` and `SSL_use_certificate` do. `end` is its DER form.
+    pub fn stage_certificate_x509(
+        &mut self,
+        end: CertificateDer<'static>,
+        cert: OwnedX509,
+    ) -> Result<(), error::Error> {
         let key = cert
             .public_key()
             .ok_or_else(|| error::Error::ssl(error::X509_LIB))?;
@@ -343,7 +353,7 @@ impl CertifiedKeySet {
             // OpenSSL does this in both cases
             err::clear();
         }
-        item.without_key = item.key.is_none().then_some(cert).map(Arc::new);
+        item.end_entity_x509 = Some(Arc::new(cert));
         item.cert_end_entity = Some(end);
         item.promote()
     }
@@ -393,6 +403,7 @@ impl CertifiedKeySet {
         // Replaces the whole item, which is what OpenSSL's chain and key assignments amount to.
         let mut item = KeySetItem {
             cert_end_entity: Some(CertificateDer::from(cert.der_bytes())),
+            end_entity_x509: Some(Arc::new(cert.share())),
             raw_spki: Some(key.subject_public_key_info()),
             key: Some(key),
             ..KeySetItem::default()
@@ -459,22 +470,27 @@ impl CertifiedKeySet {
     /// The error for a client that none of our certificates fits.
     ///
     /// In TLS 1.2 the kind of certificate belongs to the cipher suite, which OpenSSL chooses first.
-    /// It counts a plain RSA certificate even if the client accepts no signature by it.
+    /// It counts a plain RSA certificate even if the client accepts no signature by it. `may_change` tells
+    /// whether a callback could have given a server without a certificate something for TLS 1.3.
     pub fn why_none_fits(
         &self,
         version: ProtocolVersion,
         rsa_suites: bool,
         offered: &[SignatureScheme],
+        may_change: bool,
     ) -> c_int {
         let has = |slot| {
             self.item(slot)
                 .is_some_and(|item| item.constructed.is_some())
         };
         let signature = match version {
-            ProtocolVersion::TLSv1_3 => self
-                .by_algorithm
-                .values()
-                .any(|item| item.constructed.is_some()),
+            ProtocolVersion::TLSv1_3 => {
+                may_change
+                    || self
+                        .by_algorithm
+                        .values()
+                        .any(|item| item.constructed.is_some())
+            }
             _ => {
                 rsa_suites
                     && (has(SignatureAlgorithm::RSA)
@@ -491,7 +507,7 @@ impl CertifiedKeySet {
     pub fn borrow_current_cert(&self) -> *mut X509 {
         self.last_algorithm
             .and_then(|alg| self.item(alg))
-            .map(|item| match (&item.constructed, &item.without_key) {
+            .map(|item| match (&item.constructed, &item.end_entity_x509) {
                 (_, Some(cert)) => cert.borrow_ref(),
                 (Some(ck), None) => ck.borrow_cert(),
                 (None, None) => ptr::null_mut(),
@@ -532,8 +548,9 @@ pub struct KeySetItem {
     /// Most recent end-entity certificate.
     cert_end_entity: Option<CertificateDer<'static>>,
 
-    /// The same, while there is no key for it.
-    without_key: Option<Arc<OwnedX509>>,
+    /// The end-entity certificate object that the application gave, kept as OpenSSL keeps it, so
+    /// that `SSL_get_certificate` returns the same pointer. `None` when only the DER is known.
+    end_entity_x509: Option<Arc<OwnedX509>>,
 
     /// Most recent value from `SSL_CTX_use_PrivateKey_file`
     key: Option<EvpPkey>,
@@ -633,7 +650,6 @@ impl KeySetItem {
         };
 
         self.constructed = Some(OpenSslCertifiedKey::new(chain, key.clone())?);
-        self.without_key = None;
         Ok(())
     }
 }

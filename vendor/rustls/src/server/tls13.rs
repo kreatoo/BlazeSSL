@@ -15,6 +15,7 @@ use crate::common_state::{
 };
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
+use crate::crypto::hash;
 use crate::enums::{
     AlertDescription, CertificateCompressionAlgorithm, ContentType, HandshakeType, ProtocolVersion,
 };
@@ -23,9 +24,11 @@ use crate::hash_hs::HandshakeHash;
 use crate::log::{debug, trace, warn};
 use crate::msgs::codec::{Codec, Reader};
 use crate::msgs::enums::KeyUpdateRequest;
+use crate::msgs::base::PayloadU8;
 use crate::msgs::handshake::{
-    CERTIFICATE_MAX_SIZE_LIMIT, CertificateChain, CertificatePayloadTls13, HandshakeMessagePayload,
-    HandshakePayload, NewSessionTicketPayloadTls13,
+    CERTIFICATE_MAX_SIZE_LIMIT, CertificateChain, CertificatePayloadTls13,
+    CertificateRequestExtensions, CertificateRequestPayloadTls13, CompressedCertificatePayload,
+    HandshakeMessagePayload, HandshakePayload, NewSessionTicketPayloadTls13,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -38,6 +41,7 @@ use crate::tls13::key_schedule::{
 use crate::tls13::{
     Tls13CipherSuite, construct_client_verify_message, construct_server_verify_message,
 };
+use crate::server::ClientAuthRequest;
 use crate::{ConnectionTrafficSecrets, compress, rand, verify};
 
 mod client_hello {
@@ -45,14 +49,13 @@ mod client_hello {
     use crate::compress::CertCompressor;
     use crate::crypto::SupportedKxGroup;
     use crate::enums::SignatureScheme;
-    use crate::msgs::base::{Payload, PayloadU8};
+    use crate::msgs::base::Payload;
     use crate::msgs::ccs::ChangeCipherSpecPayload;
     use crate::msgs::enums::{Compression, NamedGroup};
     use crate::msgs::handshake::{
-        CertificatePayloadTls13, CertificateRequestExtensions, CertificateRequestPayloadTls13,
-        ClientHelloPayload, HelloRetryRequest, HelloRetryRequestExtensions, KeyShareEntry, Random,
-        ServerExtensions, ServerExtensionsInput, ServerHelloPayload, ServerTicketRequestHint,
-        SessionId,
+        CertificatePayloadTls13, ClientHelloPayload, HelloRetryRequest,
+        HelloRetryRequestExtensions, KeyShareEntry, Random, ServerExtensions,
+        ServerExtensionsInput, ServerHelloPayload, ServerTicketRequestHint, SessionId,
     };
     use crate::server::common::ActiveCertifiedKey;
     use crate::server::hs::PreviousClientHello;
@@ -706,6 +709,7 @@ mod client_hello {
                     .send_fatal_alert(AlertDescription::IllegalParameter, err)
             })?;
         cx.common.kx_state.complete();
+        cx.common.record_key_exchange(ckx.group, &ckx.pub_key, &share.payload.0);
 
         let extensions = Box::new(ServerExtensions {
             key_share: Some(KeyShareEntry::new(ckx.group, ckx.pub_key)),
@@ -961,30 +965,7 @@ mod client_hello {
             return Ok(false);
         }
 
-        let cr = CertificateRequestPayloadTls13 {
-            context: PayloadU8::empty(),
-            extensions: CertificateRequestExtensions {
-                signature_algorithms: Some(
-                    config
-                        .verifier
-                        .supported_verify_schemes(),
-                ),
-                certificate_compression_algorithms: match config.cert_decompressors.as_slice() {
-                    &[] => None,
-                    decomps => Some(
-                        decomps
-                            .iter()
-                            .map(|decomp| decomp.algorithm())
-                            .collect(),
-                    ),
-                },
-                authority_names: match config.verifier.root_hint_subjects() {
-                    &[] => None,
-                    authorities => Some(authorities.to_vec()),
-                },
-            },
-        };
-
+        let cr = certificate_request_payload(config, &*config.verifier, Vec::new());
         let creq = HandshakeMessagePayload(HandshakePayload::CertificateRequestTls13(cr));
 
         trace!("Sending CertificateRequest {creq:?}");
@@ -1150,6 +1131,179 @@ impl State<ServerConnectionData> for ExpectAndSkipRejectedEarlyData {
     }
 }
 
+/// The CertificateRequest payload that asks for a client certificate. Its context is `context`,
+/// which is empty in the handshake and random after it, and its algorithms and names come from
+/// `verifier` and `config`.
+fn certificate_request_payload(
+    config: &ServerConfig,
+    verifier: &dyn verify::ClientCertVerifier,
+    context: Vec<u8>,
+) -> CertificateRequestPayloadTls13 {
+    CertificateRequestPayloadTls13 {
+        context: PayloadU8::new(context),
+        extensions: CertificateRequestExtensions {
+            signature_algorithms: Some(verifier.supported_verify_schemes()),
+            certificate_compression_algorithms: match config.cert_decompressors.as_slice() {
+                &[] => None,
+                decomps => Some(
+                    decomps
+                        .iter()
+                        .map(|decomp| decomp.algorithm())
+                        .collect(),
+                ),
+            },
+            authority_names: match verifier.root_hint_subjects() {
+                &[] => None,
+                authorities => Some(authorities.to_vec()),
+            },
+        },
+    }
+}
+
+/// Checks the context and the extensions of a client's Certificate message. The context must be
+/// `context`, which the handshake makes empty and post-handshake authentication makes the one it
+/// sent.
+fn check_client_certificate_message(
+    common: &mut CommonState,
+    certp: &CertificatePayloadTls13<'_>,
+    context: &[u8],
+) -> Result<(), Error> {
+    if certp.context.0.as_slice() != context {
+        return Err(common.send_fatal_alert(
+            AlertDescription::DecodeError,
+            InvalidMessage::InvalidCertRequest,
+        ));
+    }
+
+    // We don't send any CertificateRequest extensions, so any extensions
+    // here are illegal.
+    if certp
+        .entries
+        .iter()
+        .any(|e| !e.extensions.only_contains(&[]))
+    {
+        return Err(PeerMisbehaved::UnsolicitedCertExtension.into());
+    }
+    Ok(())
+}
+
+/// Verifies the chain of a client's Certificate message. Returns the chain, or None when the
+/// client sent no certificate and the verifier does not require one.
+fn verify_client_chain(
+    common: &mut CommonState,
+    config: &ServerConfig,
+    verifier: &dyn verify::ClientCertVerifier,
+    client_cert: CertificateChain<'_>,
+) -> Result<Option<CertificateChain<'static>>, Error> {
+    let Some((end_entity, intermediates)) = client_cert.split_first() else {
+        if !verifier.client_auth_mandatory() {
+            debug!("client auth requested but no certificate supplied");
+            return Ok(None);
+        }
+
+        return Err(common.send_fatal_alert(
+            AlertDescription::CertificateRequired,
+            Error::NoCertificatesPresented,
+        ));
+    };
+
+    let now = config.current_time()?;
+
+    // A raw public key is one entry with no intermediates.
+    let verified = if common.negotiated_client_cert_type == crate::enums::CertificateType::RawPublicKey {
+        if !intermediates.is_empty() {
+            return Err(common.send_fatal_alert(
+                AlertDescription::BadCertificate,
+                Error::General("raw public key with intermediate certificates".to_owned()),
+            ));
+        }
+        verifier.verify_client_raw_key(end_entity, now)
+    } else {
+        verifier.verify_client_cert(end_entity, intermediates, now)
+    };
+    verified.map_err(|err| common.send_cert_verify_error_alert(err))?;
+
+    Ok(Some(client_cert.into_owned()))
+}
+
+/// Verifies a client's CertificateVerify over `handshake_hash`, which is the transcript before that
+/// message.
+fn verify_client_verify(
+    verifier: &dyn verify::ClientCertVerifier,
+    handshake_hash: &hash::Output,
+    client_cert: &CertificateChain<'_>,
+    sig: &verify::DigitallySignedStruct,
+) -> Result<verify::HandshakeSignatureValid, Error> {
+    let msg = construct_client_verify_message(handshake_hash);
+    verifier.verify_tls13_signature(msg.as_ref(), &client_cert[0], sig)
+}
+
+/// Decompresses a client's CompressedCertificate (RFC 8879) and reads the Certificate message in
+/// it. Each failure sends the alert that OpenSSL sends.
+fn decompress_client_certificate(
+    common: &mut CommonState,
+    config: &ServerConfig,
+    compressed_cert: CompressedCertificatePayload<'_>,
+) -> Result<CertificatePayloadTls13<'static>, Error> {
+    let selected_decompressor = config
+        .cert_decompressors
+        .iter()
+        .find(|item| item.algorithm() == compressed_cert.alg);
+
+    // As OpenSSL does, an algorithm that we do not accept is an illegal parameter.
+    let Some(decompressor) = selected_decompressor else {
+        return Err(common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            PeerMisbehaved::SelectedUnofferedCertCompression,
+        ));
+    };
+
+    // rustls's own 64 KiB limit and the application's limit, which is OpenSSL's max_cert_list.
+    // Both are checked before anything is allocated.
+    let limit = config
+        .max_uncompressed_cert_len
+        .min(CERTIFICATE_MAX_SIZE_LIMIT);
+    if compressed_cert.uncompressed_len as usize > limit {
+        return Err(common.send_fatal_alert(
+            AlertDescription::BadCertificate,
+            PeerMisbehaved::CertCompressionTooLarge,
+        ));
+    }
+
+    // As OpenSSL does, an empty compressed message is a decoding error.
+    if compressed_cert.compressed.0.bytes().is_empty() {
+        return Err(common.send_fatal_alert(
+            AlertDescription::DecodeError,
+            PeerMisbehaved::InvalidCertCompression,
+        ));
+    }
+
+    let mut decompress_buffer = vec![0u8; compressed_cert.uncompressed_len as usize];
+    if let Err(compress::DecompressionFailed) =
+        decompressor.decompress(compressed_cert.compressed.0.bytes(), &mut decompress_buffer)
+    {
+        return Err(common.send_fatal_alert(
+            AlertDescription::BadCertificate,
+            PeerMisbehaved::InvalidCertCompression,
+        ));
+    }
+
+    let cert_payload = match CertificatePayloadTls13::read(&mut Reader::init(&decompress_buffer)) {
+        Ok(cm) => cm,
+        Err(err) => {
+            return Err(common.send_fatal_alert(AlertDescription::BadCertificate, err));
+        }
+    };
+    trace!(
+        "Client certificate decompressed using {:?} ({} bytes -> {})",
+        compressed_cert.alg,
+        compressed_cert.compressed.0.bytes().len(),
+        compressed_cert.uncompressed_len,
+    );
+
+    Ok(cert_payload.into_owned())
+}
+
 struct ExpectCertificateOrCompressedCertificate {
     config: Arc<ServerConfig>,
     transcript: HandshakeHash,
@@ -1233,75 +1387,11 @@ impl State<ServerConnectionData> for ExpectCompressedCertificate {
             HandshakePayload::CompressedCertificate
         )?;
 
-        let selected_decompressor = self
-            .config
-            .cert_decompressors
-            .iter()
-            .find(|item| item.algorithm() == compressed_cert.alg);
-
-        // As OpenSSL does, an algorithm that we do not accept is an illegal parameter.
-        let Some(decompressor) = selected_decompressor else {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::IllegalParameter,
-                PeerMisbehaved::SelectedUnofferedCertCompression,
-            ));
-        };
-
-        // rustls's own 64 KiB limit and the application's limit, which is OpenSSL's max_cert_list.
-        // Both are checked before anything is allocated.
-        let limit = self
-            .config
-            .max_uncompressed_cert_len
-            .min(CERTIFICATE_MAX_SIZE_LIMIT);
-        if compressed_cert.uncompressed_len as usize > limit {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::BadCertificate,
-                PeerMisbehaved::CertCompressionTooLarge,
-            ));
-        }
-
-        // As OpenSSL does, an empty compressed message is a decoding error.
-        if compressed_cert.compressed.0.bytes().is_empty() {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::DecodeError,
-                PeerMisbehaved::InvalidCertCompression,
-            ));
-        }
-
-        let mut decompress_buffer = vec![0u8; compressed_cert.uncompressed_len as usize];
-        if let Err(compress::DecompressionFailed) =
-            decompressor.decompress(compressed_cert.compressed.0.bytes(), &mut decompress_buffer)
-        {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::BadCertificate,
-                PeerMisbehaved::InvalidCertCompression,
-            ));
-        }
-
-        let cert_payload =
-            match CertificatePayloadTls13::read(&mut Reader::init(&decompress_buffer)) {
-                Ok(cm) => cm,
-                Err(err) => {
-                    return Err(cx
-                        .common
-                        .send_fatal_alert(AlertDescription::BadCertificate, err));
-                }
-            };
-        trace!(
-            "Client certificate decompressed using {:?} ({} bytes -> {})",
-            compressed_cert.alg,
-            compressed_cert
-                .compressed
-                .0
-                .bytes()
-                .len(),
-            compressed_cert.uncompressed_len,
-        );
-
+        let cert_payload = decompress_client_certificate(cx.common, &self.config, compressed_cert)?;
         let m = Message {
             version: ProtocolVersion::TLSv1_3,
             payload: MessagePayload::handshake(HandshakeMessagePayload(
-                HandshakePayload::CertificateTls13(cert_payload.into_owned()),
+                HandshakePayload::CertificateTls13(cert_payload),
             )),
         };
 
@@ -1352,33 +1442,16 @@ impl State<ServerConnectionData> for ExpectCertificate {
         // must match the one in our CertificateRequest, which we always send
         // empty.  The client applies the mirror-image check to the server's
         // Certificate.
-        if !certp.context.0.is_empty() {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::DecodeError,
-                InvalidMessage::InvalidCertRequest,
-            ));
-        }
+        check_client_certificate_message(cx.common, &certp, &[])?;
 
-        // We don't send any CertificateRequest extensions, so any extensions
-        // here are illegal.
-        if certp
-            .entries
-            .iter()
-            .any(|e| !e.extensions.only_contains(&[]))
-        {
-            return Err(PeerMisbehaved::UnsolicitedCertExtension.into());
-        }
-
-        let client_cert = certp.into_certificate_chain();
-
-        let mandatory = self
-            .config
-            .verifier
-            .client_auth_mandatory();
-
-        let Some((end_entity, intermediates)) = client_cert.split_first() else {
-            if !mandatory {
-                debug!("client auth requested but no certificate supplied");
+        let client_cert = match verify_client_chain(
+            cx.common,
+            &self.config,
+            &*self.config.verifier,
+            certp.into_certificate_chain(),
+        )? {
+            Some(client_cert) => client_cert,
+            None => {
                 self.transcript.abandon_client_auth();
                 return Ok(Box::new(ExpectFinished {
                     config: self.config,
@@ -1388,41 +1461,14 @@ impl State<ServerConnectionData> for ExpectCertificate {
                     send_tickets: self.send_tickets,
                 }));
             }
-
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::CertificateRequired,
-                Error::NoCertificatesPresented,
-            ));
         };
-
-        let now = self.config.current_time()?;
-
-        // A raw public key is one entry with no intermediates.
-        let verified = if cx.common.negotiated_client_cert_type
-            == crate::enums::CertificateType::RawPublicKey
-        {
-            if !intermediates.is_empty() {
-                return Err(cx.common.send_fatal_alert(
-                    AlertDescription::BadCertificate,
-                    Error::General("raw public key with intermediate certificates".to_owned()),
-                ));
-            }
-            self.config
-                .verifier
-                .verify_client_raw_key(end_entity, now)
-        } else {
-            self.config
-                .verifier
-                .verify_client_cert(end_entity, intermediates, now)
-        };
-        verified.map_err(|err| cx.common.send_cert_verify_error_alert(err))?;
 
         Ok(Box::new(ExpectCertificateVerify {
             config: self.config,
             suite: self.suite,
             transcript: self.transcript,
             key_schedule: self.key_schedule,
-            client_cert: client_cert.into_owned(),
+            client_cert,
             send_tickets: self.send_tickets,
         }))
     }
@@ -1458,12 +1504,7 @@ impl State<ServerConnectionData> for ExpectCertificateVerify {
             )?;
             let handshake_hash = self.transcript.current_hash();
             self.transcript.abandon_client_auth();
-            let certs = &self.client_cert;
-            let msg = construct_client_verify_message(&handshake_hash);
-
-            self.config
-                .verifier
-                .verify_tls13_signature(msg.as_ref(), &certs[0], sig)
+            verify_client_verify(&*self.config.verifier, &handshake_hash, &self.client_cert, sig)
         };
 
         if let Err(e) = rc {
@@ -1592,14 +1633,14 @@ struct ExpectFinished {
     send_tickets: usize,
 }
 
-impl ExpectFinished {
-    fn emit_ticket(
-        flight: &mut HandshakeFlightTls13<'_>,
+/// The next session ticket, for the handshake's flight or after a later authentication. None if the
+/// application does not want one.
+fn new_ticket_message(
         suite: &'static Tls13CipherSuite,
         cx: &ServerContext<'_>,
         resumption: &KeyScheduleResumption,
         config: &ServerConfig,
-    ) -> Result<(), Error> {
+) -> Result<Option<HandshakeMessagePayload<'static>>, Error> {
         let secure_random = config.provider.secure_random;
         let nonce = rand::random_vec(secure_random, 32)?;
         let age_add = rand::random_u32(secure_random)?;
@@ -1613,7 +1654,7 @@ impl ExpectFinished {
         let stateless = config.stateless_tls13();
         let (ticket, lifetime) = if stateless {
             let Some(ticket) = config.ticketer.encrypt(&plain) else {
-                return Ok(());
+                return Ok(None);
             };
             (ticket, config.ticketer.lifetime())
         } else {
@@ -1623,7 +1664,7 @@ impl ExpectFinished {
                 .put(id.clone(), plain);
             if !stored {
                 trace!("resumption not available; not issuing ticket");
-                return Ok(());
+                return Ok(None);
             }
             (id, config.stateful_ticket_lifetime)
         };
@@ -1642,10 +1683,7 @@ impl ExpectFinished {
 
         let t = HandshakeMessagePayload(HandshakePayload::NewSessionTicketTls13(payload));
         trace!("sending new ticket {t:?} (stateless: {stateless})");
-        flight.add(t);
-
-        Ok(())
-    }
+        Ok(Some(t))
 }
 
 impl State<ServerConnectionData> for ExpectFinished {
@@ -1680,6 +1718,13 @@ impl State<ServerConnectionData> for ExpectFinished {
         // main application data keying.
         self.transcript.add_message(&m);
 
+        // The transcript through the client's Finished, for post-handshake authentication. It is
+        // copied before any ticket is added to the transcript.
+        let pha_transcript = match cx.common.post_handshake_auth_offered && !cx.common.is_quic() {
+            true => Some(self.transcript.snapshot()),
+            false => None,
+        };
+
         cx.common.check_aligned_handshake()?;
 
         let (key_schedule_traffic, resumption) =
@@ -1687,7 +1732,9 @@ impl State<ServerConnectionData> for ExpectFinished {
 
         let mut flight = HandshakeFlightTls13::new(&mut self.transcript);
         for _ in 0..self.send_tickets {
-            Self::emit_ticket(&mut flight, self.suite, cx, &resumption, &self.config)?;
+            if let Some(ticket) = new_ticket_message(self.suite, cx, &resumption, &self.config)? {
+                flight.add(ticket);
+            }
         }
         flight.finish(cx.common);
 
@@ -1701,7 +1748,14 @@ impl State<ServerConnectionData> for ExpectFinished {
                 _fin_verified: fin,
             }),
             false => Box::new(ExpectTraffic {
+                config: self.config,
+                suite: self.suite,
                 key_schedule: key_schedule_traffic,
+                post_handshake: pha_transcript.map(|transcript| PostHandshakeAuth {
+                    transcript,
+                    resumption,
+                    pending: None,
+                }),
                 _fin_verified: fin,
             }),
         })
@@ -1713,8 +1767,44 @@ impl State<ServerConnectionData> for ExpectFinished {
 }
 
 // --- Process traffic ---
+
+/// Post-handshake client authentication, as RFC 8446 section 4.6.2 describes. It is kept only when
+/// the client offered the extension.
+struct PostHandshakeAuth {
+    /// The transcript through the client's Finished. Each authentication starts from a copy of it.
+    transcript: HandshakeHash,
+    /// Makes the session tickets that follow an authentication.
+    resumption: KeyScheduleResumption,
+    /// The authentication in progress, if a request was sent.
+    pending: Option<PendingClientAuth>,
+}
+
+/// An authentication whose request was sent and whose answer is not complete.
+struct PendingClientAuth {
+    request: ClientAuthRequest,
+    /// The random context of the request. The client's answer must echo it.
+    context: Vec<u8>,
+    /// The transcript of the answer so far: the base, the request, and the messages that came.
+    transcript: HandshakeHash,
+    stage: ClientAuthStage,
+}
+
+/// The messages of an answer that are still to come. Application data and KeyUpdate may come
+/// before the Certificate, and never after it.
+enum ClientAuthStage {
+    /// Waiting for the Certificate, or for a CompressedCertificate.
+    Certificate,
+    /// The client sent a chain, and its CertificateVerify is to come.
+    Verify { chain: CertificateChain<'static> },
+    /// The client's Finished is to come. `chain` is None when the client sent no certificate.
+    Finished { chain: Option<CertificateChain<'static>> },
+}
+
 struct ExpectTraffic {
+    config: Arc<ServerConfig>,
+    suite: &'static Tls13CipherSuite,
     key_schedule: KeyScheduleTraffic,
+    post_handshake: Option<PostHandshakeAuth>,
     _fin_verified: verify::FinishedMessageVerified,
 }
 
@@ -1743,6 +1833,203 @@ impl ExpectTraffic {
             .update_decrypter(common);
         Ok(())
     }
+
+    /// The stage of the authentication in progress, if any.
+    fn pending_stage(&self) -> Option<&ClientAuthStage> {
+        self.post_handshake
+            .as_ref()?
+            .pending
+            .as_ref()
+            .map(|pending| &pending.stage)
+    }
+
+    /// Checks that `payload` may come now. Application data and KeyUpdate may come unless the
+    /// client's Certificate has come. The messages of an answer come in their order.
+    fn check_incoming(&self, payload: &MessagePayload<'_>) -> Result<(), Error> {
+        let allowed = match payload {
+            MessagePayload::ApplicationData(_)
+            | MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::KeyUpdate(_)),
+                ..
+            } => matches!(self.pending_stage(), None | Some(ClientAuthStage::Certificate)),
+            MessagePayload::Handshake {
+                parsed:
+                    HandshakeMessagePayload(
+                        HandshakePayload::CertificateTls13(_)
+                        | HandshakePayload::CompressedCertificate(_),
+                    ),
+                ..
+            } => matches!(self.pending_stage(), Some(ClientAuthStage::Certificate)),
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::CertificateVerify(_)),
+                ..
+            } => matches!(self.pending_stage(), Some(ClientAuthStage::Verify { .. })),
+            MessagePayload::Handshake {
+                parsed: HandshakeMessagePayload(HandshakePayload::Finished(_)),
+                ..
+            } => matches!(self.pending_stage(), Some(ClientAuthStage::Finished { .. })),
+            _ => false,
+        };
+
+        match allowed {
+            true => Ok(()),
+            false => Err(inappropriate_handshake_message(
+                payload,
+                &[ContentType::ApplicationData, ContentType::Handshake],
+                &[
+                    HandshakeType::KeyUpdate,
+                    HandshakeType::Certificate,
+                    HandshakeType::CompressedCertificate,
+                    HandshakeType::CertificateVerify,
+                    HandshakeType::Finished,
+                ],
+            )),
+        }
+    }
+
+    /// Processes one message of the client's answer to a request.
+    fn handle_client_auth<'m>(
+        &mut self,
+        cx: &mut ServerContext<'_>,
+        m: Message<'m>,
+    ) -> Result<(), Error> {
+        let config: &ServerConfig = &self.config;
+        let key_schedule = &self.key_schedule;
+        let Some(post) = self.post_handshake.as_mut() else {
+            return Err(Error::General(
+                "no post-handshake client authentication is pending".into(),
+            ));
+        };
+        let MessagePayload::Handshake {
+            encoded,
+            parsed: HandshakeMessagePayload(payload),
+            ..
+        } = m.payload
+        else {
+            return Err(Error::General("expected a handshake message".into()));
+        };
+        let Some(pending) = post.pending.as_mut() else {
+            return Err(Error::General(
+                "no post-handshake client authentication is pending".into(),
+            ));
+        };
+
+        let stage = core::mem::replace(&mut pending.stage, ClientAuthStage::Certificate);
+        let completed = match (stage, payload) {
+            (
+                ClientAuthStage::Certificate,
+                payload @ (HandshakePayload::CertificateTls13(_)
+                | HandshakePayload::CompressedCertificate(_)),
+            ) => {
+                pending.transcript.add(encoded.bytes());
+                cx.common.client_auth_compressed =
+                    matches!(payload, HandshakePayload::CompressedCertificate(_));
+                let certp = match payload {
+                    HandshakePayload::CertificateTls13(certp) => certp,
+                    HandshakePayload::CompressedCertificate(compressed) => {
+                        decompress_client_certificate(cx.common, config, compressed)?
+                    }
+                    _ => unreachable!("checked by the match above"),
+                };
+
+                check_client_certificate_message(cx.common, &certp, &pending.context)?;
+                let chain = verify_client_chain(
+                    cx.common,
+                    config,
+                    &*pending.request.verifier,
+                    certp.into_certificate_chain(),
+                )?;
+                cx.common.client_auth_answering = true;
+                pending.stage = match chain {
+                    Some(chain) => ClientAuthStage::Verify { chain },
+                    None => ClientAuthStage::Finished { chain: None },
+                };
+                None
+            }
+            (ClientAuthStage::Verify { chain }, HandshakePayload::CertificateVerify(sig)) => {
+                let handshake_hash = pending.transcript.current_hash();
+                let rc = verify_client_verify(
+                    &*pending.request.verifier,
+                    &handshake_hash,
+                    &chain,
+                    &sig,
+                );
+                if let Err(e) = rc {
+                    return Err(cx
+                        .common
+                        .send_cert_verify_error_alert(e));
+                }
+
+                trace!("client CertificateVerify OK");
+                pending.transcript.add(encoded.bytes());
+                pending.stage = ClientAuthStage::Finished { chain: Some(chain) };
+                None
+            }
+            (ClientAuthStage::Finished { chain }, HandshakePayload::Finished(finished)) => {
+                // The client's Finished uses the current client traffic secret.
+                let handshake_hash = pending.transcript.current_hash();
+                let expect_verify_data =
+                    key_schedule.sign_current_client_finish(&handshake_hash);
+                cx.common
+                    .set_received_finished(expect_verify_data.as_ref());
+
+                let matches: bool =
+                    ConstantTimeEq::ct_eq(expect_verify_data.as_ref(), finished.bytes()).into();
+                if !matches {
+                    return Err(cx
+                        .common
+                        .send_fatal_alert(AlertDescription::DecryptError, Error::DecryptError));
+                }
+
+                pending.transcript.add(encoded.bytes());
+                cx.common.check_aligned_handshake()?;
+                if chain.is_some() || !pending.request.keep_peer_certificates {
+                    cx.common.peer_certificates = chain;
+                }
+                cx.common.client_auth_requested = false;
+                cx.common.client_auth_answering = false;
+                cx.common.post_handshake_auths = cx.common.post_handshake_auths.saturating_add(1);
+                Some(())
+            }
+            _ => {
+                return Err(Error::General(
+                    "client authentication message out of order".into(),
+                ));
+            }
+        };
+
+        if completed.is_some() {
+            // The answer is complete. The session tickets carry its certificates, and they are
+            // made with the resumption secret of the handshake.
+            let Some(pending) = post.pending.take() else {
+                unreachable!("the pending authentication was checked above")
+            };
+            let tickets = pending.request.tickets;
+            let resumption = &post.resumption;
+            send_tickets_after_client_auth(cx, self.suite, resumption, config, tickets)?;
+        }
+        Ok(())
+    }
+}
+
+/// Sends `count` session tickets after a post-handshake authentication, as one flight.
+fn send_tickets_after_client_auth(
+    cx: &mut ServerContext<'_>,
+    suite: &'static Tls13CipherSuite,
+    resumption: &KeyScheduleResumption,
+    config: &ServerConfig,
+    count: usize,
+) -> Result<(), Error> {
+    let mut body = Vec::new();
+    for _ in 0..count {
+        if let Some(ticket) = new_ticket_message(suite, cx, resumption, config)? {
+            ticket.encode(&mut body);
+        }
+    }
+    if !body.is_empty() {
+        crate::common_state::send_flight::<true>(cx.common, body);
+    }
+    Ok(())
 }
 
 impl State<ServerConnectionData> for ExpectTraffic {
@@ -1754,21 +2041,26 @@ impl State<ServerConnectionData> for ExpectTraffic {
     where
         Self: 'm,
     {
+        self.check_incoming(&m.payload)?;
+        let version = m.version;
         match m.payload {
-            MessagePayload::ApplicationData(payload) => cx
-                .common
-                .take_received_plaintext(payload),
+            MessagePayload::ApplicationData(payload) => {
+                // It may not come between the parts of a handshake message.
+                cx.common.check_aligned_handshake()?;
+                cx.common
+                    .take_received_plaintext(payload)
+            }
             MessagePayload::Handshake {
                 parsed: HandshakeMessagePayload(HandshakePayload::KeyUpdate(key_update)),
                 ..
             } => self.handle_key_update(cx.common, &key_update)?,
-            payload => {
-                return Err(inappropriate_handshake_message(
-                    &payload,
-                    &[ContentType::ApplicationData, ContentType::Handshake],
-                    &[HandshakeType::KeyUpdate],
-                ));
-            }
+            payload => self.handle_client_auth(
+                cx,
+                Message {
+                    version,
+                    payload,
+                },
+            )?,
         }
 
         Ok(self)
@@ -1796,6 +2088,49 @@ impl State<ServerConnectionData> for ExpectTraffic {
     ) -> Result<(), Error> {
         self.key_schedule
             .request_key_update_and_update_encrypter(common, request)
+    }
+
+    fn request_client_auth(
+        &mut self,
+        common: &mut CommonState,
+        request: ClientAuthRequest,
+    ) -> Result<(), Error> {
+        let config: &ServerConfig = &self.config;
+        let Some(post) = self.post_handshake.as_mut() else {
+            return Err(Error::General(
+                "the client did not offer post-handshake client authentication".into(),
+            ));
+        };
+        if post.pending.is_some() {
+            return Err(Error::General(
+                "a post-handshake client authentication is already pending".into(),
+            ));
+        }
+
+        if !common.aligned_handshake {
+            return Err(Error::General(
+                "the client has sent only a part of a handshake message".into(),
+            ));
+        }
+        let context = rand::random_vec(config.provider.secure_random, 32)?;
+        let creq = HandshakeMessagePayload(HandshakePayload::CertificateRequestTls13(
+            certificate_request_payload(config, &*request.verifier, context.clone()),
+        ));
+
+        // The request starts from a copy of the base, and it is encrypted with the current keys.
+        let mut transcript = post.transcript.snapshot();
+        let mut flight = HandshakeFlightTls13::new(&mut transcript);
+        flight.add(creq);
+        flight.finish(common);
+
+        post.pending = Some(PendingClientAuth {
+            request,
+            context,
+            transcript,
+            stage: ClientAuthStage::Certificate,
+        });
+        common.client_auth_requested = true;
+        Ok(())
     }
 
     fn into_external_state(self: Box<Self>) -> Result<Box<dyn KernelState + 'static>, Error> {

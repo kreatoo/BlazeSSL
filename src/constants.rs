@@ -157,9 +157,25 @@ pub fn named_group_to_tls_name(id: NamedGroup) -> Option<&'static CStr> {
         NamedGroup::MLKEM1024 => c"MLKEM1024",
         NamedGroup::X25519MLKEM768 => c"X25519MLKEM768",
         NamedGroup::secp256r1MLKEM768 => c"SecP256r1MLKEM768",
+        NamedGroup::secp384r1MLKEM1024 => c"SecP384r1MLKEM1024",
         _ => return None,
     })
 }
+
+/// The groups that an engine may have, for `SSL_group_to_name`. OpenSSL names any group of its
+/// table, so a name is given for each of these that the engine has.
+pub const NAMED_GROUPS: [NamedGroup; 10] = [
+    NamedGroup::secp256r1,
+    NamedGroup::secp384r1,
+    NamedGroup::secp521r1,
+    NamedGroup::X25519,
+    NamedGroup::MLKEM512,
+    NamedGroup::MLKEM768,
+    NamedGroup::MLKEM1024,
+    NamedGroup::secp256r1MLKEM768,
+    NamedGroup::X25519MLKEM768,
+    NamedGroup::secp384r1MLKEM1024,
+];
 
 pub fn named_group_to_nid(group: NamedGroup) -> Option<c_int> {
     use NamedGroup::*;

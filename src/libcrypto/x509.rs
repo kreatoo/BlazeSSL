@@ -421,6 +421,34 @@ pub(crate) fn x509_name_der(name: *const X509_NAME) -> Option<Vec<u8>> {
     Some(v)
 }
 
+/// `xname_sk_cmp` of `ssl/ssl_cert.c`: the length of the DER encoding, and then its bytes.
+#[cfg(ossl_abi = "3")]
+unsafe extern "C" fn name_der_cmp(a: *const c_void, b: *const c_void) -> c_int {
+    // SAFETY: the stack gives pointers to two of its slots, which hold live names.
+    let (a, b) = unsafe { (*a.cast::<*const X509_NAME>(), *b.cast::<*const X509_NAME>()) };
+    let key = |name| x509_name_der(name).map(|der| (der.len(), der));
+    key(a).cmp(&key(b)) as c_int
+}
+
+/// Sorts the names as a lookup in a stack does before OpenSSL 3.5. It keeps the stack's own comparator.
+///
+/// # Safety
+/// `stack` is null, or a live stack of live names that nothing else uses during the call.
+#[cfg(ossl_abi = "3")]
+pub unsafe fn sort_names(stack: *mut stack_st_X509_NAME) {
+    use super::sys::{OPENSSL_sk_set_cmp_func, OPENSSL_sk_sort};
+    if stack.is_null() {
+        return;
+    }
+    let stack = stack.cast::<OPENSSL_STACK>();
+    // SAFETY: the stack is valid as the caller promises, and the comparator is for names.
+    unsafe {
+        let own = OPENSSL_sk_set_cmp_func(stack, Some(name_der_cmp));
+        OPENSSL_sk_sort(stack);
+        OPENSSL_sk_set_cmp_func(stack, own);
+    }
+}
+
 unsafe extern "C" fn x509_name_slot_cmp(a: *const c_void, b: *const c_void) -> c_int {
     let a = unsafe { *(a as *const *const X509_NAME) };
     let b = unsafe { *(b as *const *const X509_NAME) };
@@ -533,6 +561,11 @@ impl OwnedX509 {
     /// This DOES NOT take a reference.  See `SSL_get0_peer_certificate`.
     pub fn borrow_ref(&self) -> *mut X509 {
         self.raw
+    }
+
+    /// Another owner of the same object.
+    pub fn share(&self) -> Self {
+        Self { raw: self.up_ref() }
     }
 
     /// Give out a new reference.
@@ -838,7 +871,11 @@ impl Drop for OwnedVerifyParam {
     }
 }
 
-// SAFETY: `X509` reference counts are atomic, and we never change a certificate.
+// SAFETY: the reference count is atomic, libcrypto fills the caches of a certificate under its lock, and we
+// never change a certificate.
+unsafe impl Send for OwnedX509 {}
+unsafe impl Sync for OwnedX509 {}
+// SAFETY: as for `OwnedX509`, and one owner has the stack.
 unsafe impl Send for OwnedX509Stack {}
 
 // SAFETY: `X509_NAME` contents are only read or duplicated through the stack, and

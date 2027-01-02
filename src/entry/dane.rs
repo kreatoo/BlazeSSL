@@ -105,7 +105,7 @@ entry! {
             true => None,
             false => Some(unsafe { CStr::from_ptr(basedomain) }),
         };
-        if ssl.get().sni_server_name.is_none() {
+        if ssl.get().sni_host.is_none() {
             if let Some(name) = name {
                 let host = name.to_str().unwrap_or("");
                 if !ssl.get_mut().set_sni_hostname(host) {

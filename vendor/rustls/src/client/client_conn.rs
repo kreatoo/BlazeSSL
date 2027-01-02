@@ -121,6 +121,15 @@ pub trait ResolvesClientCert: fmt::Debug + Send + Sync {
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<sign::CertifiedKey>>;
 
+    /// The signature schemes of the server's request, as it sent them. This is called before the certificate
+    /// is resolved. `resolve()` gets only those that the version can use.
+    fn requested_schemes(
+        &self,
+        _version: ProtocolVersion,
+        _sigschemes: &[SignatureScheme],
+    ) {
+    }
+
     /// Return true if the last `resolve()` should end the handshake with an error.
     fn has_failed(&self) -> bool {
         false
@@ -260,6 +269,13 @@ pub struct ClientConfig {
     /// `ClientHello`. `None` by default, and then a server's timestamps are refused.
     pub sct_receiver: Option<Arc<dyn SctReceiver>>,
 
+    /// Whether the `ClientHello` asks the server for a stapled OCSP response. `true` by default.
+    pub certificate_status_request: bool,
+
+    /// A host name that `ServerName` cannot hold, sent in the SNI extension as these bytes.
+    /// `None` by default.
+    pub raw_sni: Option<Vec<u8>>,
+
     /// How to decide what client auth certificate/keys to use.
     pub client_auth_cert_resolver: Arc<dyn ResolvesClientCert>,
 
@@ -282,6 +298,16 @@ pub struct ClientConfig {
     ///
     /// The default is false.
     pub enable_early_data: bool,
+
+    /// Whether to offer post-handshake client authentication, RFC 8446 section 4.6.2.
+    ///
+    /// When true, the `ClientHello` sends the empty `post_handshake_auth` extension with TLS 1.3.
+    /// A server may then ask for a client certificate after the handshake, and the client answers
+    /// with a certificate from [`ClientConfig::client_auth_cert_resolver`]. The extension is not
+    /// sent with QUIC.
+    ///
+    /// The default is false.
+    pub post_handshake_auth: bool,
 
     /// If set to `true`, requires the server to support the extended
     /// master secret extraction method defined in [RFC 7627].
@@ -926,6 +952,12 @@ mod connection {
     }
 
     impl ClientConnection {
+        /// How many post-handshake authentications this connection has answered.
+        #[cfg(test)]
+        pub(crate) fn post_handshake_auths(&self) -> u32 {
+            self.inner.core.common_state.post_handshake_auths()
+        }
+
         /// Make a new ClientConnection.  `config` controls how
         /// we behave in the TLS protocol, `name` is the
         /// name of the server we want to talk to.

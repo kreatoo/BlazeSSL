@@ -611,6 +611,7 @@ fn psk_secrets(
     let (identity, shared) = match (params, kx) {
         (ClientKeyExchangeParams::Psk(identity), None) => (identity, None),
         (ClientKeyExchangeParams::EcdhePsk(identity, ecdh), Some(kx)) => {
+            common.record_key_exchange(kx.group(), kx.pub_key(), &ecdh.public.0);
             let shared = kx
                 .complete_for_tls_version(&ecdh.public.0, &TLS12)
                 .map_err(|err| common.send_fatal_alert(AlertDescription::IllegalParameter, err))?;
@@ -820,6 +821,11 @@ impl State<ServerConnectionData> for ExpectClientKx<'_> {
                         Error::General("no server key exchange".to_owned()),
                     )
                 })?;
+                cx.common.record_key_exchange(
+                    server_kx.group(),
+                    server_kx.pub_key(),
+                    peer_kx_params.pub_key(),
+                );
                 let secrets = ConnectionSecrets::from_key_exchange(
                     server_kx,
                     peer_kx_params.pub_key(),

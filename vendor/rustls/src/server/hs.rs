@@ -896,6 +896,9 @@ pub(super) fn process_client_hello<'m>(
     // No handshake messages should follow this one in this flight.
     cx.common.check_aligned_handshake()?;
 
+    // Post-handshake client authentication is offered when the client sends the extension.
+    cx.common.post_handshake_auth_offered = client_hello.extensions.post_handshake_auth.is_some();
+
     crate::max_fragment::check_offer(cx.common, client_hello.max_fragment_length)?;
 
     // Extract and validate the SNI DNS name, if any, before giving it to
@@ -914,14 +917,13 @@ pub(super) fn process_client_hello<'m>(
     // [RFC6066]: https://datatracker.ietf.org/doc/html/rfc6066#section-3
     let sni = match &client_hello.server_name {
         Some(ServerNamePayload::SingleDnsName(dns_name)) => Some(dns_name.to_lowercase_owned()),
-        Some(ServerNamePayload::IpAddress) => None,
-        Some(ServerNamePayload::Invalid) => {
-            return Err(cx.common.send_fatal_alert(
-                AlertDescription::IllegalParameter,
-                PeerMisbehaved::ServerNameMustContainOneHostName,
-            ));
-        }
-        None => None,
+        // A name that is not a valid DNS name is ignored too, as OpenSSL ignores it. The
+        // application reads the bytes from its own parser. `Raw` is only sent, so it never
+        // comes from a client.
+        Some(ServerNamePayload::IpAddress)
+        | Some(ServerNamePayload::Invalid)
+        | Some(ServerNamePayload::Raw(_))
+        | None => None,
     };
 
     // save only the first SNI

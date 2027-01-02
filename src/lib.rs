@@ -517,6 +517,45 @@ pub struct SslSession {
     extra: session::SessionExtra,
 }
 
+/// Wraps `body` in a DER SEQUENCE.
+fn der_sequence(body: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x30];
+    match body.len() {
+        len @ 0..=0x7f => out.push(len as u8),
+        len => {
+            let bytes = len.to_be_bytes();
+            let digits = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
+            out.push(0x80 | digits.len() as u8);
+            out.extend_from_slice(digits);
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// The body of the DER SEQUENCE at the front of `slice`, and what follows it.
+fn der_sequence_front(slice: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&tag, rest) = slice.split_first()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > size_of::<usize>() {
+            return None;
+        }
+        let digits = rest.get(..count)?;
+        let len = digits.iter().try_fold(0usize, |len, &b| {
+            len.checked_mul(256)?.checked_add(usize::from(b))
+        })?;
+        (len, &rest[count..])
+    };
+    (rest.len() >= len).then(|| rest.split_at(len))
+}
+
 impl SslSession {
     /// A magic number for the start of SslSession encodings.
     ///
@@ -545,7 +584,7 @@ impl SslSession {
 
     /// Encode this session to an opaque binary format.
     ///
-    /// This could be DER (OpenSSL does) but currently is ad-hoc.
+    /// The encoding is a DER SEQUENCE, as OpenSSL's is, but its body is ad hoc.
     pub fn encode(&self) -> Vec<u8> {
         let id_len = self.id.len().to_le_bytes();
         let value_len = self.value.len().to_le_bytes();
@@ -622,11 +661,24 @@ impl SslSession {
         let appdata = self.extra.ticket_appdata.as_deref().unwrap_or_default();
         ret.extend_from_slice(&appdata.len().to_le_bytes());
         ret.extend_from_slice(appdata);
-        ret
+        der_sequence(&ret)
     }
 
-    /// Decodes from the front of `slice`.  Returns the remainder.
+    /// Decodes from the front of `slice`, which holds one encoding. Returns the remainder.
+    ///
+    /// An encoding that does not start with a SEQUENCE is read in the format of earlier builds.
     pub fn decode(slice: &[u8]) -> Option<(Self, &[u8])> {
+        match der_sequence_front(slice) {
+            Some((body, rest)) => {
+                let (session, leftover) = Self::decode_body(body)?;
+                leftover.is_empty().then_some((session, rest))
+            }
+            None => Self::decode_body(slice),
+        }
+    }
+
+    /// Decodes the body of an encoding from the front of `slice`. Returns the remainder.
+    fn decode_body(slice: &[u8]) -> Option<(Self, &[u8])> {
         fn split_at(slice: &[u8], mid: usize) -> Option<(&[u8], &[u8])> {
             if mid <= slice.len() {
                 Some(slice.split_at(mid))
@@ -786,6 +838,8 @@ pub struct SslContext {
     tickets: bool,
     ticket_state: Arc<Mutex<ticket::TicketKeyState>>,
     num_tickets: usize,
+    /// From `SSL_CTX_set_post_handshake_auth`. New connections copy it.
+    pha_enabled: bool,
     /// From `SSL_CTX_set_not_resumable_session_callback`, and `SSL_CTX_set_generate_session_id`.
     not_resumable_cb: resumption::NotResumableCb,
     generate_session_id_cb: resumption::GenerateSessionIdCb,
@@ -886,6 +940,7 @@ impl SslContext {
             tickets,
             ticket_state,
             num_tickets: 2, // match OpenSSL default: see `man SSL_CTX_set_num_tickets`
+            pha_enabled: false,
             not_resumable_cb: None,
             generate_session_id_cb: None,
             raw_options: DEFAULT_OPTIONS,
@@ -1127,6 +1182,11 @@ impl SslContext {
         self.verify_store.get_or_insert_with(Default::default)
     }
 
+    /// The chain store for the configuration commands to add to.
+    fn configured_chain_store(&mut self) -> &OwnedX509Store {
+        self.chain_store.get_or_insert_with(Default::default)
+    }
+
     fn set_alpn_offer(&mut self, alpn: Vec<Vec<u8>>, wire: &[u8]) {
         self.alpn = alpn;
         self.alpn_wire = wire.to_vec();
@@ -1145,6 +1205,14 @@ impl SslContext {
         end: CertificateDer<'static>,
     ) -> Result<(), error::Error> {
         self.auth_keys.stage_certificate_end_entity(end)
+    }
+
+    fn stage_certificate_x509(
+        &mut self,
+        end: CertificateDer<'static>,
+        cert: x509::OwnedX509,
+    ) -> Result<(), error::Error> {
+        self.auth_keys.stage_certificate_x509(end, cert)
     }
 
     fn stage_certificate_full_chain(
@@ -1399,11 +1467,8 @@ struct Ssl {
     alpn: Vec<Vec<u8>>,
     /// The same list as the application gave it.
     alpn_wire: Vec<u8>,
-    alpn_callback: callbacks::AlpnCallbackConfig,
     cert_callback: callbacks::CertCallbackConfig,
     info_callback: callbacks::InfoCallbackConfig,
-    servername_callback: callbacks::ServerNameCallbackConfig,
-    client_hello_callback: callbacks::ClientHelloCallbackConfig,
     psk_client: psk::ClientCallbacks,
     psk_server: psk::ServerCallbacks,
     /// Kept as `SSL_use_psk_identity_hint` sets it. A TLS 1.2 PSK server sends it.
@@ -1415,10 +1480,21 @@ struct Ssl {
     psk_identity_text: Option<CString>,
     psk_hint_text: Option<CString>,
     sni_server_name: Option<ServerName<'static>>,
+    /// The SNI name as the application gave it, which is kept even when rustls cannot hold it.
+    sni_host: Option<Vec<u8>>,
+    /// A bad record after data. The data is read first, and then this error is reported.
+    deferred_error: Option<rustls::Error>,
     server_name: Option<CString>,
     bio: Option<bio::Bio>,
-    /// While `bio` is taken out by `connection::Io`, its read and write pointers.
+    /// While `bio` is taken out by `connection::Io`, its read and write pointers. Out of date once the connection is not `Busy`.
     busy_bio: (*mut BIO, *mut BIO),
+    /// The thread that uses the connection, while `conn` is `Busy`. Otherwise the last one that did.
+    busy_thread: usize,
+    /// More than one thread has used the connection.
+    shared: bool,
+    /// The thread that reads from the application's `BIO` while the connection is given back, see
+    /// `connection::Io::fetch`. Zero for none. Its callbacks may not use the `SSL`, and other readers wait.
+    reader: usize,
     conn: ConnState,
     peer_cert: Option<x509::OwnedX509>,
     peer_cert_chain: Option<OwnedX509Stack>,
@@ -1442,11 +1518,15 @@ struct Ssl {
     local_sig: sign::ChosenScheme,
     ocsp_resp: ctrl_support::OwnedOsslBuf,
     peer_groups: Vec<NamedGroup>,
+    /// What `SSL_get0_group_name` gave.
+    group_name: Option<(NamedGroup, WritableName)>,
     /// The bytes of a client hello, until it is complete.
     hello_bytes: Vec<u8>,
     hello: client_hello::HelloInfo,
     /// The signature algorithms in the CertificateRequest of a client, as rustls gives them.
     certreq_sigalgs: Vec<u16>,
+    /// The last CertificateRequest was one of TLS 1.3.
+    certreq_is_tls13: bool,
     /// Only there until the client hello callback is done.
     raw_hello: Option<client_hello::ClientHello>,
     /// The server's OCSP callback asked to abort the handshake.
@@ -1489,6 +1569,50 @@ struct Ssl {
     msg_events: std::collections::VecDeque<rustls::MessageEvent>,
     /// Whether a call is already passing `msg_events` to the callback.
     msg_draining: bool,
+    /// From `SSL_set_post_handshake_auth`. `SSL_new` copies it from the context.
+    pha_enabled: bool,
+    /// The state of a post-handshake client authentication that the server asked for.
+    post_auth: PostAuth,
+    /// How many post-handshake authentications rustls had when `put_back` last looked.
+    post_auth_count: u32,
+    /// The number of CertificateRequests that this SSL has sent, as OpenSSL's `certreqs_sent`. It is
+    /// not reset by `SSL_clear`, as OpenSSL does not reset it.
+    certreqs_sent: u32,
+    /// A client is in its client certificate callback after the handshake, so it is in its handshake.
+    client_answering: bool,
+    /// Whether the record layer that is in use takes the message callback, so it gives the record header
+    /// events. OpenSSL 3.2 and later give a record layer the callback when the layer is made: at the start
+    /// of the handshake, at its end, and at each key change.
+    header_traced: bool,
+}
+
+/// The state of a post-handshake client authentication that a server asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PostAuth {
+    /// Nothing is asked for.
+    #[default]
+    Idle,
+    /// `SSL_verify_client_post_handshake` has prepared a request. The next operation sends it.
+    Prepared,
+    /// The request is queued, and the client's answer is not processed yet.
+    Sent,
+}
+
+/// A string on the heap that the application may change. OpenSSL's names are like that, and HAProxy changes
+/// the one from `SSL_get0_group_name` to upper case in place, although it is `const`.
+struct WritableName(*mut c_char);
+
+impl WritableName {
+    fn new(name: &CStr) -> Self {
+        Self(name.to_owned().into_raw())
+    }
+}
+
+impl Drop for WritableName {
+    fn drop(&mut self) {
+        // SAFETY: this is the pointer of `into_raw`. The application may change letters, but not the length.
+        drop(unsafe { CString::from_raw(self.0) });
+    }
 }
 
 /// The connection of an `SSL`, in the state that the next call needs.
@@ -1505,6 +1629,19 @@ enum ConnState {
 }
 
 const SSL_IN_USE: &str = "SSL is already in use, further up the call stack";
+
+/// Whether a group is a key encapsulation mechanism, as OpenSSL 3.5 and later have them: the ML-KEM
+/// groups and their hybrids with X25519 or a NIST curve.
+fn is_kem_group(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+            | NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::secp384r1MLKEM1024
+    )
+}
 
 impl Ssl {
     fn new(ctx: ContextRef) -> Self {
@@ -1552,12 +1689,9 @@ impl Ssl {
             security_level: inner.security_level,
             alpn: inner.alpn.clone(),
             alpn_wire: inner.alpn_wire.clone(),
-            alpn_callback: inner.alpn_callback.clone(),
             cert_callback: inner.cert_callback.clone(),
             // As in OpenSSL, the context's callback is used while this one is not set.
             info_callback: callbacks::InfoCallbackConfig::default(),
-            servername_callback: inner.servername_callback.clone(),
-            client_hello_callback: inner.client_hello_callback.clone(),
             psk_client: inner.psk_client,
             psk_server: inner.psk_server,
             psk_hint: inner.psk_hint.clone(),
@@ -1565,11 +1699,17 @@ impl Ssl {
             psk_identity_text: None,
             psk_hint_text: None,
             sni_server_name: None,
+            sni_host: None,
+            deferred_error: None,
             server_name: None,
             bio: None,
             busy_bio: (ptr::null_mut(), ptr::null_mut()),
+            busy_thread: 0,
+            shared: false,
+            reader: 0,
             conn: ConnState::Nothing,
             peer_cert: None,
+            group_name: None,
             peer_cert_chain: None,
             shutdown_flags: ShutdownFlags::new(inner.quiet_shutdown != 0),
             status: connection::Status::default(),
@@ -1581,6 +1721,7 @@ impl Ssl {
             client_sigalgs: inner.client_sigalgs.clone(),
             client_cert_types: inner.client_cert_types.clone(),
             server_cert_types: inner.server_cert_types.clone(),
+            // `SSL_new` sets a CT callback on the new `SSL`, which asks for an OCSP response.
             status_type: if inner.ct_cb.is_some() {
                 TLSEXT_STATUSTYPE_OCSP
             } else {
@@ -1601,6 +1742,7 @@ impl Ssl {
             hello_bytes: Vec::new(),
             hello: client_hello::HelloInfo::default(),
             certreq_sigalgs: Vec::new(),
+            certreq_is_tls13: false,
             raw_hello: None,
             status_failed: false,
             peer_group_ids: Vec::new(),
@@ -1626,6 +1768,12 @@ impl Ssl {
             hooks_installed: false,
             msg_events: std::collections::VecDeque::new(),
             msg_draining: false,
+            pha_enabled: inner.pha_enabled,
+            post_auth: PostAuth::Idle,
+            post_auth_count: 0,
+            certreqs_sent: 0,
+            client_answering: false,
+            header_traced: false,
         }
     }
 
@@ -1664,6 +1812,8 @@ impl Ssl {
             self.security_level = ctx.security_level;
             self.sec_cb = ctx.sec_cb;
             self.sec_ex = ctx.sec_ex;
+            // As ssl_cert_dup does: the certificate callback comes with the context.
+            self.cert_callback.clone_from(&ctx.cert_callback);
             self.sigalgs.clone_from(&ctx.sigalgs);
             self.client_sigalgs.clone_from(&ctx.client_sigalgs);
             self.client_cert_types.clone_from(&ctx.client_cert_types);
@@ -1693,6 +1843,17 @@ impl Ssl {
     /// `None` for the default, so that records carry 16384 bytes.
     fn record_size_limit(&self) -> Option<usize> {
         (self.max_send_fragment < 16384).then_some(self.max_send_fragment + 5)
+    }
+
+    /// Give a connection that is already made the record size that is set now, as OpenSSL does.
+    fn apply_record_size(&mut self) {
+        let size = self.record_size_limit();
+        if let ConnState::Client(quic::Transport::Tls(conn))
+        | ConnState::Server(quic::Transport::Tls(conn), _) = &mut self.conn
+        {
+            // The caller has checked the size, so rustls does not refuse it.
+            let _ = conn.set_max_fragment_size(size);
+        }
     }
 
     /// The maximum fragment length code that the client offers, if it offers one.
@@ -1754,7 +1915,34 @@ impl Ssl {
     }
 
     /// The error for the client whose hello we read, when no certificate fits.
+    ///
+    /// OpenSSL looks at the cipher suites of TLS 1.3 first, then at the signature algorithms the client
+    /// offers, and only then at the certificates. The first of these that fails is the reason.
     fn why_no_certificate_fits(&self, config: &ServerConfig) -> c_int {
+        let version = self.server_version();
+        let shared_tls13 = config.crypto_provider().cipher_suites.iter().any(|suite| {
+            suite.version().version == ProtocolVersion::TLSv1_3
+                && self.hello.ciphers.contains(&u16::from(suite.suite()))
+        });
+        if version == ProtocolVersion::TLSv1_3 && !shared_tls13 {
+            return error::NO_SHARED_CIPHER;
+        }
+        let offered: Vec<SignatureScheme> = self
+            .hello
+            .signature_algorithms
+            .iter()
+            .map(|scheme| SignatureScheme::from(*scheme))
+            .collect();
+        // Only a client that sent the extension is checked, as OpenSSL checks only then.
+        if !offered.is_empty() {
+            let allowed = self
+                .sigalgs
+                .clone()
+                .unwrap_or_else(ctrl_support::default_sigalgs);
+            if !offered.iter().any(|scheme| allowed.contains(scheme)) {
+                return error::NO_SHARED_SIGNATURE_ALGORITHMS;
+            }
+        }
         let rsa_suites = config
             .crypto_provider()
             .cipher_suites
@@ -1763,14 +1951,13 @@ impl Ssl {
             .any(|suite| {
                 sign::signed_by_rsa(suite) == Some(true) && self.hello.ciphers.contains(&suite)
             });
-        let offered: Vec<SignatureScheme> = self
-            .hello
-            .signature_algorithms
-            .iter()
-            .map(|scheme| SignatureScheme::from(*scheme))
-            .collect();
+        // As `is_tls13_capable`: a server without a certificate does not use TLS 1.3, unless a callback may
+        // still give it one, or a key. Then the reason is the one of TLS 1.2.
+        let may_change = self.servername_callback().cb.is_some()
+            || self.cert_callback.cb.is_some()
+            || self.psk_server.is_set();
         self.auth_keys
-            .why_none_fits(self.server_version(), rsa_suites, &offered)
+            .why_none_fits(version, rsa_suites, &offered, may_change)
     }
 
     /// Keep what the client hello says that rustls does not show.
@@ -1809,6 +1996,16 @@ impl Ssl {
             }
             None => None,
         };
+    }
+
+    /// The verify store of this SSL, for the configuration commands to add to.
+    fn configured_verify_store(&mut self) -> &OwnedX509Store {
+        self.verify_store.get_or_insert_with(Default::default)
+    }
+
+    /// The chain store of this SSL, for the configuration commands to add to.
+    fn configured_chain_store(&mut self) -> &OwnedX509Store {
+        self.chain_store.get_or_insert_with(Default::default)
     }
 
     /// Where to build a chain from, for a certificate configured without one.
@@ -2025,6 +2222,14 @@ impl Ssl {
         self.auth_keys.stage_certificate_end_entity(end)
     }
 
+    fn stage_certificate_x509(
+        &mut self,
+        end: CertificateDer<'static>,
+        cert: x509::OwnedX509,
+    ) -> Result<(), error::Error> {
+        self.auth_keys.stage_certificate_x509(end, cert)
+    }
+
     fn commit_private_key(&mut self, key: evp_pkey::EvpPkey) -> Result<(), error::Error> {
         self.auth_keys.commit_private_key(key)
     }
@@ -2078,7 +2283,11 @@ impl Ssl {
         })
     }
 
-    fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<verifier::Verifier> {
+    fn verifier(
+        &self,
+        provider: Arc<CryptoProvider>,
+        post_handshake: bool,
+    ) -> Arc<verifier::Verifier> {
         let root_hint_subjects = if self.is_server() {
             entry::ca_lists::root_hint_subjects(self)
         } else {
@@ -2091,6 +2300,13 @@ impl Ssl {
             .or(ctx.verify_store.as_ref())
             .unwrap_or(&ctx.cert_store)
             .clone();
+        // The handshake's request is offered by the version, and the one after it always is.
+        let offer_client_auth = match post_handshake {
+            true => self.verify_mode.server_must_attempt_client_auth(),
+            false => self.verify_mode.asks_in_handshake(
+                !self.is_server() || self.server_version() == ProtocolVersion::TLSv1_3,
+            ),
+        };
         let policy = verifier::VerifyPolicy {
             ssl: self.pointer,
             peer_is_client: self.is_server(),
@@ -2105,9 +2321,19 @@ impl Ssl {
             client_sigalgs: self.client_sigalgs.clone(),
             refused_schemes: self.refused_schemes(),
             refused_offers: self.signing_refused_schemes(),
+            groups: self
+                .groups
+                .iter()
+                .map(|group| u16::from(group.name()))
+                .collect(),
+            peer_groups: match self.is_server() {
+                true => self.peer_group_ids.clone(),
+                false => Vec::new(),
+            },
             max_cert_list: self.max_cert_list,
             root_hint_subjects,
             strict: self.cert_flags & conf::CERT_FLAG_TLS_STRICT != 0,
+            offer_client_auth,
             #[cfg(ossl_abi = "4")]
             only_name: ech::client::name_after_rejection(self),
             #[cfg(not(ossl_abi = "4"))]
@@ -2134,16 +2360,21 @@ impl Ssl {
     #[cfg(ossl_abi = "4")]
     fn clear_sni_hostname(&mut self) {
         self.sni_server_name = None;
+        self.sni_host = None;
     }
 
     fn set_sni_hostname(&mut self, hostname: &str) -> bool {
-        match ServerName::try_from(hostname).ok() {
-            Some(server_name) => {
-                self.sni_server_name = Some(server_name.to_owned());
-                true
-            }
-            None => false,
+        // As in OpenSSL, the name is kept as it was given. rustls refuses some names, such as one
+        // whose last label is all digits, and those are still sent.
+        // `TLSEXT_MAXLEN_host_name`
+        if hostname.is_empty() || hostname.len() > 255 {
+            return false;
         }
+        self.sni_host = Some(hostname.as_bytes().to_vec());
+        self.sni_server_name = ServerName::try_from(hostname)
+            .ok()
+            .map(|server_name| server_name.to_owned());
+        true
     }
 
     fn server_name_pointer(&mut self) -> *const c_char {
@@ -2162,10 +2393,13 @@ impl Ssl {
             ConnMode::Client | ConnMode::Unknown => match &self.server_name {
                 Some(existing) => Some(existing.as_ptr()),
                 None => {
-                    self.server_name = self
-                        .sni_server_name
-                        .as_ref()
-                        .and_then(|name| CString::new(name.to_str().as_bytes()).ok());
+                    self.server_name = match &self.sni_server_name {
+                        Some(name) => CString::new(name.to_str().as_bytes()).ok(),
+                        None => self
+                            .sni_host
+                            .as_ref()
+                            .and_then(|host| CString::new(host.as_slice()).ok()),
+                    };
                     self.server_name.as_ref().map(|cstr| cstr.as_ptr())
                 }
             },
@@ -2176,14 +2410,16 @@ impl Ssl {
     fn get_rbio(&self) -> *mut BIO {
         match &self.bio {
             Some(bio) => bio.borrow_read(),
-            None => self.busy_bio.0,
+            None if matches!(self.conn, ConnState::Busy) => self.busy_bio.0,
+            None => ptr::null_mut(),
         }
     }
 
     fn get_wbio(&self) -> *mut BIO {
         match &self.bio {
             Some(bio) => bio.borrow_write(),
-            None => self.busy_bio.1,
+            None if matches!(self.conn, ConnState::Busy) => self.busy_bio.1,
+            None => ptr::null_mut(),
         }
     }
 
@@ -2199,14 +2435,17 @@ impl Ssl {
                 .map(|name| name.to_str().into_owned());
             self.ech.begin(config.ech_mode.as_ref(), inner_name);
         }
-        // Early data is offered only after `SSL_write_early_data`, as OpenSSL offers it.
-        let config = match self.early.attempted {
-            true => {
+        // Early data is offered only after `SSL_write_early_data`, as OpenSSL offers it. The
+        // post-handshake authentication extension is not sent over QUIC.
+        let pha = self.pha_enabled && self.quic.is_none();
+        let config = match (self.early.attempted, pha) {
+            (false, false) => config,
+            (early, pha) => {
                 let mut enabled = (*config).clone();
-                enabled.enable_early_data = true;
+                enabled.enable_early_data |= early;
+                enabled.post_handshake_auth = pha;
                 Arc::new(enabled)
             }
-            false => config,
         };
         let params = self.quic.as_mut().map(quic::Quic::send_params);
         let types = client_session::CertTypeLists {
@@ -2245,6 +2484,36 @@ impl Ssl {
             .unwrap_or(0x0303)
     }
 
+    /// What `SSL_version` reports. Before a version is negotiated, OpenSSL has the version of the method, then
+    /// the highest one that the client offers. A server has its choice as soon as it has read the hello, so
+    /// callbacks can ask for it.
+    fn current_version(&self) -> u16 {
+        // While the connection is busy, a callback sees the suite from the last snapshot.
+        let negotiated = match self.conn {
+            ConnState::Busy => self
+                .suite_snapshot
+                .and_then(SslCipher::find_by_id)
+                .map(|cipher| match cipher.version == c"TLSv1.3" {
+                    true => 0x0304,
+                    false => 0x0303,
+                }),
+            _ => self
+                .conn()
+                .and_then(|conn| conn.protocol_version())
+                .map(u16::from),
+        };
+        if let Some(version) = negotiated {
+            return version;
+        }
+        let started = matches!(self.conn, ConnState::Busy | ConnState::Client(_));
+        match self.is_server() {
+            true if self.status.callbacks_done >= 1 => u16::from(self.server_version()),
+            false if started => self.highest_client_version(),
+            _ if self.method.fixed => 0x0303,
+            _ => 0x0304,
+        }
+    }
+
     /// Take out the accepted client hello, with what is needed to answer it.
     fn prepare_server_conn(
         &mut self,
@@ -2258,7 +2527,7 @@ impl Ssl {
                 _ => error::NO_SHARED_CIPHER,
             }));
         }
-        let verifier = self.verifier(provider.clone());
+        let verifier = self.verifier(provider.clone(), false);
 
         let extra_chain: Vec<CertificateDer<'static>> = self
             .ctx
@@ -2342,8 +2611,11 @@ impl Ssl {
                 verify_state: self.verify_state.clone(),
                 context: self.session_state.sid_ctx.clone(),
                 verify_peer: self.verify_mode.server_must_attempt_client_auth(),
-                require_client_cert: self.verify_mode.server_must_verify_client(),
-                has_servername_callback: self.ctx.get().servername_callback.cb.is_some(),
+                require_client_cert: self
+                    .verify_mode
+                    .asks_in_handshake(self.server_version() == ProtocolVersion::TLSv1_3)
+                    && self.verify_mode.server_must_verify_client(),
+                has_servername_callback: self.servername_callback().cb.is_some(),
             });
 
         // With raw public keys, nothing is resumed. A session would carry a key of other settings.
@@ -2364,7 +2636,13 @@ impl Ssl {
         config.early_data_read = early_allowed && early.read;
         config.recv_max_early_data = early.recv_max;
         config.early_data_replayable = early.replayable;
-        config.stateful_tls13_tickets = early_allowed && early.stateful;
+        // With SSL_OP_NO_TICKET, OpenSSL sends stateful tickets, as it does for anti-replay. Without
+        // them, rustls sends none.
+        let no_ticket = self.raw_options & SSL_OP_NO_TICKET != 0;
+        config.stateful_tls13_tickets = match no_ticket {
+            true => self.quic.is_none() && !raw_keys,
+            false => early_allowed && early.stateful,
+        };
         // 0.5-RTT data is written after SSL_read_early_data, and only then, as OpenSSL allows it.
         config.send_half_rtt_data = early_allowed && early.read;
         // A stateful ticket lives as long as the session timeout, at most a week, as OpenSSL's
@@ -2429,6 +2707,7 @@ impl Ssl {
     /// Everything that is known only because of a connection.
     fn forget_peer(&mut self) {
         self.server_name = None;
+        self.deferred_error = None;
         self.peer_cert = None;
         self.peer_cert_chain = None;
         self.peer_groups.clear();
@@ -2583,7 +2862,43 @@ impl Ssl {
         }
 
         self.peer_cert = peer_cert.filter(|_| with_leaf);
-        self.peer_cert_chain = Some(stack);
+        // A ticket of OpenSSL holds the certificate of the client, but not its chain.
+        self.peer_cert_chain = (!self.resumed_from_ticket()).then_some(stack);
+    }
+
+    /// For `SSL_get0_group_name`: null without a key exchange. The pointer stays valid as long as the
+    /// connection has this group.
+    fn negotiated_group_name(&mut self) -> *const c_char {
+        let Some(group) = self.get_negotiated_key_exchange_group() else {
+            return ptr::null();
+        };
+        let group = group.name();
+        if self
+            .group_name
+            .as_ref()
+            .is_none_or(|(named, _)| *named != group)
+        {
+            let Some(name) = constants::named_group_to_tls_name(group) else {
+                return ptr::null();
+            };
+            self.group_name = Some((group, WritableName::new(name)));
+        }
+        match &self.group_name {
+            Some((_, name)) => name.0,
+            None => ptr::null(),
+        }
+    }
+
+    /// Whether this server resumed a session from a ticket.
+    fn resumed_from_ticket(&self) -> bool {
+        // After an authentication, the chain is the client's new one, as in OpenSSL.
+        if self.post_auth_count > 0 {
+            return false;
+        }
+        let ConnState::Server(conn, cache) = &self.conn else {
+            return false;
+        };
+        conn.handshake_kind() == Some(HandshakeKind::Resumed) && cache.resumed_a_ticket()
     }
 
     fn get_peer_cert(&mut self) -> Option<&x509::OwnedX509> {
@@ -2641,12 +2956,51 @@ impl Ssl {
             .and_then(|conn| conn.negotiated_key_exchange_group())
     }
 
+    /// The group and the public key share of one side of the key exchange, for `SSL_get_tmp_key`
+    /// (`own`) and `SSL_get_peer_tmp_key`. None before a key exchange, and after a resumption that
+    /// makes none. As in OpenSSL, a key encapsulation group has no key on the side that
+    /// encapsulates: the server for its own share, and the client for the peer's share.
+    fn key_share(&self, own: bool) -> Option<(NamedGroup, Vec<u8>)> {
+        let conn = self.conn()?;
+        let conn_is_tls13 = conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
+        let (group, share) = match own {
+            true => conn.own_key_share()?,
+            false => conn.peer_key_share()?,
+        };
+        if is_kem_group(group) && own == self.is_server() {
+            return None;
+        }
+        // In TLS 1.2, OpenSSL only keeps the server's key, on the client.
+        if !conn_is_tls13 && (own || self.is_server()) {
+            return None;
+        }
+        Some((group, share.to_vec()))
+    }
+
     fn get_certificate(&self) -> *mut X509 {
         self.auth_keys.borrow_current_cert()
     }
 
     fn get_privatekey(&self) -> *mut EVP_PKEY {
         self.auth_keys.borrow_current_key()
+    }
+
+    /// The server name callback. OpenSSL looks at the context that the connection has now, then at its first
+    /// one. Like the callbacks for the client hello and ALPN, it may be set after `SSL_new`.
+    fn servername_callback(&self) -> callbacks::ServerNameCallbackConfig {
+        let current = self.ctx.get().servername_callback.clone();
+        match current.cb {
+            Some(_) => current,
+            None => self.session_ctx.get().servername_callback.clone(),
+        }
+    }
+
+    /// The info callback of this connection, or else the one of its context.
+    fn info_callback(&self) -> callbacks::InfoCallbackConfig {
+        match self.info_callback.cb {
+            Some(_) => self.info_callback.clone(),
+            None => self.ctx.get().info_callback.clone(),
+        }
     }
 
     fn was_session_reused(&self) -> bool {
@@ -2672,13 +3026,22 @@ fn encode_alpn<'a>(iter: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
 /// This is a reduced-fidelity version of `OSSL_HANDSHAKE_STATE`.
 ///
 /// We don't track all the individual message states (rustls doesn't expose that detail).
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum HandshakeState {
     Before,
     Finished,
     Error,
     ClientAwaitingServerHello,
     ServerAwaitingClientHello,
+    /// A client that answers a request after the handshake, while its callbacks run. OpenSSL is in
+    /// `TLS_ST_CR_CERT_REQ` then.
+    ClientReadingCertRequest,
+    /// A server whose answer to a request after the handshake failed in its certificate.
+    FailedCert,
+    /// The same, when it was a compressed one.
+    FailedCompressedCert,
+    /// The same, for the certificate verify message.
+    FailedCertVerify,
 }
 
 impl HandshakeState {
@@ -2690,23 +3053,68 @@ impl HandshakeState {
             Self::Before
             | Self::Error
             | Self::ClientAwaitingServerHello
-            | Self::ServerAwaitingClientHello => true,
+            | Self::ServerAwaitingClientHello
+            | Self::ClientReadingCertRequest
+            | Self::FailedCert
+            | Self::FailedCompressedCert
+            | Self::FailedCertVerify => true,
             _ => false,
         }
     }
 }
 
+/// The numbers of `OSSL_HANDSHAKE_STATE` that `SSL_get_state` gives, from the `ssl.h` of each release. They
+/// are not the same in all releases: 3.0 has fewer states before the certificate than 3.5, 4.0 and 4.1.
+/// The headers of 3.0.22, 3.5.10, 3.6.5, 4.0.4 and 4.1.1 were compared. Releases 3.2 to 3.4 have no header
+/// here, and they are taken to be like 3.5, as the change is from 3.2 on.
+#[derive(Clone, Copy)]
+struct StateNumbers {
+    sr_clnt_hello: c_uint,
+    cr_cert_req: c_uint,
+    sr_cert: c_uint,
+    sr_cert_vrfy: c_uint,
+}
+
+const STATES_3_0: StateNumbers = StateNumbers {
+    sr_clnt_hello: 20,
+    cr_cert_req: 7,
+    sr_cert: 27,
+    sr_cert_vrfy: 29,
+};
+
+const STATES_3_2: StateNumbers = StateNumbers {
+    sr_clnt_hello: 22,
+    cr_cert_req: 8,
+    sr_cert: 30,
+    sr_cert_vrfy: 33,
+};
+
+/// The numbers of the libcrypto that runs, which is what the application's `SSL_get_state` compares with.
+fn state_numbers() -> StateNumbers {
+    let version = libcrypto::version();
+    let (major, minor) = ((version >> 28) & 0xf, (version >> 20) & 0xff);
+    match (major, minor) {
+        (3, 0 | 1) => STATES_3_0,
+        _ => STATES_3_2,
+    }
+}
+
 impl From<HandshakeState> for c_uint {
     fn from(hs: HandshakeState) -> Self {
+        let numbers = state_numbers();
         match hs {
             HandshakeState::Before => 0,
             HandshakeState::Finished => 1,
-            // error resets openssl state machine to the start
+            // error resets openssl state machine to the start, in its own states; see `FailedCert`
             HandshakeState::Error => 1,
             // aka OSSL_HANDSHAKE_STATE_TLS_ST_CR_SRVR_HELLO
             HandshakeState::ClientAwaitingServerHello => 3,
-            // aka OSSL_HANDSHAKE_STATE_TLS_ST_SR_CLNT_HELLO
-            HandshakeState::ServerAwaitingClientHello => 22,
+            HandshakeState::ServerAwaitingClientHello => numbers.sr_clnt_hello,
+            HandshakeState::ClientReadingCertRequest => numbers.cr_cert_req,
+            HandshakeState::FailedCert => numbers.sr_cert,
+            // It comes right after `TLS_ST_SR_CERT`, in the releases that have compression.
+            HandshakeState::FailedCompressedCert => numbers.sr_cert + 1,
+            HandshakeState::FailedCertVerify => numbers.sr_cert_vrfy,
         }
     }
 }
@@ -2778,7 +3186,21 @@ impl VerifyMode {
     const NONE: i32 = 0x0;
     const PEER: i32 = 0x1;
     const FAIL_IF_NO_PEER_CERT: i32 = 0x2;
+    const CLIENT_ONCE: i32 = 0x4;
+    const POST_HANDSHAKE: i32 = 0x8;
     // other flags not mentioned here are not implemented.
+
+    /// `SSL_VERIFY_CLIENT_ONCE`: a server asks for a client certificate only once per connection.
+    pub fn client_once(&self) -> bool {
+        self.0 & Self::CLIENT_ONCE != 0
+    }
+
+    /// Whether the server asks for a client certificate in the handshake, for a connection of the given
+    /// version. `SSL_VERIFY_POST_HANDSHAKE` leaves the request to `SSL_verify_client_post_handshake`
+    /// with TLS 1.3 only, as `send_certificate_request` does.
+    pub fn asks_in_handshake(&self, tls13: bool) -> bool {
+        self.server_must_attempt_client_auth() && !(self.0 & Self::POST_HANDSHAKE != 0 && tls13)
+    }
 
     pub fn client_must_verify_server(&self) -> bool {
         self.0 != Self::NONE
@@ -2889,48 +3311,40 @@ mod tests {
         openssl && engine::post_quantum()
     }
 
+    /// Whether the default list has preference tuples: OpenSSL 3.5 and later. Before that it is one list.
+    fn default_has_tuples() -> bool {
+        cfg!(ossl_abi = "4") || libcrypto::version() >= 0x3050_0000
+    }
+
     #[test]
     fn default_groups_follow_openssl_order() {
-        #[cfg(not(ossl_abi = "4"))]
-        {
-            // The hybrid group is in the default list from OpenSSL 3.5, see `default_group_list`.
-            let pq = default_has_post_quantum();
-            let expected: &[NamedGroup] = if pq {
-                &[
-                    NamedGroup::X25519MLKEM768,
-                    NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1,
-                ]
-            } else {
-                &[
-                    NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1,
-                ]
-            };
-            assert_eq!(
-                names(&ctrl_support::default_parsed_groups().groups),
-                expected
-            );
-        }
-        #[cfg(ossl_abi = "4")]
-        {
-            let pq = default_has_post_quantum();
-            let mut expected = vec![
+        let mut expected = match default_has_tuples() {
+            true => vec![
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::secp256r1MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1,
-            ];
-            let hybrid = [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768];
-            expected.retain(|name| pq || !hybrid.contains(name));
-            assert_eq!(
-                names(&ctrl_support::default_parsed_groups().groups),
-                expected
-            );
-        }
+                NamedGroup::secp521r1,
+            ],
+            false => vec![
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp521r1,
+                NamedGroup::secp384r1,
+            ],
+        };
+        // OpenSSL 3.5 has one hybrid group in the list, and 4.0 has two.
+        expected.retain(|name| match *name {
+            NamedGroup::X25519MLKEM768 => default_has_post_quantum(),
+            NamedGroup::secp256r1MLKEM768 => cfg!(ossl_abi = "4") && default_has_post_quantum(),
+            NamedGroup::secp521r1 => engine::group(NamedGroup::secp521r1).is_some(),
+            _ => true,
+        });
+        assert_eq!(
+            names(&ctrl_support::default_parsed_groups().groups),
+            expected
+        );
     }
 
     fn choose(theirs: &[NamedGroup], prefer_ours: bool) -> Vec<&'static dyn SupportedKxGroup> {
@@ -2967,7 +3381,12 @@ mod tests {
             NamedGroup::secp256r1,
             NamedGroup::X25519,
         ];
-        assert_eq!(names(&choose(&theirs, false)), [NamedGroup::secp256r1]);
+        // P-384 is in a later tuple. Without tuples, the client's order counts.
+        let first = match default_has_tuples() {
+            true => NamedGroup::secp256r1,
+            false => NamedGroup::secp384r1,
+        };
+        assert_eq!(names(&choose(&theirs, false)), [first]);
         assert_eq!(names(&choose(&theirs, true)), [NamedGroup::X25519]);
     }
 
@@ -3016,7 +3435,11 @@ mod tests {
     fn an_earlier_tuple_beats_the_clients_order() {
         let theirs = [NamedGroup::secp384r1, NamedGroup::X25519];
         let chosen = choose(&theirs, false);
-        assert_eq!(names(&chosen)[0], NamedGroup::X25519);
+        let expected = match default_has_tuples() {
+            true => NamedGroup::X25519,
+            false => NamedGroup::secp384r1,
+        };
+        assert_eq!(names(&chosen)[0], expected);
     }
 
     #[test]
@@ -3057,3 +3480,31 @@ mod tests {
 
 #[cfg(test)]
 mod early_alpn_test;
+
+#[cfg(test)]
+mod der_tests {
+    use super::*;
+
+    #[test]
+    fn an_encoding_is_a_sequence_and_round_trips() {
+        for len in [0, 1, 200, 70_000] {
+            let session =
+                SslSession::new(vec![1; 32], vec![7; len], vec![], cache::TimeBase(1), 300);
+            let encoded = session.encode();
+            assert_eq!(encoded[0], 0x30);
+            let (decoded, rest) = SslSession::decode(&encoded).expect("decodes");
+            assert!(rest.is_empty());
+            assert_eq!(decoded.value, vec![7; len]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_or_foreign_encoding_is_refused() {
+        let session = SslSession::new(vec![1; 32], vec![7; 10], vec![], cache::TimeBase(1), 300);
+        let encoded = session.encode();
+        assert!(SslSession::decode(&encoded[..encoded.len() - 1]).is_none());
+        let mut foreign = encoded.clone();
+        foreign[0] = 0x31;
+        assert!(SslSession::decode(&foreign).is_none());
+    }
+}

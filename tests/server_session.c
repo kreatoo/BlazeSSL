@@ -427,6 +427,37 @@ static void ticket_sessions(void) {
   SSL_CTX_free(client_ctx);
 }
 
+/** A TLS 1.3 session that a ticket resumes has a session ID, as nginx's
+ * $ssl_session_id shows. */
+static void tls13_ticket_ids(void) {
+  printf("tls 1.3 ticket ids\n");
+  SSL_CTX *server_ctx = server_context("test");
+  SSL_CTX *client_ctx = client_context(TLS1_3_VERSION);
+  int done;
+  struct pair p = new_pair(client_ctx, server_ctx, NULL);
+  server_handshake(p, &done);
+  check(done, "handshake");
+  check(exchange(p), "exchange");
+  unsigned int len = 99;
+  SSL_SESSION_get_id(SSL_get_session(p.server), &len);
+  printf("  first id %u\n", len);
+  SSL_SESSION *session = SSL_get1_session(p.client);
+  close_pair(p);
+
+  p = new_pair(client_ctx, server_ctx, session);
+  server_handshake(p, &done);
+  check(done, "resumed handshake");
+  check(exchange(p), "resumed exchange");
+  len = 99;
+  SSL_SESSION_get_id(SSL_get_session(p.server), &len);
+  printf("  resumed %d, id %u\n", SSL_session_reused(p.server), len);
+  close_pair(p);
+  SSL_SESSION_free(session);
+  SSL_CTX_free(server_ctx);
+  forget();
+  SSL_CTX_free(client_ctx);
+}
+
 static const char *ticket_of(SSL_SESSION *session, unsigned char *copy,
                              size_t *len) {
   const unsigned char *ticket;
@@ -603,6 +634,7 @@ int main(void) {
   missing_context(TLS1_2_VERSION, CALLBACK);
   server_sessions();
   ticket_sessions();
+  tls13_ticket_ids();
   const int versions[] = {TLS1_2_VERSION, TLS1_3_VERSION};
   for (int i = 0; i < 2; i++) {
     const int answers[] = {1, 2, 0, -1};

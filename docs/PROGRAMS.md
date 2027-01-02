@@ -1,7 +1,8 @@
 # Programs' own TLS tests
 
-These programs were built on arm64, except Mosquitto, which was built on x86-64. Their own TLS tests ran with
-OpenSSL, and then with BlazeSSL. The runs took place on 30 December 2026. Each run checked which library was in use. The scripts are in
+The TLS tests of these programs ran with OpenSSL, and then with BlazeSSL. Each run checked which library was in
+use. The first eight programs ran on 30 December 2026. They were built on arm64, except Mosquitto. Mosquitto and
+the programs under [Languages and web servers](#languages-and-web-servers) were built on x86-64. The scripts are in
 [ci/programs](https://github.com/kreatoo/BlazeSSL/blob/main/ci/programs).
 
 ## OpenSSL 3
@@ -45,14 +46,64 @@ The numbers of checks for Redis and Valkey vary from run to run. A replication t
 for 20 seconds, and counts each cut. The logs with OpenSSL 4 were compared by name. The same tests ran, except
 for the two tests below.
 
+## Languages and web servers
+
+These runs took place on 1 and 2 January 2027, with commit `44988a7`. The numbers are tests. For nginx and Apache
+they are test files.
+
+Debian 13 with OpenSSL 3.5.10, `libssl.so.3`:
+
+| Program | With OpenSSL | With ours |
+|---|---|---|
+| Python 3.15.3 | 973 pass, 54 skipped | the same |
+| Apache 2.4.72 | 16 pass, 1 fails | the same |
+| HAProxy 3.2.31 | 69 pass, 2 fail, 2 skipped | 68 pass, 3 fail, 2 skipped |
+| curl 8.24.0 | 131 pass, 22 skipped | 130 pass, 1 fails, 22 skipped |
+| nginx 1.31.11 | 135 pass | 128 pass, 7 fail |
+| PHP 8.6.1 | 277 pass, 15 skipped | 266 pass, 11 fail, 15 skipped |
+| Ruby 4.0.10 | 283 pass | 268 pass, 14 fail, 1 skipped |
+| Node.js 26.15.1 | 411 pass, 5 skipped | 374 pass, 37 fail, 5 skipped |
+
+Ubuntu 26.10 with OpenSSL 4.0.3, `libssl.so.4`. HAProxy 3.2.31 does not compile with OpenSSL 4.0:
+
+| Program | With OpenSSL | With ours |
+|---|---|---|
+| Python 3.15.3 | 972 pass, 55 skipped | the same |
+| Apache 2.4.72 | 16 pass, 1 fails | the same |
+| curl 8.24.0 | 131 pass, 22 skipped | 130 pass, 1 fails, 22 skipped |
+| nginx 1.31.11 | 135 pass | 128 pass, 7 fail |
+| PHP 8.6.1 | 276 pass, 16 skipped | 265 pass, 11 fail, 16 skipped |
+| Ruby 4.0.10 | 283 pass | 268 pass, 14 fail, 1 skipped |
+| Node.js 26.15.1 | 410 pass, 6 skipped | 372 pass, 38 fail, 6 skipped |
+
 ## What fails
 
-All of these tests need cipher suites with CBC and static RSA. rustls does not have these suites, by design.
+These tests need cipher suites that rustls does not have, by design: static RSA, Diffie-Hellman, CBC, and suites
+without a certificate.
 
 - Redis and Valkey: `TLS: Verify tls-ciphers behaves as expected` and `TLS: Verify tls-prefer-server-ciphers
   behaves as expected` use `AES128-SHA256` and `AES256-SHA256`. The first test ends the whole run. So the other
   checks ran with `--skiptest` for these two tests.
 - MariaDB: `main.ssl_cipher` uses `AES256-SHA`.
+- HAProxy: `ssl_crt-list_filters` uses static RSA.
+- nginx: `ssl_certificates`, `ssl_sigalg`, `ssl_stapling` and `stream_ssl_stapling` have a client with the cipher
+  list `RSA`. OpenSSL accepts the list, and then uses TLS 1.3.
+- Ruby: four tests with Diffie-Hellman, one with static RSA and one without certificates.
+- Node.js: about half of the tests that fail.
+
+These tests need legacy protocols, which BlazeSSL leaves out: TLS 1.0, TLS 1.1, renegotiation and NPN.
+
+- PHP: all 11 tests.
+- Ruby: the four tests of NPN.
+- nginx: `ssl_sni_reneg`.
+- Node.js: most of the other tests that fail.
+
+These tests need something that is in the [plan](https://kreatoo.github.io/BlazeSSL/ssl/manual/plan/index.html):
+
+- curl: test 758 uses `SSL_set_retry_verify`.
+- nginx: `h3_ssl_early_data` uses early data with QUIC. `ssl_session_ticket_key` reads an encoded session.
+- Ruby: four tests read a session that OpenSSL has saved. `test_pqc_sigalg` uses a certificate with ML-DSA.
+- Node.js: `test-tls-certificate-compression` compresses with Brotli.
 
 ## What these tests found
 
@@ -64,3 +115,9 @@ These mistakes were found, and fixed. Each one has a test in `tests/compare.rs`:
 - A client did not call the callback of `SSL_CTX_set_cert_cb`.
 - `BIO_f_ssl` had no methods. Tcl's TLS client needs them.
 - RSA-PSS keys and `TLSv1_2_method` were missing.
+- The client hello, server name and ALPN callbacks did nothing when a program set them after `SSL_new`.
+- The info callback did not get the start and the end of a handshake. Node.js waits for the end.
+- A client offered a TLS 1.3 session only once.
+- An object was freed twice when a callback of a `BIO` used the `SSL` that was being freed.
+- A thread that wrote could wait for a thread that read from the application's own `BIO`.
+- Post-handshake client authentication was missing. Python and Apache use it.

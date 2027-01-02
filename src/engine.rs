@@ -32,7 +32,7 @@
 //!
 //! - A group that is missing is not offered, and it is not in `SSL_CTX_get0_implemented_groups`. A list
 //!   that names only missing groups fails, as it does for a group that OpenSSL has and rustls does not.
-//!   The post-quantum groups are missing from ring.
+//!   The post-quantum groups and P-521 are missing from ring.
 //! - A cipher suite that is missing is not selectable. A cipher string that names only missing suites fails
 //!   with "no cipher match".
 //! - Without pre-shared key suites, a TLS 1.2 pre-shared key callback has no suite to use, and a

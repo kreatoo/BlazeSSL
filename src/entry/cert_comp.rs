@@ -194,7 +194,7 @@ entry! {
             return 0;
         };
         // As in OpenSSL: only a server, and only before its handshake.
-        if !ssl.get().is_server() || ssl.handshake_state() != HandshakeState::Before {
+        if !ssl.get().is_server_like() || ssl.handshake_state() != HandshakeState::Before {
             return 0;
         }
         let prefs = ssl.get().cert_comp_prefs.clone();
@@ -212,8 +212,9 @@ entry! {
         };
         let mut guard = ctx.get_mut();
         let fields = &mut *guard;
-        // OpenSSL compresses with a connection made from the context. A client has none to send.
-        if fields.method.mode() != ConnMode::Server {
+        // OpenSSL compresses with a connection made from the context. A client has none to send. A
+        // method for both sides counts as a server, as in `SSL_new`.
+        if fields.method.mode() == ConnMode::Client {
             return 0;
         }
         let prefs = fields.cert_comp_prefs.clone();
@@ -232,7 +233,7 @@ entry! {
         let Some(ssl) = clone_arc(ssl) else {
             return 0;
         };
-        if !ssl.get().is_server() || ssl.handshake_state() != HandshakeState::Before {
+        if !ssl.get().is_server_like() || ssl.handshake_state() != HandshakeState::Before {
             return 0;
         }
         let inputs = ssl_chain_inputs(&ssl.get());
@@ -251,7 +252,7 @@ entry! {
         let Some(ctx) = clone_arc(ctx) else {
             return 0;
         };
-        if ctx.get().method.mode() != ConnMode::Server {
+        if ctx.get().method.mode() == ConnMode::Client {
             return 0;
         }
         let guard = ctx.get();

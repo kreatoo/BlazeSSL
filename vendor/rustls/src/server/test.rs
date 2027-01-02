@@ -33,14 +33,11 @@ fn server_ignores_sni_with_ip_address() {
 }
 
 #[test]
-fn server_rejects_sni_with_illegal_dns_name() {
+fn server_ignores_sni_with_illegal_dns_name() {
     let mut ch = minimal_client_hello();
     ch.extensions.server_name = Some(ServerNamePayload::Invalid);
     std::println!("{:?}", ch.extensions);
-    assert_eq!(
-        test_process_client_hello(ch),
-        Err(PeerMisbehaved::ServerNameMustContainOneHostName.into())
-    );
+    assert_eq!(test_process_client_hello(ch), Ok(()));
 }
 
 fn test_process_client_hello(hello: ClientHelloPayload) -> Result<(), Error> {
@@ -386,6 +383,7 @@ mod tests {
             .unwrap();
         config.max_early_data_size = 1024;
         config.early_data_read = true;
+        config.recv_max_early_data = 1024;
 
         let SupportedCipherSuite::Tls13(suite) =
             super::provider::cipher_suite::TLS13_AES_128_GCM_SHA256
@@ -395,7 +393,7 @@ mod tests {
 
         let secret = [0x42u8; 32];
         let ticket = b"resumable ticket";
-        let session = persist::ServerSessionValue::new(
+        let mut session = persist::ServerSessionValue::new(
             None,
             ProtocolVersion::TLSv1_3,
             suite.common.suite,
@@ -406,6 +404,8 @@ mod tests {
             config.current_time().unwrap(),
             0,
         );
+        // the limit of the ticket counts, as in OpenSSL
+        session.early_data_size = 1024;
         assert!(
             config
                 .session_storage
@@ -515,17 +515,24 @@ mod tests {
 
     fn server_key() -> PrivateKeyDer<'static> {
         PrivateKeyDer::from_pem_reader(
-            &mut include_bytes!("../../../test-ca/rsa-2048/end.key").as_slice(),
+            &mut include_bytes!("../../../../test-ca/rsa/end.key").as_slice(),
         )
         .unwrap()
     }
 
     fn server_cert() -> Vec<CertificateDer<'static>> {
         vec![
-            CertificateDer::from(&include_bytes!("../../../test-ca/rsa-2048/end.der")[..]),
-            CertificateDer::from(&include_bytes!("../../../test-ca/rsa-2048/inter.der")[..]),
+            CertificateDer::from_pem_reader(
+                &mut include_bytes!("../../../../test-ca/rsa/end.cert").as_slice(),
+            )
+            .unwrap(),
+            CertificateDer::from_pem_reader(
+                &mut include_bytes!("../../../../test-ca/rsa/inter.cert").as_slice(),
+            )
+            .unwrap(),
         ]
     }
+
 
     fn ffdhe_provider() -> CryptoProvider {
         CryptoProvider {
@@ -586,6 +593,454 @@ mod tests {
             },
             _ => unreachable!(),
         };
+
+    #[cfg(feature = "std")]
+    use core::ops::DerefMut;
+    #[cfg(feature = "std")]
+    use std::io::{Read, Write};
+
+    #[cfg(feature = "std")]
+    use crate::enums::SignatureScheme;
+    #[cfg(feature = "std")]
+    use crate::pki_types::{ServerName, UnixTime};
+    #[cfg(feature = "std")]
+    use crate::{ClientConnection, ConnectionCommon, DistinguishedName, Error, SideData};
+
+    // --- Post-handshake client authentication (RFC 8446 section 4.6.2) ---
+
+    /// Judges a client's answer by accepting it. `mandatory` makes a missing certificate an error.
+    #[cfg(feature = "std")]
+    #[derive(Debug)]
+    #[cfg(feature = "std")]
+    struct PhaClientVerifier {
+        mandatory: bool,
+    }
+
+    #[cfg(feature = "std")]
+    impl crate::verify::ClientCertVerifier for PhaClientVerifier {
+        fn client_auth_mandatory(&self) -> bool {
+            self.mandatory
+        }
+
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: UnixTime,
+        ) -> Result<crate::verify::ClientCertVerified, Error> {
+            Ok(crate::verify::ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &crate::verify::DigitallySignedStruct,
+        ) -> Result<crate::verify::HandshakeSignatureValid, Error> {
+            Ok(crate::verify::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &crate::verify::DigitallySignedStruct,
+        ) -> Result<crate::verify::HandshakeSignatureValid, Error> {
+            Ok(crate::verify::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            pha_schemes()
+        }
+    }
+
+    /// Accepts the server's certificate, which these tests do not check.
+    #[cfg(feature = "std")]
+    #[derive(Debug)]
+    #[cfg(feature = "std")]
+    struct PhaServerVerifier;
+
+    #[cfg(feature = "std")]
+    impl crate::verify::ServerCertVerifier for PhaServerVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<crate::verify::ServerCertVerified, Error> {
+            Ok(crate::verify::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &crate::verify::DigitallySignedStruct,
+        ) -> Result<crate::verify::HandshakeSignatureValid, Error> {
+            Ok(crate::verify::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &crate::verify::DigitallySignedStruct,
+        ) -> Result<crate::verify::HandshakeSignatureValid, Error> {
+            Ok(crate::verify::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            pha_schemes()
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn pha_schemes() -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ED25519,
+        ]
+    }
+
+    /// A client that offers post-handshake authentication, with or without a certificate.
+    #[cfg(feature = "std")]
+    fn pha_client_config(offer: bool, with_cert: bool) -> Arc<crate::ClientConfig> {
+        let builder = crate::ClientConfig::builder_with_provider(
+            super::provider::default_provider().into(),
+        )
+        .with_protocol_versions(&[&version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PhaServerVerifier));
+        let mut config = match with_cert {
+            true => builder
+                .with_client_auth_cert(server_cert(), server_key())
+                .unwrap(),
+            false => builder.with_no_client_auth(),
+        };
+        config.post_handshake_auth = offer;
+        Arc::new(config)
+    }
+
+    #[cfg(feature = "std")]
+    fn pha_server_config() -> Arc<ServerConfig> {
+        let config = ServerConfig::builder_with_provider(super::provider::default_provider().into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(server_cert(), server_key())
+            .unwrap();
+        Arc::new(config)
+    }
+
+    #[cfg(feature = "std")]
+    fn pha_pair(offer: bool, with_cert: bool) -> (ClientConnection, ServerConnection) {
+        let name = ServerName::try_from("localhost").unwrap();
+        let client = ClientConnection::new(pha_client_config(offer, with_cert), name).unwrap();
+        let server = ServerConnection::new(pha_server_config()).unwrap();
+        (client, server)
+    }
+
+    /// Takes the bytes that a connection writes.
+    #[cfg(feature = "std")]
+    fn pha_take<C, D>(conn: &mut C) -> Vec<u8>
+    where
+        C: DerefMut<Target = ConnectionCommon<D>>,
+        D: SideData,
+    {
+        let mut out = Vec::new();
+        while conn.wants_write() {
+            if conn.write_tls(&mut out).unwrap() == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Gives bytes to a connection, and processes them.
+    #[cfg(feature = "std")]
+    fn pha_feed<C, D>(conn: &mut C, mut bytes: &[u8]) -> Result<(), Error>
+    where
+        C: DerefMut<Target = ConnectionCommon<D>>,
+        D: SideData,
+    {
+        while !bytes.is_empty() {
+            conn.read_tls(&mut bytes).unwrap();
+            conn.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    /// Moves bytes both ways until neither side writes more.
+    #[cfg(feature = "std")]
+    fn pha_exchange(client: &mut ClientConnection, server: &mut ServerConnection) -> Result<(), Error> {
+        loop {
+            let to_server = pha_take(client);
+            let to_client = pha_take(server);
+            if to_server.is_empty() && to_client.is_empty() {
+                return Ok(());
+            }
+            pha_feed(server, &to_server)?;
+            pha_feed(client, &to_client)?;
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn pha_handshake(client: &mut ClientConnection, server: &mut ServerConnection) {
+        pha_exchange(client, server).unwrap();
+        assert!(!client.core.common_state.is_handshaking());
+        assert!(!server.core.common_state.is_handshaking());
+    }
+
+    #[cfg(feature = "std")]
+    fn pha_request(server: &mut ServerConnection, mandatory: bool, tickets: usize) -> Result<(), Error> {
+        server.request_client_auth(crate::server::ClientAuthRequest {
+            keep_peer_certificates: false,
+            verifier: Arc::new(PhaClientVerifier { mandatory }),
+            tickets,
+        })
+    }
+
+    /// The records of some bytes, each as a slice. A record is a five byte header and its body.
+    #[cfg(feature = "std")]
+    fn pha_records(bytes: &[u8]) -> Vec<&[u8]> {
+        let mut records = Vec::new();
+        let mut rest = bytes;
+        while rest.len() >= 5 {
+            let len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+            let (record, tail) = rest.split_at(5 + len);
+            records.push(record);
+            rest = tail;
+        }
+        records
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_request_and_answer() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+        assert!(server.offers_post_handshake_auth());
+
+        pha_request(&mut server, false, 0).unwrap();
+        assert!(server.core.common_state.client_auth_pending());
+        pha_exchange(&mut client, &mut server).unwrap();
+
+        assert!(!server.core.common_state.client_auth_pending());
+        assert_eq!(server.core.common_state.post_handshake_auths(), 1);
+        assert_eq!(client.core.common_state.post_handshake_auths(), 1);
+        assert_eq!(
+            server
+                .core
+                .common_state
+                .peer_certificates
+                .as_ref()
+                .map(|chain| chain.len()),
+            Some(2)
+        );
+
+        // The connection still carries application data.
+        client.writer().write_all(b"hello").unwrap();
+        pha_exchange(&mut client, &mut server).unwrap();
+        let mut buf = [0u8; 5];
+        server.reader().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_two_requests_in_a_row() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+
+        for expected in 1..=2 {
+            pha_request(&mut server, false, 0).unwrap();
+            pha_exchange(&mut client, &mut server).unwrap();
+            assert_eq!(server.core.common_state.post_handshake_auths(), expected);
+            assert_eq!(client.core.common_state.post_handshake_auths(), expected);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_no_certificate_with_optional_verifier() {
+        let (mut client, mut server) = pha_pair(true, false);
+        pha_handshake(&mut client, &mut server);
+
+        pha_request(&mut server, false, 0).unwrap();
+        pha_exchange(&mut client, &mut server).unwrap();
+
+        assert_eq!(server.core.common_state.post_handshake_auths(), 1);
+        assert!(server.core.common_state.peer_certificates.is_none());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_no_certificate_with_mandatory_verifier_fails() {
+        let (mut client, mut server) = pha_pair(true, false);
+        pha_handshake(&mut client, &mut server);
+
+        pha_request(&mut server, true, 0).unwrap();
+        assert!(pha_exchange(&mut client, &mut server).is_err());
+        assert_eq!(server.core.common_state.post_handshake_auths(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_data_between_request_and_answer_is_accepted() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+
+        pha_request(&mut server, false, 0).unwrap();
+        let request = pha_take(&mut server);
+
+        // The client writes data before it reads the request, so the data comes before its answer.
+        client.writer().write_all(b"early").unwrap();
+        let data = pha_take(&mut client);
+        pha_feed(&mut client, &request).unwrap();
+        let answer = pha_take(&mut client);
+
+        let mut bytes = data;
+        bytes.extend_from_slice(&answer);
+        pha_feed(&mut server, &bytes).unwrap();
+
+        assert_eq!(server.core.common_state.post_handshake_auths(), 1);
+        let mut buf = [0u8; 5];
+        server.reader().read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"early");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_data_between_certificate_and_finished_is_refused() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+
+        pha_request(&mut server, false, 0).unwrap();
+        let request = pha_take(&mut server);
+
+        // Each message of the answer is its own record, so that the data can go between them.
+        client.core.common_state.set_message_trace(true);
+        pha_feed(&mut client, &request).unwrap();
+        let answer = pha_take(&mut client);
+        let records = pha_records(&answer);
+        assert!(records.len() >= 3);
+
+        pha_feed(&mut server, records[0]).unwrap();
+        client.writer().write_all(b"late").unwrap();
+        let data = pha_take(&mut client);
+        assert!(pha_feed(&mut server, &data).is_err());
+        assert_eq!(server.core.common_state.post_handshake_auths(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_key_update_between_request_and_answer() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+
+        pha_request(&mut server, false, 0).unwrap();
+        let request = pha_take(&mut server);
+
+        // The client updates its keys before it reads the request, and the server updates its own
+        // keys after the request. The answer must still verify.
+        client.refresh_traffic_keys().unwrap();
+        let client_update = pha_take(&mut client);
+        server.refresh_traffic_keys().unwrap();
+        let server_update = pha_take(&mut server);
+
+        pha_feed(&mut server, &client_update).unwrap();
+        let mut to_client = request;
+        to_client.extend_from_slice(&server_update);
+        pha_feed(&mut client, &to_client).unwrap();
+        let answer = pha_take(&mut client);
+        pha_feed(&mut server, &answer).unwrap();
+
+        assert_eq!(server.core.common_state.post_handshake_auths(), 1);
+        assert_eq!(client.core.common_state.post_handshake_auths(), 1);
+        pha_exchange(&mut client, &mut server).unwrap();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_client_without_extension_is_not_asked() {
+        let (mut client, mut server) = pha_pair(false, true);
+        pha_handshake(&mut client, &mut server);
+
+        assert!(!server.offers_post_handshake_auth());
+        assert!(matches!(
+            pha_request(&mut server, false, 0),
+            Err(Error::General(_))
+        ));
+        assert!(!server.core.common_state.client_auth_pending());
+        assert!(pha_take(&mut server).is_empty());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_request_during_handshake_fails() {
+        let (_client, mut server) = pha_pair(true, true);
+        assert!(matches!(
+            pha_request(&mut server, false, 0),
+            Err(Error::HandshakeNotComplete)
+        ));
+        assert!(pha_take(&mut server).is_empty());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_data_inside_a_handshake_message_is_refused() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+        // As if the first part of a handshake message had come.
+        server.core.common_state.aligned_handshake = false;
+        assert!(matches!(
+            pha_request(&mut server, true, 0),
+            Err(Error::General(_))
+        ));
+        assert!(pha_take(&mut server).is_empty());
+        client.writer().write_all(b"data").unwrap();
+        let data = pha_take(&mut client);
+        assert!(matches!(
+            pha_feed(&mut server, &data),
+            Err(Error::PeerMisbehaved(_))
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn pha_second_request_while_pending_fails() {
+        let (mut client, mut server) = pha_pair(true, true);
+        pha_handshake(&mut client, &mut server);
+
+        pha_request(&mut server, false, 0).unwrap();
+        let before = pha_take(&mut server);
+        assert!(matches!(
+            pha_request(&mut server, false, 0),
+            Err(Error::General(_))
+        ));
+        assert!(pha_take(&mut server).is_empty());
+        assert!(server.core.common_state.client_auth_pending());
+        assert!(!before.is_empty());
+    }
+
 }
 
 fn minimal_client_hello() -> ClientHelloPayload {

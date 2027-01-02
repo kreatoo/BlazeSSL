@@ -909,6 +909,7 @@ impl State<ClientConnectionData> for ExpectPskServerDone {
         // The premaster secret is the ECDHE secret, or as many zeros as the PSK, then the PSK.
         let other = match ecdhe {
             Some((kx, server_public)) => {
+                cx.common.record_key_exchange(kx.group(), kx.pub_key(), &server_public);
                 let shared = kx
                     .complete_for_tls_version(&server_public, &TLS12)
                     .map_err(|err| {
@@ -1113,6 +1114,9 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
         // We ignore certreq.certtypes as a result, since the information it contains
         // is entirely duplicated in certreq.sigschemes.
 
+        self.config
+            .client_auth_cert_resolver
+            .requested_schemes(ProtocolVersion::TLSv1_2, &certreq.sigschemes);
         // Filter out signature schemes that don't have an associated `SignatureAlgorithm`;
         // we use this to select only signature schemes that are allowed on 1.2.
         let signature_schemes = certreq
@@ -1399,6 +1403,8 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         // 4d. Derive secrets.
         // An alert at this point will be sent in plaintext.  That must happen
         // prior to the CCS, or else the peer will try to decrypt it.
+        cx.common
+            .record_key_exchange(kx.group(), kx.pub_key(), kx_params.pub_key());
         let secrets = ConnectionSecrets::from_key_exchange(
             kx,
             kx_params.pub_key(),

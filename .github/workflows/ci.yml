@@ -143,6 +143,30 @@ jobs:
       - name: Build and test in the container
         run: ENGINE=ring ci/test.sh debian-13
 
+  nix:
+    name: Nix (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86-64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+
+      # Builds the package that replaces OpenSSL, then makes connections with it.
+      - name: Build and check the flake
+        run: nix flake check -L
+
   miri:
     name: Miri
     runs-on: ubuntu-24.04

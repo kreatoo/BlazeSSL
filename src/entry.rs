@@ -25,7 +25,9 @@ use crate::libcrypto::types::{
 use libc::time_t;
 use rustls::pki_types::CertificateDer;
 
-use crate::constants::{named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid};
+use crate::constants::{
+    named_group_to_nid, named_group_to_tls_name, sig_scheme_to_type_nid, NAMED_GROUPS,
+};
 use crate::error::{self, ffi_panic_boundary, Error, MysteriouslyOppositeReturnValue};
 use crate::ffi::{
     clone_arc, cstr_from_ptr, donated_arc, free_box, string_from_cstring, to_arc_mut_ptr,
@@ -103,9 +105,29 @@ fn one_time_init() {
 pub struct OpenSslInitSettings;
 type OPENSSL_INIT_SETTINGS = OpenSslInitSettings;
 
+/// `OPENSSL_INIT_LOAD_SSL_STRINGS`, which `SSL_CTX_new` passes. The error strings are loaded by
+/// `one_time_init`, so this is only passed on.
+const OPENSSL_INIT_LOAD_SSL_STRINGS: u64 = 0x0020_0000;
+
+/// `OPENSSL_init_ssl`: adds the ciphers and digests that libssl needs, and loads the configuration
+/// unless the caller says not to. Then it is `OPENSSL_init_crypto` with these options, and its result
+/// is the result. As in OpenSSL, the settings are those of the application.
+fn init_ssl(opts: u64, settings: *const OPENSSL_INIT_SETTINGS) -> bool {
+    const ADD_ALL_CIPHERS: u64 = 0x0000_0004;
+    const ADD_ALL_DIGESTS: u64 = 0x0000_0008;
+    const LOAD_CONFIG: u64 = 0x0000_0040;
+    const NO_LOAD_CONFIG: u64 = 0x0000_0080;
+    let mut opts = opts | ADD_ALL_CIPHERS | ADD_ALL_DIGESTS;
+    if opts & NO_LOAD_CONFIG == 0 {
+        opts |= LOAD_CONFIG;
+    }
+    // SAFETY: `settings` is null, or the application's settings, which libcrypto reads as OpenSSL does.
+    unsafe { crate::libcrypto::conf::init_crypto(opts, settings.cast()) }
+}
+
 entry! {
-    pub fn _OPENSSL_init_ssl(_opts: u64, _settings: *const OPENSSL_INIT_SETTINGS) -> c_int {
-        C_INT_SUCCESS
+    pub fn _OPENSSL_init_ssl(opts: u64, settings: *const OPENSSL_INIT_SETTINGS) -> c_int {
+        c_int::from(init_ssl(opts, settings))
     }
 }
 
@@ -203,6 +225,10 @@ pub type SSL_CTX = crate::SslContext;
 entry! {
     pub fn _SSL_CTX_new(meth: *const SSL_METHOD) -> *mut SSL_CTX {
         let method = try_ref_from_ptr!(meth);
+        // As `SSL_CTX_new_ex` does first: `OPENSSL_init_ssl`, which loads the configuration.
+        if !init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS, ptr::null()) {
+            return ptr::null_mut();
+        }
         let out: *mut SSL_CTX = to_arc_mut_ptr(Shared::new(crate::SslContext::new(method)));
         // SAFETY: `out` is the context made above, and it is valid until it is freed.
         let Some(ex_data) = (unsafe { ExData::new_ssl_ctx(out) }) else {
@@ -217,6 +243,13 @@ entry! {
             .unwrap()
             .get_mut()
             .complete_construction(out, ex_data);
+        // The `system_default` set of the configuration comes last, as in OpenSSL.
+        if let Some(ctx) = clone_arc(out) {
+            if !config_file::apply_system_default(ctx) {
+                _SSL_CTX_free(out);
+                return ptr::null_mut();
+            }
+        }
         out
     }
 }
@@ -548,7 +581,7 @@ entry! {
             return err.raise().into();
         }
 
-        let result = ctx.get_mut().stage_certificate_end_entity(ee);
+        let result = ctx.get_mut().stage_certificate_x509(ee, x509);
         match result {
             Ok(()) => C_INT_SUCCESS,
             Err(e) => e.raise().into(),
@@ -777,10 +810,25 @@ entry! {
             return;
         };
         if Arc::strong_count(&ssl) == 1 {
-            // This calls the application, which may still use the object.
-            let ex_data = mem::take(&mut ssl.get_mut().ex_data);
-            drop(ex_data);
-            crate::client_session::clear_bad_session(&ssl);
+            // These call the application, which may still use the object. The order is OpenSSL's. From 3.2
+            // on, the callback of a `BIO` can still get the application's data.
+            let free_data = || {
+                let ex_data = mem::take(&mut ssl.get_mut().ex_data);
+                drop(ex_data);
+            };
+            let free_bio = || {
+                let bio = ssl.get_mut().bio.take();
+                drop(bio);
+            };
+            if crate::libcrypto::version() < 0x3020_0000 {
+                free_data();
+                free_bio();
+                crate::client_session::clear_bad_session(&ssl);
+            } else {
+                crate::client_session::clear_bad_session(&ssl);
+                free_bio();
+                free_data();
+            }
         }
     }
 }
@@ -1249,12 +1297,12 @@ entry! {
 
 entry! {
     pub fn _SSL_get_version(ssl: *const SSL) -> *const c_char {
-        try_clone_arc!(ssl)
-            .get()
-            .get_negotiated_cipher_suite_id()
-            .and_then(crate::SslCipher::find_by_id)
-            .map(|cipher| cipher.version.as_ptr())
-            .unwrap_or_else(ptr::null)
+        let name = match try_clone_arc!(ssl).get().current_version() {
+            0x0304 => c"TLSv1.3",
+            0x0303 => c"TLSv1.2",
+            _ => c"unknown",
+        };
+        name.as_ptr()
     }
 }
 
@@ -1264,10 +1312,14 @@ entry! {
             .get()
             .get_groups()
             .iter()
-            .find_map(|group| match named_group_to_nid(group.name()) {
-                Some(nid) if nid == id => {
-                    named_group_to_tls_name(group.name()).map(|info| info.as_ptr())
-                }
+            .map(|group| group.name())
+            .chain(
+                NAMED_GROUPS
+                    .into_iter()
+                    .filter(|group| crate::engine::group(*group).is_some()),
+            )
+            .find_map(|group| match named_group_to_nid(group) {
+                Some(nid) if nid == id => named_group_to_tls_name(group).map(|info| info.as_ptr()),
                 _ => None,
             })
             .unwrap_or_else(ptr::null)
@@ -1276,25 +1328,13 @@ entry! {
 
 entry! {
     pub fn _SSL_get0_group_name(ssl: *mut SSL) -> *const c_char {
-        try_clone_arc!(ssl)
-            .get()
-            .get_negotiated_key_exchange_group()
-            .and_then(|group| named_group_to_tls_name(group.name()))
-            .map(|name| name.as_ptr())
-            .unwrap_or_else(ptr::null)
+        try_clone_arc!(ssl).get_mut().negotiated_group_name()
     }
 }
 
 entry! {
     pub fn _SSL_version(ssl: *const SSL) -> c_int {
-        try_clone_arc!(ssl)
-            .get()
-            .conn()
-            .and_then(|conn| {
-                conn.protocol_version()
-                    .map(|proto| u16::from(proto) as c_int)
-            })
-            .unwrap_or_default()
+        c_int::from(try_clone_arc!(ssl).get().current_version())
     }
 }
 
@@ -1387,7 +1427,7 @@ entry! {
             return err.raise().into();
         }
 
-        let result = ssl.get_mut().stage_certificate_end_entity(ee);
+        let result = ssl.get_mut().stage_certificate_x509(ee, x509);
         match result {
             Ok(()) => C_INT_SUCCESS,
             Err(e) => e.raise().into(),
@@ -1746,7 +1786,7 @@ pub mod ciphers;
 mod client_hello;
 mod config_file;
 mod ct;
-mod ctrl;
+pub(crate) mod ctrl;
 mod custom_ext;
 mod dane;
 mod dup;
@@ -1762,7 +1802,7 @@ mod info;
 mod max_fragment;
 mod msg_callback;
 mod names;
-mod padding;
+pub(crate) mod padding;
 mod psk;
 mod resumption;
 mod rpk;
@@ -1877,18 +1917,24 @@ entry_stub! {
     pub fn _SSL_get_srp_userinfo(_ssl: *mut SSL) -> *mut c_char;
 }
 
-// no post-handshake auth
+// post-handshake client authentication: see `connection.rs`
 
-entry_stub! {
-    pub fn _SSL_CTX_set_post_handshake_auth(_ctx: *mut SSL_CTX, _val: c_int);
+entry! {
+    pub fn _SSL_CTX_set_post_handshake_auth(ctx: *mut SSL_CTX, val: c_int) {
+        try_clone_arc!(ctx).get_mut().pha_enabled = val != 0;
+    }
 }
 
-entry_stub! {
-    pub fn _SSL_set_post_handshake_auth(_s: *mut SSL, _val: c_int);
+entry! {
+    pub fn _SSL_set_post_handshake_auth(ssl: *mut SSL, val: c_int) {
+        try_clone_arc!(ssl).get_mut().pha_enabled = val != 0;
+    }
 }
 
-entry_stub! {
-    pub fn _SSL_verify_client_post_handshake(_ssl: *mut SSL) -> c_int;
+entry! {
+    pub fn _SSL_verify_client_post_handshake(ssl: *mut SSL) -> c_int {
+        try_clone_arc!(ssl, 0).verify_client_post_handshake()
+    }
 }
 
 // no renegotiation: rustls cannot do it. OpenSSL's refusals are the same here, and any other

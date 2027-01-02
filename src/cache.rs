@@ -561,6 +561,21 @@ pub struct SingleServerCache {
     state: Mutex<ResumeState>,
 }
 
+/// A TLS 1.3 ticket that a connection sent, for the application's new session callback.
+#[derive(Debug)]
+pub(crate) struct NewTicket {
+    pub id: Vec<u8>,
+    pub value: Vec<u8>,
+    pub ticket: Vec<u8>,
+    pub appdata: Vec<u8>,
+}
+
+impl Drop for NewTicket {
+    fn drop(&mut self) {
+        session::wipe(&mut self.value);
+    }
+}
+
 #[derive(Debug, Default)]
 struct ResumeState {
     /// What a lookup found. rustls may still refuse to resume it.
@@ -585,6 +600,11 @@ struct ResumeState {
     issued: Option<Session>,
     /// The application ignored the ticket that the client offered. OpenSSL sends no new ticket then.
     ignored: bool,
+    /// The session ID that the last ticket of this connection holds.
+    ticket_id: Option<Vec<u8>>,
+    /// The tickets that this connection sent, until the news of its handshake is delivered. Only those that
+    /// [`SingleServerCache::ticket_sent`] keeps.
+    new_tickets: Vec<NewTicket>,
 }
 
 impl SingleServerCache {
@@ -721,6 +741,11 @@ impl SingleServerCache {
         self.state().resumed = Some(session);
     }
 
+    /// Whether the ticketer accepted a ticket for this connection.
+    pub(crate) fn resumed_a_ticket(&self) -> bool {
+        self.state().resumed.is_some()
+    }
+
     /// The application data of the ticket that this connection resumed, which a new ticket keeps
     /// unless the callback changes it.
     pub(crate) fn resumed_appdata(&self) -> Option<Vec<u8>> {
@@ -732,6 +757,34 @@ impl SingleServerCache {
 
     pub(crate) fn ticket_issued(&self) {
         self.state().ticket_issued = true;
+    }
+
+    /// The session ID that the ticket just sent holds.
+    pub(crate) fn ticket_sent(&self, id: Vec<u8>, value: &[u8], ticket: &[u8], appdata: &[u8]) {
+        // The copy has a secret, so it is made only for the session of a TLS 1.2 connection, and for the
+        // callback.
+        let wanted = session::is_tls12_value(value)
+            || (self.parent.mode() & CACHE_MODE_SERVER != 0
+                && self.parent.callbacks().new_callback.is_some());
+        let new = wanted.then(|| NewTicket {
+            id: id.clone(),
+            value: value.to_vec(),
+            ticket: ticket.to_vec(),
+            appdata: appdata.to_vec(),
+        });
+        let mut state = self.state();
+        state.new_tickets.extend(new);
+        state.ticket_id = Some(id);
+    }
+
+    /// The tickets sent since the last call, for the application's new session callback.
+    pub(crate) fn take_new_tickets(&self) -> Vec<NewTicket> {
+        mem::take(&mut self.state().new_tickets)
+    }
+
+    /// The session ID of the last ticket that this connection sent, if it sent one.
+    pub(crate) fn sent_ticket_id(&self) -> Option<Vec<u8>> {
+        self.state().ticket_id.clone()
     }
 
     pub(crate) fn count_timeout(&self) {
@@ -931,7 +984,7 @@ impl StoresServerSessions for SingleServerCache {
 }
 
 pub(crate) const CACHE_MODE_CLIENT: u32 = 0x01;
-const CACHE_MODE_SERVER: u32 = 0x02;
+pub(crate) const CACHE_MODE_SERVER: u32 = 0x02;
 pub(crate) const DEFAULT_TIMEOUT: u64 = 2 * 60 * 60;
 const CACHE_MODE_NO_AUTO_CLEAR: u32 = 0x080;
 const CACHE_MODE_NO_INTERNAL_LOOKUP: u32 = 0x100;

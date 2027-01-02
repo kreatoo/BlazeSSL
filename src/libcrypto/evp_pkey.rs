@@ -14,8 +14,13 @@ use crate::libcrypto::sys::{
     EVP_sha512, OPENSSL_free, EC_KEY, EVP_MD, EVP_MD_CTX, EVP_PKEY, EVP_PKEY_CTX,
     RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
 };
+use crate::libcrypto::sys::{
+    EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_from_name, EVP_PKEY_CTX_set_group_name, EVP_PKEY_paramgen,
+    EVP_PKEY_paramgen_init, EVP_PKEY_set1_encoded_public_key,
+};
 use core::ffi::{c_int, c_long, CStr};
-use core::{fmt, ptr};
+use core::{fmt, mem, ptr};
+use rustls::NamedGroup;
 use std::slice;
 
 /// Safe, owning wrapper around an OpenSSL EVP_PKEY.
@@ -70,6 +75,13 @@ impl EvpPkey {
             }
             None
         }
+    }
+
+    /// Gives up the caller's reference to the key, which the caller frees with `EVP_PKEY_free`.
+    pub fn into_raw(self) -> *mut EVP_PKEY {
+        let pkey = self.pkey as *mut EVP_PKEY;
+        mem::forget(self);
+        pkey
     }
 
     /// Check a signature made with `sign`.
@@ -233,6 +245,76 @@ unsafe impl Send for EvpPkey {}
 pub trait EvpScheme: fmt::Debug {
     fn digest(&self) -> *mut EVP_MD;
     fn configure_ctx(&self, ctx: &mut SignCtx) -> Option<()>;
+}
+
+/// The public key of `group`, made from its encoded public key share, as OpenSSL makes the peer's
+/// ephemeral key: it has the parameters of the group and no private part. The share is the key
+/// share on the wire, such as the 32 bytes of X25519 or the hybrid's whole share. None if libcrypto
+/// lacks the group, or refuses the share. Errors that libcrypto queues are removed.
+pub fn public_key_from_share(group: NamedGroup, share: &[u8]) -> Option<EvpPkey> {
+    let (algorithm, group_name) = group_names(group)?;
+    // SAFETY: these only change the error queue, which is restored below.
+    unsafe { ERR_set_mark() };
+    let key = new_public_key(algorithm, group_name, share);
+    // SAFETY: as above.
+    unsafe { ERR_pop_to_mark() };
+    key
+}
+
+/// The OpenSSL algorithm of a TLS group, and its group name. The name is empty for a group that has
+/// none, such as the hybrids, for which OpenSSL sets no name either.
+fn group_names(group: NamedGroup) -> Option<(&'static CStr, &'static CStr)> {
+    Some(match group {
+        NamedGroup::X25519 => (c"X25519", c"X25519"),
+        NamedGroup::secp256r1 => (c"EC", c"prime256v1"),
+        NamedGroup::secp384r1 => (c"EC", c"secp384r1"),
+        NamedGroup::secp521r1 => (c"EC", c"secp521r1"),
+        NamedGroup::X25519MLKEM768 => (c"X25519MLKEM768", c""),
+        NamedGroup::secp256r1MLKEM768 => (c"SecP256r1MLKEM768", c""),
+        NamedGroup::secp384r1MLKEM1024 => (c"SecP384r1MLKEM1024", c""),
+        NamedGroup::MLKEM768 => (c"ML-KEM-768", c""),
+        NamedGroup::MLKEM1024 => (c"ML-KEM-1024", c""),
+        _ => return None,
+    })
+}
+
+/// Makes the key with libcrypto's parameters for the group, and sets its encoded public key. This
+/// is what OpenSSL's `ssl_generate_param_group` and `EVP_PKEY_set1_encoded_public_key` do.
+fn new_public_key(algorithm: &CStr, group_name: &CStr, share: &[u8]) -> Option<EvpPkey> {
+    // SAFETY: the name is a C string. The default library context and property query are NULL,
+    // as OpenSSL passes them by default.
+    let ctx =
+        unsafe { EVP_PKEY_CTX_new_from_name(ptr::null_mut(), algorithm.as_ptr(), ptr::null()) };
+    if ctx.is_null() {
+        return None;
+    }
+    let mut params: *mut EVP_PKEY = ptr::null_mut();
+    // SAFETY: `ctx` is not null. The group name is a C string, and it is set only when it is not
+    // empty. `params` is written only when the call succeeds.
+    let made = unsafe {
+        EVP_PKEY_paramgen_init(ctx) == 1
+            && (group_name.to_bytes().is_empty()
+                || EVP_PKEY_CTX_set_group_name(ctx, group_name.as_ptr()) == 1)
+            && EVP_PKEY_paramgen(ctx, &mut params) == 1
+    };
+    // SAFETY: `ctx` came from `EVP_PKEY_CTX_new_from_name` and is freed once, here.
+    unsafe { EVP_PKEY_CTX_free(ctx) };
+    if !made || params.is_null() {
+        if !params.is_null() {
+            // SAFETY: libcrypto gave us this reference, and it is not kept.
+            unsafe { EVP_PKEY_free(params) };
+        }
+        return None;
+    }
+    // SAFETY: `params` is a key that we own, and the share is read for its length only.
+    let set = unsafe { EVP_PKEY_set1_encoded_public_key(params, share.as_ptr(), share.len()) } == 1;
+    if !set {
+        // SAFETY: as above.
+        unsafe { EVP_PKEY_free(params) };
+        return None;
+    }
+    // SAFETY: the reference from `EVP_PKEY_paramgen` is ours, and nothing else frees it.
+    Some(unsafe { EvpPkey::from_donated(params) })
 }
 
 /// The digest SHA-256, which is static.
@@ -673,5 +755,71 @@ mod raw_key_tests {
         assert!(EvpPkey::from_public_key_info(&[0x30, 0x03, 0x01, 0x02, 0x03]).is_none());
         assert!(EvpPkey::from_public_key_info(&[]).is_none());
         assert!(!queued());
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+    use crate::libcrypto::sys::{ERR_clear_error, ERR_peek_error};
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn queued() -> bool {
+        // SAFETY: no arguments.
+        unsafe { ERR_peek_error() != 0 }
+    }
+
+    /// The RFC 7748 public key of Alice, and the same key as an X25519 SubjectPublicKeyInfo.
+    const X25519_SHARE: &str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    const X25519_SPKI: &str =
+        "302a300506032b656e0321008520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    /// The uncompressed P-256 point of the key in `raw_key_tests`, and that key as an SPKI.
+    const P256_SHARE: &str = "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    const P256_SPKI: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn x25519_share_is_the_public_key() {
+        // SAFETY: no arguments; clears what the other tests may have left.
+        unsafe { ERR_clear_error() };
+        let key = public_key_from_share(NamedGroup::X25519, &bytes(X25519_SHARE)).unwrap();
+        let expected = EvpPkey::from_public_key_info(&bytes(X25519_SPKI)).unwrap();
+        assert!(key.is_same_as(&expected));
+        assert!(key.is_a(c"X25519"));
+        assert!(!queued());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn p256_share_is_the_public_key() {
+        // SAFETY: no arguments; clears what the other tests may have left.
+        unsafe { ERR_clear_error() };
+        let key = public_key_from_share(NamedGroup::secp256r1, &bytes(P256_SHARE)).unwrap();
+        let expected = EvpPkey::from_public_key_info(&bytes(P256_SPKI)).unwrap();
+        assert!(key.is_same_as(&expected));
+        assert_eq!(key.curve(), Some(23));
+        assert!(!queued());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn a_share_that_is_not_a_point_is_refused_without_errors() {
+        // SAFETY: no arguments; clears what the other tests may have left.
+        unsafe { ERR_clear_error() };
+        assert!(public_key_from_share(NamedGroup::secp256r1, &[4, 1, 2]).is_none());
+        assert!(public_key_from_share(NamedGroup::X25519, &[0; 31]).is_none());
+        assert!(!queued());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls libcrypto, which Miri does not run")]
+    fn a_group_without_a_key_is_refused() {
+        assert!(public_key_from_share(NamedGroup::FFDHE2048, &[0; 8]).is_none());
     }
 }

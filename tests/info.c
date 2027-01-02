@@ -194,6 +194,75 @@ static void client_alert_sent(void) {
   SSL_CTX_free(sctx);
 }
 
+/** Print the start and the end of a handshake, with what the callback can ask.
+ */
+static void handshakes(const SSL *ssl, int where, int value) {
+  if (where & (SSL_CB_HANDSHAKE_START | SSL_CB_HANDSHAKE_DONE)) {
+    printf("  %s: handshake %s, where %d, value %d, in init %d\n",
+           SSL_is_server(ssl) ? "server" : "client",
+           (where & SSL_CB_HANDSHAKE_START) ? "starts" : "is done", where,
+           value, SSL_in_init(ssl));
+    /* A documented difference: a server of TLS 1.3 has sent its tickets by
+     * now with BlazeSSL, and has not with OpenSSL. */
+    if (!SSL_is_server(ssl) || SSL_version(ssl) != TLS1_3_VERSION) {
+      printf("    finished %d\n", SSL_is_init_finished(ssl));
+    }
+  }
+  if (where & SSL_CB_HANDSHAKE_DONE) {
+    printf("    %s, %s, resumed %d\n", SSL_get_version(ssl),
+           SSL_CIPHER_get_name(SSL_get_current_cipher(ssl)),
+           SSL_session_reused((SSL *)ssl));
+  }
+}
+
+static void handshake_events(int version) {
+  printf("handshake events, version %x\n", version);
+  SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+  SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+  check(SSL_CTX_use_certificate_chain_file(sctx, "test-ca/rsa/server.cert"),
+        "cert");
+  check(SSL_CTX_use_PrivateKey_file(sctx, "test-ca/rsa/server.key",
+                                    SSL_FILETYPE_PEM),
+        "key");
+  check(SSL_CTX_set_max_proto_version(cctx, version), "version");
+  check(SSL_CTX_set_cipher_list(cctx, "ECDHE-RSA-AES128-GCM-SHA256"), "cipher");
+  check(SSL_CTX_set_ciphersuites(cctx, "TLS_AES_128_GCM_SHA256"), "suite");
+  SSL_CTX_set_info_callback(cctx, handshakes);
+  SSL_CTX_set_info_callback(sctx, handshakes);
+  SSL *client, *server;
+  connect_pair(&client, &server, cctx, sctx);
+  printf("  again: %d\n", SSL_do_handshake(client));
+  char buf[8];
+  SSL_write(server, "data", 4);
+  printf("  read %d\n", SSL_read(client, buf, sizeof buf));
+  SSL_SESSION *session = SSL_get1_session(client);
+  SSL_shutdown(client);
+  SSL_shutdown(server);
+  SSL_free(server);
+  SSL_free(client);
+
+  BIO *cbio = NULL, *sbio = NULL;
+  check(BIO_new_bio_pair(&cbio, 0, &sbio, 0), "BIO pair");
+  client = SSL_new(cctx);
+  server = SSL_new(sctx);
+  SSL_set_bio(client, cbio, cbio);
+  SSL_set_bio(server, sbio, sbio);
+  SSL_set_session(client, session);
+  SSL_set_connect_state(client);
+  SSL_set_accept_state(server);
+  /* the handshake runs inside SSL_read and SSL_write too */
+  for (int i = 0; i < 4; i++) {
+    SSL_read(client, buf, sizeof buf);
+    SSL_read(server, buf, sizeof buf);
+  }
+  ERR_clear_error();
+  SSL_SESSION_free(session);
+  SSL_free(client);
+  SSL_free(server);
+  SSL_CTX_free(cctx);
+  SSL_CTX_free(sctx);
+}
+
 static void free_with_pending_data(void) {
   SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
   SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
@@ -250,6 +319,13 @@ static void new_ex(void) {
   queued("new_ex with no method");
   ctx = SSL_CTX_new_ex(NULL, "", TLS_method());
   printf("new_ex with empty query %d\n", ctx != NULL);
+  SSL_CTX_free(ctx);
+  /* stunnel asks for this */
+  ctx = SSL_CTX_new_ex(NULL, "fips!=yes", TLS_method());
+  printf("new_ex without FIPS %d\n", ctx != NULL);
+  SSL_CTX_free(ctx);
+  ctx = SSL_CTX_new_ex(NULL, "provider=default", TLS_method());
+  printf("new_ex with the default provider %d\n", ctx != NULL);
   printf("its method is TLS_method %d\n",
          SSL_CTX_get_ssl_method(ctx) == TLS_method());
   SSL_CTX_free(ctx);
@@ -345,6 +421,8 @@ int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   info_callbacks();
   client_alert_sent();
+  handshake_events(TLS1_2_VERSION);
+  handshake_events(TLS1_3_VERSION);
   read_ahead();
   record_state();
   buffers();

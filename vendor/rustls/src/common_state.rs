@@ -12,7 +12,7 @@ use crate::log::{debug, error, warn};
 use crate::msgs::alert::AlertMessagePayload;
 use crate::msgs::base::Payload;
 use crate::msgs::codec::Codec;
-use crate::msgs::enums::{AlertLevel, KeyUpdateRequest};
+use crate::msgs::enums::{AlertLevel, KeyUpdateRequest, NamedGroup};
 use crate::msgs::fragmenter::MessageFragmenter;
 use crate::msgs::handshake::{CertificateChain, HandshakeMessagePayload, ProtocolName};
 use crate::msgs::message::{
@@ -28,6 +28,14 @@ use crate::tls12::ConnectionSecrets;
 use crate::unbuffered::{EncryptError, InsufficientSizeError};
 use crate::vecbuf::ChunkVecBuffer;
 use crate::{quic, record_layer};
+
+/// The group and the public key shares of a key exchange. See `CommonState::own_key_share`.
+#[derive(Debug)]
+pub(crate) struct KeyShares {
+    group: NamedGroup,
+    own: Vec<u8>,
+    peer: Vec<u8>,
+}
 
 /// Connection state common to both client and server connections.
 pub struct CommonState {
@@ -51,6 +59,8 @@ pub struct CommonState {
     pub(crate) psk_identity: Option<Vec<u8>>,
     /// The hint of the TLS1.2 PSK, as the server sent it. An empty hint is no hint.
     pub(crate) psk_hint: Option<Vec<u8>>,
+    /// The group and the key shares of the key exchange, once it is made. See `own_key_share`.
+    pub(crate) key_shares: Option<KeyShares>,
     pub(crate) side: Side,
     pub(crate) record_layer: record_layer::RecordLayer,
     pub(crate) suite: Option<SupportedCipherSuite>,
@@ -98,6 +108,17 @@ pub struct CommonState {
     pub(crate) refresh_traffic_keys_pending: bool,
     pub(crate) fips: bool,
     pub(crate) tls13_tickets_received: u32,
+    /// Whether post-handshake authentication was offered: the client sent the extension, or the
+    /// server received it. See `ClientConfig::post_handshake_auth`.
+    pub(crate) post_handshake_auth_offered: bool,
+    /// Server: a post-handshake authentication is requested, and its Finished is not processed yet.
+    pub(crate) client_auth_requested: bool,
+    /// Server: the Certificate of the answer was processed, and its Finished was not.
+    pub(crate) client_auth_answering: bool,
+    /// Server: the client's last certificate message after the handshake was a compressed one.
+    pub(crate) client_auth_compressed: bool,
+    /// How many post-handshake authentications are complete: answered (client) or verified (server).
+    pub(crate) post_handshake_auths: u32,
 }
 
 impl CommonState {
@@ -114,6 +135,7 @@ impl CommonState {
             external_psk_used: false,
             psk_identity: None,
             psk_hint: None,
+            key_shares: None,
             side,
             record_layer: record_layer::RecordLayer::new(),
             suite: None,
@@ -148,6 +170,11 @@ impl CommonState {
             refresh_traffic_keys_pending: false,
             fips: false,
             tls13_tickets_received: 0,
+            post_handshake_auth_offered: false,
+            client_auth_requested: false,
+            client_auth_answering: false,
+            client_auth_compressed: false,
+            post_handshake_auths: 0,
         }
     }
 
@@ -323,6 +350,32 @@ impl CommonState {
     /// The hint that the server sent with the TLS1.2 PSK, if it sent a non-empty one.
     pub fn tls12_psk_hint(&self) -> Option<&[u8]> {
         self.psk_hint.as_deref()
+    }
+
+    /// The group of the key exchange, and our own public key share in it, as it is on the wire.
+    /// For a hybrid group this is the whole share. None before a key exchange is made, and after a
+    /// resumption that makes none. The private key is not kept.
+    pub fn own_key_share(&self) -> Option<(NamedGroup, &[u8])> {
+        self.key_shares
+            .as_ref()
+            .map(|shares| (shares.group, shares.own.as_slice()))
+    }
+
+    /// The group of the key exchange, and the peer's public key share in it, as it is on the wire.
+    /// See `own_key_share`.
+    pub fn peer_key_share(&self) -> Option<(NamedGroup, &[u8])> {
+        self.key_shares
+            .as_ref()
+            .map(|shares| (shares.group, shares.peer.as_slice()))
+    }
+
+    /// Keeps the key shares of a key exchange: one copy of each share.
+    pub(crate) fn record_key_exchange(&mut self, group: NamedGroup, own: &[u8], peer: &[u8]) {
+        self.key_shares = Some(KeyShares {
+            group,
+            own: own.to_vec(),
+            peer: peer.to_vec(),
+        });
     }
 
     pub(crate) fn is_tls13(&self) -> bool {
@@ -916,7 +969,10 @@ impl CommonState {
         written
     }
 
-    pub(crate) fn set_max_fragment_size(&mut self, new: Option<usize>) -> Result<(), Error> {
+    /// The largest TLS record that this connection sends from now on, including its header. `None`
+    /// is the largest one. This also applies after the handshake, as `SSL_set_max_send_fragment`
+    /// does in OpenSSL. A size that is out of range gives an error, and nothing changes.
+    pub fn set_max_fragment_size(&mut self, new: Option<usize>) -> Result<(), Error> {
         self.message_fragmenter
             .set_max_fragment_size(new)?;
         self.record_layer
@@ -984,6 +1040,27 @@ impl CommonState {
 
     pub(crate) fn is_quic(&self) -> bool {
         self.protocol == Protocol::Quic
+    }
+
+    /// Server: whether a post-handshake authentication was requested, and its Finished is not
+    /// processed yet.
+    pub fn client_auth_pending(&self) -> bool {
+        self.client_auth_requested
+    }
+
+    /// Server: whether the certificates of the last answer came in a CompressedCertificate.
+    pub fn client_auth_compressed(&self) -> bool {
+        self.client_auth_compressed
+    }
+
+    /// Server: whether the client's answer to a request is processed in part. Its next messages must follow.
+    pub fn client_auth_answering(&self) -> bool {
+        self.client_auth_answering
+    }
+
+    /// How many post-handshake authentications are complete: answered (client) or verified (server).
+    pub fn post_handshake_auths(&self) -> u32 {
+        self.post_handshake_auths
     }
 
     pub(crate) fn should_update_key(
@@ -1171,6 +1248,16 @@ pub(crate) trait State<Data>: Send + Sync {
         Err(Error::HandshakeNotComplete)
     }
 
+    /// Server: queues a `CertificateRequest` for post-handshake authentication. Only the TLS 1.3
+    /// traffic state takes one.
+    fn request_client_auth(
+        &mut self,
+        _common: &mut CommonState,
+        _request: crate::server::ClientAuthRequest,
+    ) -> Result<(), Error> {
+        Err(Error::HandshakeNotComplete)
+    }
+
     fn handle_decrypt_error(&self) {}
 
     fn into_external_state(self: Box<Self>) -> Result<Box<dyn KernelState + 'static>, Error> {
@@ -1353,7 +1440,7 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
 /// Send the body of a flight. A connection with a message callback sends each message in its own
 /// records, as OpenSSL does, so that the callback sees each record. Otherwise the flight is one
 /// message, as it always was.
-fn send_flight<const TLS13: bool>(common: &mut CommonState, body: Vec<u8>) {
+pub(crate) fn send_flight<const TLS13: bool>(common: &mut CommonState, body: Vec<u8>) {
     let version = match TLS13 {
         true => ProtocolVersion::TLSv1_3,
         false => ProtocolVersion::TLSv1_2,
@@ -1388,6 +1475,8 @@ fn send_flight<const TLS13: bool>(common: &mut CommonState, body: Vec<u8>) {
 
 #[cfg(test)]
 mod flight_tests {
+    use alloc::vec;
+
     use super::*;
 
     /// The records that a flight of two messages makes, with or without a message callback.
@@ -1398,10 +1487,18 @@ mod flight_tests {
         let mut body = vec![14, 0, 0, 0];
         body.extend([20, 0, 0, 12]);
         body.extend([7; 12]);
-        send_flight::<true>(&mut common, body);
+        // without keys, so the records are in the clear as in TLS 1.2
+        send_flight::<false>(&mut common, body);
+        // one chunk may hold several records
+        let mut sent = Vec::new();
+        while let Some(chunk) = common.sendable_tls.pop() {
+            sent.extend(chunk);
+        }
         let mut records = 0;
-        while common.sendable_tls.pop().is_some() {
+        let mut rest = &sent[..];
+        while let [_, _, _, high, low, after @ ..] = rest {
             records += 1;
+            rest = &after[usize::from(u16::from_be_bytes([*high, *low]))..];
         }
         records
     }

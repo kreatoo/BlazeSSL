@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_void};
 
-use openssl_sys::{EVP_MD, EVP_PKEY, HMAC_CTX, RSA};
+use openssl_sys::{EVP_MD, EVP_PKEY, EVP_PKEY_CTX, HMAC_CTX, RSA};
 
 use super::bio::BIO;
 
@@ -28,9 +28,22 @@ extern "C" {
         size: usize,
         len: *mut usize,
     ) -> c_int;
+    pub fn EVP_PKEY_CTX_new_from_name(
+        libctx: *mut c_void,
+        name: *const c_char,
+        propq: *const c_char,
+    ) -> *mut EVP_PKEY_CTX;
+    pub fn EVP_PKEY_CTX_set_group_name(ctx: *mut EVP_PKEY_CTX, name: *const c_char) -> c_int;
     pub fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
+    pub fn EVP_PKEY_paramgen(ctx: *mut EVP_PKEY_CTX, ppkey: *mut *mut EVP_PKEY) -> c_int;
+    pub fn EVP_PKEY_paramgen_init(ctx: *mut EVP_PKEY_CTX) -> c_int;
     pub fn EVP_PKEY_missing_parameters(pkey: *const EVP_PKEY) -> c_int;
     pub fn EVP_PKEY_new() -> *mut EVP_PKEY;
+    pub fn EVP_PKEY_set1_encoded_public_key(
+        pkey: *mut EVP_PKEY,
+        pubkey: *const u8,
+        publen: usize,
+    ) -> c_int;
     pub fn HMAC_CTX_free(ctx: *mut HMAC_CTX);
     pub fn HMAC_CTX_new() -> *mut HMAC_CTX;
     pub fn HMAC_Final(ctx: *mut HMAC_CTX, md: *mut c_uchar, len: *mut c_uint) -> c_int;

@@ -212,7 +212,7 @@ OpenSSL manual page for the function, where there is one.
 | `SSL_CTX_set_not_resumable_session_callback` | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_num_tickets`](https://docs.openssl.org/master/man3/SSL_CTX_set_num_tickets/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_options`](https://docs.openssl.org/master/man3/SSL_CTX_set_options/) | 3, 4 | ✅ | ✅ | ✅ | ✅ |
-| [`SSL_CTX_set_post_handshake_auth`](https://docs.openssl.org/master/man3/SSL_CTX_set_verify/) | 3, 4 | ✅ |  |  | ⚠️ [^stub] |
+| [`SSL_CTX_set_post_handshake_auth`](https://docs.openssl.org/master/man3/SSL_CTX_set_verify/) | 3, 4 | ✅ |  |  | ✅ |
 | [`SSL_CTX_set_psk_client_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_psk_client_callback/) [^psk] | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_psk_find_session_callback`](https://docs.openssl.org/master/man3/SSL_CTX_use_psk_identity_hint/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_CTX_set_psk_server_callback`](https://docs.openssl.org/master/man3/SSL_CTX_use_psk_identity_hint/) [^psk] | 3, 4 |  |  |  | ✅ |
@@ -572,7 +572,7 @@ OpenSSL manual page for the function, where there is one.
 | `SSL_set_not_resumable_session_callback` | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_num_tickets`](https://docs.openssl.org/master/man3/SSL_CTX_set_num_tickets/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_options`](https://docs.openssl.org/master/man3/SSL_CTX_set_options/) | 3, 4 |  | ✅ |  | ✅ |
-| [`SSL_set_post_handshake_auth`](https://docs.openssl.org/master/man3/SSL_CTX_set_verify/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_set_post_handshake_auth`](https://docs.openssl.org/master/man3/SSL_CTX_set_verify/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_psk_client_callback`](https://docs.openssl.org/master/man3/SSL_CTX_set_psk_client_callback/) [^psk] | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_psk_find_session_callback`](https://docs.openssl.org/master/man3/SSL_CTX_use_psk_identity_hint/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_set_psk_server_callback`](https://docs.openssl.org/master/man3/SSL_CTX_use_psk_identity_hint/) [^psk] | 3, 4 |  |  |  | ✅ |
@@ -630,7 +630,7 @@ OpenSSL manual page for the function, where there is one.
 | [`SSL_use_certificate_chain_file`](https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_use_certificate_file`](https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_use_psk_identity_hint`](https://docs.openssl.org/master/man3/SSL_CTX_use_psk_identity_hint/) [^psk] | 3, 4 |  |  |  | ✅ |
-| [`SSL_verify_client_post_handshake`](https://docs.openssl.org/master/man3/SSL_CTX_set_verify/) | 3, 4 |  |  |  | ⚠️ [^stub] |
+| [`SSL_verify_client_post_handshake`](https://docs.openssl.org/master/man3/SSL_CTX_set_verify/) | 3, 4 |  |  |  | ✅ |
 | [`SSL_version`](https://docs.openssl.org/master/man3/SSL_get_version/) | 3, 4 |  | ✅ |  | ✅ |
 | [`SSL_waiting_for_async`](https://docs.openssl.org/master/man3/SSL_get_all_async_fds/) | 3, 4 |  |  | ✅ | ⚠️ [^stub] |
 | [`SSL_want`](https://docs.openssl.org/master/man3/SSL_want/) | 3, 4 |  |  |  | ✅ |

@@ -109,6 +109,9 @@ where
 /// Does nothing, returning `None`, when passed a `NULL` pointer. Can only be used when the
 /// `Castable` has specified a cast type equal to [`OwnershipArc`].
 ///
+/// It also returns `None` while the object is being dropped. Application code can run then, for example the
+/// callback of a `BIO`, and it may still have the pointer. Another `Arc` would drop the object twice.
+///
 /// ## Unsafety:
 ///
 /// If non-null, `ptr` must be a pointer that resulted from previously calling `Arc::into_raw`,
@@ -121,10 +124,13 @@ where
         return None;
     }
     let rs_typed = cast_const_ptr::<C>(ptr);
-    let r = unsafe { Arc::from_raw(rs_typed) };
-    let val = Arc::clone(&r);
-    mem::forget(r);
-    Some(val)
+    // SAFETY: the pointer is from `Arc::into_raw`, and this does not give up its reference. While the
+    // object is dropped, the count can still be read: the memory is freed after that.
+    let r = mem::ManuallyDrop::new(unsafe { Arc::from_raw(rs_typed) });
+    if Arc::strong_count(&r) == 0 {
+        return None;
+    }
+    Some(Arc::clone(&r))
 }
 
 /// Convert a mutable pointer to a [`Castable`] to an optional `Box` over the underlying rust type.

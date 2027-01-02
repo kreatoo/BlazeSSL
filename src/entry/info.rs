@@ -236,6 +236,29 @@ entry! {
     }
 }
 
+/// Whether the algorithms of this library meet a property query. They are not from a provider, and count as
+/// those of OpenSSL's default provider, which are not FIPS ones. A query for anything else is not met.
+fn is_met(query: &str) -> bool {
+    query.split(',').map(str::trim).all(|clause| {
+        // An empty query, a preference, and the removal of a default ask for nothing.
+        if clause.is_empty() || clause.starts_with(['?', '-']) {
+            return true;
+        }
+        let (name, value, wanted) = match (clause.split_once("!="), clause.split_once('=')) {
+            (Some((name, value)), _) => (name, value, false),
+            (None, Some((name, value))) => (name, value, true),
+            (None, None) => (clause, "yes", true),
+        };
+        let value = value.trim().trim_matches(['"', '\'']);
+        let ours = match name.trim().to_ascii_lowercase().as_str() {
+            "fips" => "no",
+            "provider" => "default",
+            _ => return false,
+        };
+        value.eq_ignore_ascii_case(ours) == wanted
+    })
+}
+
 entry! {
     pub fn _SSL_CTX_new_ex(
         _libctx: *mut c_void,
@@ -247,8 +270,7 @@ entry! {
             Error::ssl(SSL_R_NULL_SSL_METHOD_PASSED).raise();
             return ptr::null_mut();
         }
-        // Only the default properties can be honoured, and a query like `fips=yes` cannot be.
-        if cstr_from_ptr(propq).is_some_and(|query| !query.to_bytes().is_empty()) {
+        if cstr_from_ptr(propq).is_some_and(|query| !is_met(&query.to_string_lossy())) {
             Error::not_supported("SSL_CTX_new_ex with a property query").raise();
             return ptr::null_mut();
         }
@@ -282,5 +304,36 @@ entry! {
         // As in OpenSSL, this does not change whether it is a client or a server.
         ssl.get_mut().method = meth;
         C_INT_SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_met;
+
+    #[test]
+    fn property_queries() {
+        for query in [
+            "",
+            "fips!=yes",
+            "fips=no",
+            "-fips",
+            "?fips=yes",
+            "provider=default",
+            "provider = default, fips != yes",
+        ] {
+            assert!(is_met(query), "{query}");
+        }
+        for query in [
+            "fips",
+            "fips=yes",
+            "fips!=no",
+            "provider=fips",
+            "provider!=default",
+            "my.property=1",
+            "fips=no,provider=other",
+        ] {
+            assert!(!is_met(query), "{query}");
+        }
     }
 }

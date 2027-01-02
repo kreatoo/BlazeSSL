@@ -11,6 +11,54 @@ use pretty_assertions::assert_eq;
 
 mod common;
 
+/// `SSL_CONF_cmd` on the commands of OpenSSL's table, with good and bad values, for each flag set, on a
+/// context, on an SSL and with neither. Each case is a process of its own.
+#[test]
+#[ignore]
+fn conf_cmds() {
+    const TARGETS: [&str; 3] = ["ctx", "ssl", "none"];
+    const FLAG_SETS: [&str; 9] = [
+        "file-client",
+        "file-server",
+        "file-both",
+        "file-server-cert",
+        "file-client-show",
+        "cmdline-server-show",
+        "cmdline-client-cert",
+        "file-server-private",
+        "none",
+    ];
+    let program = build("conf_cmds", "conf_cmds");
+    for target in TARGETS {
+        for flags in FLAG_SETS {
+            compare_program(&program, &[target, flags]);
+        }
+    }
+}
+
+/// The `system_default` set of openssl.cnf, applied by `SSL_CTX_new`, and the handshake that follows
+/// from it. Each case is a process of its own, as OpenSSL reads the configuration on first use.
+#[test]
+#[ignore]
+fn system_config() {
+    let program = build("system_config", "system_config");
+    for case in [
+        "minimum",
+        "maximum",
+        "options",
+        "cipher_level",
+        "ciphersuites",
+        "groups",
+        "sigalgs",
+        "fedora",
+        "unknown",
+        "no_set",
+        "handshake",
+    ] {
+        compare_program(&program, &[case]);
+    }
+}
+
 #[test]
 #[ignore]
 fn dup() {
@@ -21,6 +69,13 @@ fn dup() {
 #[ignore]
 fn selection() {
     compare("selection");
+}
+
+/// The certificate callback and the certificate that nginx's SNI, stapling and callbacks use.
+#[test]
+#[ignore]
+fn nginx_certs() {
+    compare("nginx_certs");
 }
 
 /// Handshakes with the groups that every engine has, with both libraries, in TLS 1.2 and 1.3.
@@ -40,6 +95,15 @@ fn settings() {
 #[ignore]
 fn verify() {
     compare("verify");
+}
+
+/// Post-handshake client authentication: the errors of `SSL_verify_client_post_handshake`, the
+/// request and the answer with each way of sending the request, the callbacks, the sessions and
+/// tickets after an authentication, and `SSL_CONF_cmd` with `VerifyMode`. See `tests/pha.c`.
+#[test]
+#[ignore]
+fn post_handshake_auth() {
+    compare("pha");
 }
 
 #[test]
@@ -700,6 +764,95 @@ fn resumption_other() {
     }
 }
 
+/// A server with a list of ALPN protocols and a callback, and the client's chain after a resumption.
+#[test]
+#[ignore]
+fn server_details() {
+    compare("server_details");
+}
+
+#[test]
+#[ignore]
+fn node_sessions() {
+    compare("node_sessions");
+}
+
+/// Offers of one session, decoded again or as the same object, with the client cache on and off,
+/// the new session callback of a server, and the encoding of its session, as Node makes them.
+#[test]
+#[ignore]
+fn node_session_offers() {
+    compare_with("node_sessions", &["offers"]);
+}
+
+/// The reasons and alerts of the failed handshakes that the Node.js TLS tests check. See `tests/node_errors.c`.
+#[test]
+#[ignore]
+fn node_errors_handshake() {
+    let program = build("node_errors", "node_errors_handshake");
+    for case in ["sigalgs", "ciphers", "empty-sni", "compression"] {
+        compare_program(&program, &[case]);
+    }
+}
+
+/// Bytes that are not TLS after the handshake: the reason, and the alert that the client reads.
+#[test]
+#[ignore]
+fn node_errors_after_handshake() {
+    let program = build("node_errors", "node_errors_after_handshake");
+    for case in ["after-ff", "after-length", "after-version", "after-http"] {
+        compare_program(&program, &[case]);
+    }
+}
+
+/// Bytes that are not TLS before the handshake, including plain HTTP to a TLS port.
+#[test]
+#[ignore]
+fn node_errors_before_handshake() {
+    let program = build("node_errors", "node_errors_before_handshake");
+    for case in [
+        "before-ff",
+        "before-http",
+        "before-options",
+        "before-length",
+    ] {
+        compare_program(&program, &[case]);
+    }
+}
+
+/// Server names, OCSP requests and records, as the Node.js TLS tests use them.
+#[test]
+#[ignore]
+fn node_records() {
+    compare("node_records");
+}
+
+/// One thread reads from an `SSL` while another writes to it, on a blocking socket.
+#[test]
+#[ignore]
+fn two_threads() {
+    compare("two_threads");
+}
+
+/// Key updates while another thread waits to write. OpenSSL is not safe here, so only BlazeSSL runs.
+#[test]
+#[ignore]
+fn two_threads_key_updates() {
+    let program = build("two_threads", "two_threads_key_updates");
+    assert_eq!(
+        output(&program, &["key-updates"], &library_path()),
+        "writer waits 1\nserver read 4000000 wrong 0, writer 4000000 wrong 0\nafter: 1\n"
+    );
+}
+
+/// A read waits in the application's own BIO, and another thread writes meanwhile. The peer answers only
+/// after that write, so a connection that waits for the read would hang.
+#[test]
+#[ignore]
+fn two_threads_own_bio() {
+    compare_with("two_threads", &["own-bio"]);
+}
+
 #[test]
 #[ignore]
 fn security() {
@@ -740,6 +893,14 @@ fn sigalgs() {
 #[ignore]
 fn handshake_values() {
     compare("handshake_values");
+}
+
+/// The temporary keys of a connection, on both sides, over TLS 1.2 and 1.3 and resumption, with the
+/// ECDHE groups and the hybrid ML-KEM groups. The outputs must be the same.
+#[test]
+#[ignore]
+fn tmp_key() {
+    compare("tmp_key");
 }
 
 /// Where we are stricter than OpenSSL on purpose: a session is only offered for the names it was
@@ -889,15 +1050,15 @@ fn dane_nulls() {
     );
 }
 
-/// The SNI text for the names that rustls cannot hold. OpenSSL keeps the text as it was given
-/// (ssl/s3_lib.c, SSL_CTRL_SET_TLSEXT_HOSTNAME). BlazeSSL keeps a rustls server name, so a trailing
-/// dot is removed and a wildcard is refused. Checked against BlazeSSL alone.
+/// The SNI text for a name with a trailing dot, and for one that rustls cannot hold. OpenSSL keeps both as
+/// they were given (ssl/s3_lib.c, SSL_CTRL_SET_TLSEXT_HOSTNAME). BlazeSSL removes the dot. Checked against
+/// BlazeSSL alone.
 #[test]
 #[ignore]
 fn dane_names_rustls() {
     let program = build("dane", "dane_names_rustls");
     let out = output(&program, &["names_rustls"], &library_path());
-    assert_eq!(out, "sni: example.com\nsni: (none)\n");
+    assert_eq!(out, "sni: example.com\nsni: *.example.com\n");
 }
 
 /// Resumption with DANE on, which must resume: the same records resume, and a connection without
@@ -998,6 +1159,14 @@ fn compare(name: &str) {
 /// Like `compare`, with arguments for the program.
 fn compare_with(name: &str, args: &[&str]) {
     compare_first_difference(name, &format!("{name}_{}", args.join("_")), args);
+}
+
+/// Run `program` with `args` with each library, and check that the outputs are the same.
+fn compare_program(program: &str, args: &[&str]) {
+    let ours = library_path();
+    let expected = output(program, args, "");
+    let actual = output(program, args, &ours);
+    assert_eq!(expected, actual, "outputs differ for {args:?}");
 }
 
 /// Run the program with BlazeSSL only, and check its output against `expected`.

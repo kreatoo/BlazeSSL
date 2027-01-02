@@ -232,7 +232,9 @@ fn emit_client_hello_for_retry(
                 .supported_verify_schemes(),
         ),
         extended_master_secret_request: Some(()),
-        certificate_status_request: Some(CertificateStatusRequest::build_ocsp()),
+        certificate_status_request: config
+            .certificate_status_request
+            .then(CertificateStatusRequest::build_ocsp),
         signed_certificate_timestamp_request: config.sct_receiver.as_ref().map(|_| ()),
         protocols: extra_exts.protocols.clone(),
         ..Default::default()
@@ -281,9 +283,10 @@ fn emit_client_hello_for_retry(
 
         // If we have no ECH state, and SNI is enabled, try to use the input server_name
         // for the SNI domain name.
-        (None, true) => match &input.server_name {
-            ServerName::DnsName(dns_name) => Some(ServerNamePayload::from(dns_name)),
-            _ => None,
+        (None, true) => match (&config.raw_sni, &input.server_name) {
+            (Some(name), _) => Some(ServerNamePayload::Raw(name.clone())),
+            (None, ServerName::DnsName(dns_name)) => Some(ServerNamePayload::from(dns_name)),
+            (None, _) => None,
         },
 
         // If we have no ECH state, and SNI is not enabled, there's nothing to do.
@@ -313,6 +316,12 @@ fn emit_client_hello_for_retry(
                 resumption_count: ticket_req.resumption_count,
             });
         }
+    }
+
+    // Offer post-handshake client authentication. QUIC does not use it.
+    if supported_versions.tls13 && config.post_handshake_auth && !cx.common.is_quic() {
+        exts.post_handshake_auth = Some(());
+        cx.common.post_handshake_auth_offered = true;
     }
 
     input.hello.offered_cert_compression =

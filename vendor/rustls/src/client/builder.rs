@@ -177,6 +177,8 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             max_fragment_length: None,
             external_psk: None,
             sct_receiver: None,
+            certificate_status_request: true,
+            raw_sni: None,
             client_auth_cert_resolver,
             versions: self.state.versions,
             enable_sni: true,
@@ -184,6 +186,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             key_log: Arc::new(NoKeyLog {}),
             enable_secret_extraction: false,
             enable_early_data: false,
+            post_handshake_auth: false,
             #[cfg(feature = "tls12")]
             require_ems,
             time_provider: self.time_provider,

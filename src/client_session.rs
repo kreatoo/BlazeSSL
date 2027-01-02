@@ -21,9 +21,9 @@
 //!
 //! # TLS 1.3 tickets
 //!
-//! rustls can use a ticket once. OpenSSL lets an application offer one several times, although
-//! it forgets it after a successful resumption if the client cache is on. Here the second use
-//! of a session makes a full handshake.
+//! rustls asks for each ticket once, and its store contract says to hand it out once. Here each
+//! offer takes a copy, so a session is offered as often as the application sets it, as in OpenSSL.
+//! After a resumption with the client cache on, the session is not resumable, as in OpenSSL.
 
 use core::cell::RefCell;
 use core::ffi::{c_int, c_long};
@@ -44,7 +44,7 @@ use rustls::{
     SignatureScheme,
 };
 
-use crate::cache::{self, SessionStats, TimeBase};
+use crate::cache::{self, NewTicket, SessionStats, TimeBase};
 use crate::callbacks::{self, SslCallbackContext};
 use crate::entry::{_SSL_use_PrivateKey, _SSL_use_certificate, SSL, SSL_SESSION};
 use crate::error::Error;
@@ -73,6 +73,9 @@ pub struct SslSessionState {
     client: Option<ClientState>,
     /// Whether the completion of the handshake has been dealt with.
     completed: bool,
+    /// A post-handshake authentication of the server has finished, so the sessions it sends carry the
+    /// new certificate. Dealt with by `deliver`.
+    pub authenticated: bool,
 }
 
 impl SslSessionState {
@@ -86,6 +89,7 @@ impl SslSessionState {
     /// Forget the connection, but not the session, which the next one may offer.
     pub fn reset(&mut self, forget_session: bool) {
         self.completed = false;
+        self.authenticated = false;
         if forget_session {
             self.set_current(None);
         }
@@ -175,10 +179,10 @@ impl ClientSessionStore for Store {
     }
 
     fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
-        // One offer per session, as before: rustls's slot is taken here. See the notes in
-        // `docs/manual/compatibility.md` on client ticket reuse.
+        // A copy each time, as OpenSSL offers a ticket again. rustls's contract asks for a ticket
+        // at most once; this gives it out again on purpose. See `docs/manual/compatibility.md`.
         let mut value = match &*lock(&self.offer) {
-            Some(ClientValue::Tls13(slot)) => lock(slot).take()?,
+            Some(ClientValue::Tls13(slot)) => lock(slot).clone()?,
             _ => return None,
         };
         if let Some(epoch) = self.epoch {
@@ -271,7 +275,7 @@ impl CurrentVerifier {
     fn get() -> Result<Arc<Verifier>, rustls::Error> {
         let ssl = working_ssl()?;
         let inner = ssl.get();
-        Ok(inner.verifier(inner.client_crypto_provider()))
+        Ok(inner.verifier(inner.client_crypto_provider(), false))
     }
 }
 
@@ -374,30 +378,12 @@ impl ResolvesClientCert for CurrentResolver {
         cert_type: CertificateType,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let ssl = working_ssl().ok()?;
-        // OpenSSL has the server's list once the CertificateRequest is read, before any callback.
-        ssl.get_mut().certreq_sigalgs =
-            sigschemes.iter().map(|scheme| u16::from(*scheme)).collect();
-        crate::entry::ca_lists::remember_peer_ca_names(ssl.as_ref(), root_hint_subjects);
-
-        // The application may set a certificate now, or only want to know that it was asked for.
-        let callback = ssl.get().cert_callback.clone();
-        if callback.invoke().is_err() {
-            // rustls cannot ask again later, so that is a failure too. See `Io::receive`.
-            ssl.get_mut().status.client_cert_failed = true;
-            return None;
-        }
-        // The callbacks may have changed the certificates, the security callback or the level, so
-        // everything is asked again, with nothing borrowed.
-        ssl.plan_client_security();
-        Self::choose(&ssl, root_hint_subjects, sigschemes, cert_type).or_else(|| {
-            match ask_for_certificate(&ssl) {
-                true => {
-                    ssl.plan_client_security();
-                    Self::choose(&ssl, root_hint_subjects, sigschemes, cert_type)
-                }
-                false => None,
-            }
-        })
+        // As OpenSSL, a client that answers after the handshake is in its handshake while the
+        // callbacks run, so SSL_in_init is 1 and the state is TLS_ST_CW_CERT.
+        ssl.get_mut().client_answering = true;
+        let chosen = Self::answer(&ssl, root_hint_subjects, sigschemes, cert_type);
+        ssl.get_mut().client_answering = false;
+        chosen
     }
 
     fn has_failed(&self) -> bool {
@@ -409,6 +395,15 @@ impl ResolvesClientCert for CurrentResolver {
                     .lock()
                     .is_ok_and(|failure| failure.is_some())
         })
+    }
+
+    /// OpenSSL has the server's list once the CertificateRequest is read, before any callback.
+    fn requested_schemes(&self, version: ProtocolVersion, sigschemes: &[SignatureScheme]) {
+        if let Ok(ssl) = working_ssl() {
+            let mut ssl = ssl.get_mut();
+            ssl.certreq_sigalgs = sigschemes.iter().map(|scheme| u16::from(*scheme)).collect();
+            ssl.certreq_is_tls13 = version == ProtocolVersion::TLSv1_3;
+        }
     }
 
     /// Asked for while the `SSL` is borrowed. Saying yes only makes rustls keep the handshake
@@ -429,7 +424,36 @@ impl ResolvesClientCert for CurrentResolver {
 }
 
 impl CurrentResolver {
-    /// Pick one of the certificates that the connection has.
+    /// Answer a request: the callbacks, then the certificates that the connection has.
+    fn answer(
+        ssl: &Arc<NotThreadSafe<Ssl>>,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+        cert_type: CertificateType,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        crate::entry::ca_lists::remember_peer_ca_names(ssl.as_ref(), root_hint_subjects);
+
+        // The application may set a certificate now, or only want to know that it was asked for.
+        let callback = ssl.get().cert_callback.clone();
+        if callback.invoke().is_err() {
+            // rustls cannot ask again later, so that is a failure too. See `Io::receive`.
+            ssl.get_mut().status.client_cert_failed = true;
+            return None;
+        }
+        // The callbacks may have changed the certificates, the security callback or the level, so
+        // everything is asked again, with nothing borrowed.
+        ssl.plan_client_security();
+        Self::choose(ssl, root_hint_subjects, sigschemes, cert_type).or_else(|| {
+            match ask_for_certificate(ssl) {
+                true => {
+                    ssl.plan_client_security();
+                    Self::choose(ssl, root_hint_subjects, sigschemes, cert_type)
+                }
+                false => None,
+            }
+        })
+    }
+
     fn choose(
         ssl: &NotThreadSafe<Ssl>,
         root_hint_subjects: &[&[u8]],
@@ -608,7 +632,8 @@ pub(crate) fn client_config(
     if provider.kx_groups.is_empty() {
         return Err(Error::ssl(crate::error::NO_SUITABLE_GROUPS));
     }
-    let schemes = ServerCertVerifier::supported_verify_schemes(&*ssl.verifier(provider.clone()));
+    let verifier = ssl.verifier(provider.clone(), false);
+    let schemes = ServerCertVerifier::supported_verify_schemes(&*verifier);
     let (verifier, resolver) = identity();
 
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -620,6 +645,12 @@ pub(crate) fn client_config(
     config.kx_selector = ctrl_support::key_share_selector(&ssl.group_shares);
     config.max_fragment_size = ssl.record_size_limit();
     config.max_fragment_length = ssl.max_fragment_length();
+    // As in OpenSSL, the ClientHello asks for OCSP only when the application does.
+    config.certificate_status_request = ssl.status_type == crate::TLSEXT_STATUSTYPE_OCSP;
+    // A name that rustls cannot hold is sent as the application gave it.
+    if ssl.sni_server_name.is_none() {
+        config.raw_sni = ssl.sni_host.clone();
+    }
     config.block_padding = ssl.block_padding;
     config.handshake_padding = ssl.handshake_padding;
     crate::cert_comp::configure_client(
@@ -640,13 +671,16 @@ pub(crate) fn client_config(
     // Made before the connection, from the callbacks, see `Ssl::prepare_client_psk`.
     config.external_psk = ssl.psk_offer.take();
 
-    let names = expected_names(
-        ssl,
-        match &ssl.sni_server_name {
-            Some(ServerName::DnsName(name)) => Some(name.as_ref().to_string()),
-            _ => None,
-        },
-    );
+    // A name that rustls cannot hold is still the name of the session, as in OpenSSL.
+    let sni = match &ssl.sni_server_name {
+        Some(ServerName::DnsName(name)) => Some(name.as_ref().to_string()),
+        Some(_) => None,
+        None => ssl
+            .sni_host
+            .as_ref()
+            .and_then(|host| String::from_utf8(host.clone()).ok()),
+    };
+    let names = expected_names(ssl, sni);
     let version_numbers: Vec<c_int> = versions
         .iter()
         .map(|v| u16::from(v.version).into())
@@ -787,10 +821,26 @@ enum Side {
         /// The application refused to resume the session.
         refused: bool,
         server_name: Option<CString>,
+        /// The session ID of the last ticket that the connection sent.
+        ticket_id: Option<Vec<u8>>,
+        /// The tickets that the connection sent, for the application's new session callback.
+        new_tickets: Vec<NewTicket>,
     },
 }
 
 impl Ssl {
+    /// Whether [`deliver`] has nothing to do, which is so after nearly every read and write.
+    pub(crate) fn has_no_session_news(&self) -> bool {
+        let state = &self.session_state;
+        state.completed
+            && !state.authenticated
+            && state.retired.is_empty()
+            && state
+                .client
+                .as_ref()
+                .is_none_or(|client| !client.received.news.load(Ordering::Acquire))
+    }
+
     fn take_session_news(&mut self) -> Option<News> {
         let (conn, cache) = match &self.conn {
             ConnState::Client(conn) => (conn, None),
@@ -799,7 +849,8 @@ impl Ssl {
         };
         let handshaking = conn.is_handshaking();
         let completed = !handshaking && !self.session_state.completed;
-        if !completed {
+        let authenticated = std::mem::take(&mut self.session_state.authenticated);
+        if !completed && !authenticated {
             // This is so after nearly every read and write.
             let news = match &self.session_state.client {
                 Some(client) if handshaking => client.received.news.load(Ordering::Acquire),
@@ -813,11 +864,15 @@ impl Ssl {
         let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
 
         let side = match (&self.session_state.client, self.is_server()) {
-            (_, true) if completed => Side::Server {
+            (_, true) if completed || authenticated => Side::Server {
                 cached: cache.and_then(|cache| cache.session(resumed)),
                 renewal: cache.and_then(|cache| cache.renewal()),
                 refused: cache.is_some_and(|cache| cache.is_refused()),
                 server_name: self.server_name.clone(),
+                ticket_id: cache.and_then(|cache| cache.sent_ticket_id()),
+                new_tickets: cache
+                    .map(|cache| cache.take_new_tickets())
+                    .unwrap_or_default(),
             },
             (Some(client), false) => {
                 // A TLS 1.2 value arrives just before the handshake finishes.
@@ -920,9 +975,6 @@ fn set_current(ssl: &NotThreadSafe<Ssl>, session: Session) {
 }
 
 fn client_news(ssl: &NotThreadSafe<Ssl>, news: News) {
-    if news.completed && news.facts.version == TLS1_3 {
-        crate::entry::ca_lists::clear_empty_peer_ca_names(ssl);
-    }
     let Side::Client {
         tls12,
         tickets,
@@ -1090,6 +1142,8 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         renewal,
         refused,
         server_name,
+        ticket_id,
+        mut new_tickets,
     } = news.side
     else {
         return;
@@ -1098,42 +1152,73 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
         let ctx = news.ctx.get();
         (ctx.caches.stats(), ctx.caches.get_timeout())
     };
-    SessionStats::count(&stats.accept_good);
-    if news.resumed {
-        SessionStats::count(&stats.hits);
+    // A news that is only a post-handshake authentication is not another connection.
+    if news.completed {
+        SessionStats::count(&stats.accept_good);
+        if news.resumed {
+            SessionStats::count(&stats.hits);
+        }
     }
 
-    let session = cached.unwrap_or_else(|| {
-        // A ticket, or a cache that is switched off: the session is only this connection's.
-        let context = ssl.get().session_state.sid_ctx.clone();
-        let mut session = SslSession::empty(context, timeout_or_default(timeout));
-        // The name the connection sent is in the session from the start, so the copies that are
-        // made of it, and that early data is checked against, have it too.
-        session.extra.hostname = ssl
-            .get()
-            .sni_server_name
-            .as_ref()
-            .and_then(|name| CString::new(name.to_str().as_bytes()).ok());
-        if let Some((created, time_out)) = renewal.filter(|_| news.facts.version == TLS1_2) {
-            session.creation_time = created;
-            session.time_out = time_out;
-        }
-        // A session that the application refused to resume is not resumable.
-        session.extra.not_resumable = refused;
-        // As OpenSSL, which gives TLS 1.3 sessions an id but not TLS 1.2 ones with a ticket.
-        if news.facts.version == TLS1_3 {
-            let mut id = vec![0; 32];
-            if libcrypto::random(&mut id) {
-                session.id = id;
+    // After an authentication, the session has the ID of the last ticket, which rustls has not
+    // changed in the copy it made. OpenSSL makes a copy for each ticket after the first.
+    let renewed_id = match news.completed {
+        true => None,
+        false => ticket_id.clone().filter(|_| news.facts.version == TLS1_3),
+    };
+    let session = match (cached, renewed_id) {
+        (Some(cached), Some(id)) => match session::duplicate(&cached) {
+            Some(copy) => {
+                copy.get_mut().id = id;
+                copy
             }
-        }
-        session::shared(session)
-    });
+            None => cached,
+        },
+        (cached, _) => cached.unwrap_or_else(|| {
+            // A ticket, or a cache that is switched off: the session is only this connection's.
+            let context = ssl.get().session_state.sid_ctx.clone();
+            let mut session = SslSession::empty(context, timeout_or_default(timeout));
+            // The name the connection sent is in the session from the start, so the copies that are
+            // made of it, and that early data is checked against, have it too.
+            session.extra.hostname = ssl
+                .get()
+                .sni_server_name
+                .as_ref()
+                .and_then(|name| CString::new(name.to_str().as_bytes()).ok());
+            if let Some((created, time_out)) = renewal.filter(|_| news.facts.version == TLS1_2) {
+                session.creation_time = created;
+                session.time_out = time_out;
+            }
+            // A session that the application refused to resume is not resumable.
+            session.extra.not_resumable = refused;
+            // As OpenSSL, which gives TLS 1.3 sessions an id but not TLS 1.2 ones with a ticket. The id
+            // is the one that the last ticket holds, so that a resumed session has the same one.
+            if news.facts.version == TLS1_3 {
+                let mut id = vec![0; 32];
+                if let Some(sent) = ticket_id {
+                    session.id = sent;
+                } else if libcrypto::random(&mut id) {
+                    session.id = id;
+                }
+            }
+            session::shared(session)
+        }),
+    };
     {
         let mut inner = session.get_mut();
+        // With a ticket, the server stores nothing. The session still has the master key, as in OpenSSL.
+        if let Some(sent) = new_tickets
+            .last_mut()
+            .filter(|_| news.facts.version == TLS1_2 && inner.value.is_empty())
+        {
+            std::mem::swap(&mut inner.value, &mut sent.value);
+        }
         // A resumed session keeps what it was made with.
         if inner.extra.version == 0 {
             news.facts.describe(&mut inner, true);
+        } else if !news.completed {
+            // After a post-handshake authentication, the tickets hold the client's new certificate.
+            inner.set_peer(&news.facts.certificates, true);
         }
         // OpenSSL's client keeps the name it sent on a full handshake (`extensions_clnt.c`
         // 1419-1423). rustls does not say whether the server acknowledged it, so the name sent is
@@ -1142,7 +1227,47 @@ fn server_news(ssl: &NotThreadSafe<Ssl>, news: News) {
             inner.extra.hostname = server_name;
         }
     }
+    let template = session.clone();
     set_current(ssl, session);
+    new_ticket_sessions(&news.ctx, &template, new_tickets, news.facts.version);
+}
+
+/// As `ssl_update_cache` for each TLS 1.3 ticket that the connection sent: the application's new
+/// session callback gets a copy of the connection's session, with the ticket's ID and data. This
+/// calls the application, so nothing may be borrowed.
+fn new_ticket_sessions(
+    ctx: &ContextRef,
+    template: &Session,
+    tickets: Vec<NewTicket>,
+    version: c_int,
+) {
+    if version != TLS1_3 || tickets.is_empty() {
+        return;
+    }
+    let (mode, new_callback) = {
+        let ctx = ctx.get();
+        (ctx.caches.mode(), ctx.caches.new_callback())
+    };
+    if mode & cache::CACHE_MODE_SERVER == 0 || new_callback.is_none() {
+        return;
+    }
+    for mut ticket in tickets {
+        let Some(copy) = session::duplicate(template) else {
+            continue;
+        };
+        {
+            let mut inner = copy.get_mut();
+            inner.id = std::mem::take(&mut ticket.id);
+            // The old value is a secret too, and is wiped with `ticket`.
+            std::mem::swap(&mut inner.value, &mut ticket.value);
+            inner.extra.ticket = std::mem::take(&mut ticket.ticket);
+            inner.extra.ticket_appdata = Some(std::mem::take(&mut ticket.appdata));
+        }
+        let resumable = !copy.get().extra.not_resumable;
+        if resumable && session::ensure_ex_data(&copy) {
+            callbacks::invoke_session_new_callback(new_callback, copy);
+        }
+    }
 }
 
 /// `SSL_get_session`.
@@ -1223,17 +1348,6 @@ mod tests {
         session.id = vec![1; 32];
         assert!(session.is_resumable());
         assert!(offerable(&session, &[], &names("a"), &[TLS1_2, TLS1_3]).is_none());
-    }
-
-    #[test]
-    fn a_spent_ticket_is_not_resumable() {
-        let mut session = SslSession::empty(vec![], 300);
-        session.id = vec![1; 32];
-        session.extra.version = TLS1_3;
-        session.extra.names = names("a");
-        session.extra.client = Some(ClientValue::Tls13(Arc::default()));
-        assert!(!session.is_resumable());
-        assert!(offerable(&session, &[], &names("a"), &[TLS1_3]).is_none());
     }
 
     #[test]

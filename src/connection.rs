@@ -13,6 +13,7 @@ use core::{mem, ptr};
 use std::ffi::CString;
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::constants::{
     SSL_ERROR_NONE, SSL_ERROR_SSL, SSL_ERROR_SYSCALL, SSL_ERROR_WANT_ACCEPT,
@@ -22,11 +23,12 @@ use crate::constants::{
 };
 use crate::libcrypto::bio;
 use crate::libcrypto::types::BIO;
-use crate::libcrypto::{err, x509::OwnedX509};
+use crate::libcrypto::{err, x509::OwnedX509, x509::OwnedX509Stack};
 use rustls::quic::Space;
-use rustls::server::AcceptedAlert;
+use rustls::server::{AcceptedAlert, ClientAuthRequest};
 use rustls::{
-    AlertDescription, Connection, HandshakeKind, MessageEvent, ProtocolVersion, ServerConfig,
+    AlertDescription, CertificateError, Connection, HandshakeKind, MessageEvent, ProtocolVersion,
+    ServerConfig,
 };
 
 use crate::cache::SingleServerCache;
@@ -36,12 +38,12 @@ use crate::ctrl_support;
 use crate::early_data::{self, EarlyStep, ReadState, WriteState};
 use crate::error::{self, Error};
 use crate::key_log;
-use crate::libcrypto::bio::{Bio, Retry};
+use crate::libcrypto::bio::{Bio, Phase, Retry};
 use crate::msg_callback::{PaddingHook, OPENSSL_BEFORE_3_5};
-use crate::not_thread_safe::NotThreadSafe;
+use crate::not_thread_safe::{this_thread, Hold, NotThreadSafe};
 use crate::quic::{self, Event, Quic, Transport};
 use crate::{
-    encode_alpn, ConnMode, ConnState, HandshakeState, ShutdownFlags, Ssl, SSL_IN_USE,
+    encode_alpn, ConnMode, ConnState, HandshakeState, PostAuth, ShutdownFlags, Ssl, SSL_IN_USE,
     SSL_OP_ENABLE_MIDDLEBOX_COMPAT,
 };
 
@@ -158,6 +160,8 @@ pub struct Status {
     unsent: usize,
     /// The peer closed the connection, and OpenSSL would still have the record that said so.
     close_record_kept: bool,
+    /// Another thread waits until the socket takes the next bytes. Until then, nothing else may be sent.
+    sending: bool,
     /// We could not send all of our `close_notify`.
     close_unsent: bool,
     /// We did not send it at all, because a write was not finished.
@@ -170,8 +174,14 @@ pub struct Status {
     pub client_cert_failed: bool,
     /// The callbacks for the client hello are running.
     in_hello_callbacks: bool,
+    /// Where a failed answer to a request after the handshake stopped, for `SSL_get_state`.
+    failed_in: Option<HandshakeState>,
+    /// The client offered post-handshake authentication. Set when the handshake ends.
+    pha_offered: bool,
+    /// The info callback was told that the handshake started.
+    start_told: bool,
     /// How many of the callbacks for the client hello are done.
-    callbacks_done: u8,
+    pub callbacks_done: u8,
 }
 
 /// Why an operation did not finish.
@@ -180,6 +190,8 @@ enum Stop {
     Wait(Want),
     /// The `BIO` failed. The cause is in `errno`, or on the error queue.
     Transport(Want),
+    /// The same, for a `BIO` that gave no bytes without saying that this is the end.
+    NothingRead,
     /// There is no more to read, although the peer did not say that it would close.
     Eof,
     /// The peer sent this fatal alert.
@@ -225,6 +237,7 @@ impl Stop {
                 error: Error::ssl(error::EXCESSIVE_MESSAGE_SIZE),
                 reading: true,
             },
+            ErrorKind::UnexpectedEof => Self::NothingRead,
             _ => Self::Transport(Want::Reading),
         }
     }
@@ -237,8 +250,71 @@ impl Stop {
     }
 }
 
+/// A writer that keeps a copy of the first bytes that wait to be sent, and takes none.
+struct FirstPart(Vec<u8>);
+
+impl Write for FirstPart {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(data);
+        Ok(0)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A writer that takes this many bytes, which were sent already.
+struct Skip(usize);
+
+impl Write for Skip {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Ok(data.len().min(self.0))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `SSL3_RT_HEADER`, the content type that the message callback uses for a record header.
 const SSL3_RT_HEADER: u16 = 256;
+
+/// What a caller takes the connection for, see [`Io::begin_held`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Anything that may read. Only one thread can do this.
+    Read,
+    /// To send. This goes on while another thread reads from its `BIO`.
+    Send,
+    /// To send data. This also waits for the data of another thread.
+    Write,
+    /// The thread that reads from its `BIO` comes back with the bytes.
+    Return,
+}
+
+impl Purpose {
+    /// Whether this goes on while a thread, which is `mine` or another one, reads from its `BIO`.
+    fn goes_with_reader(self, mine: bool) -> bool {
+        match self {
+            Self::Read => false,
+            Self::Send | Self::Write => !mine,
+            Self::Return => mine,
+        }
+    }
+}
+
+/// This thread reads from its `BIO` without the connection, see [`Io::fetch`]. Dropping this ends that.
+struct ReaderMark<'a>(&'a NotThreadSafe<Ssl>);
+
+impl Drop for ReaderMark<'_> {
+    fn drop(&mut self) {
+        self.0.get_mut().reader = 0;
+    }
+}
+
+/// Keeps other threads out of an `SSL`.
+type Held<'a> = Hold<'a, Ssl>;
 
 /// The connection and `BIO` of an `SSL`, taken out to be used.
 ///
@@ -247,22 +323,64 @@ struct Io<'a> {
     ssl: &'a NotThreadSafe<Ssl>,
     conn: ConnState,
     bio: Option<Bio>,
-    _callbacks: SslCallbackContext,
+    callbacks: SslCallbackContext,
     /// The message callback's events for alerts that were sent without a rustls connection.
     early_events: Vec<MessageEvent>,
     /// The connection keeps no events for the message callback, so there are none to take.
     quiet: bool,
+    /// Another thread waits in [`Self::wait_to_write`], and sends what there is to send.
+    other_sends: bool,
+    /// Set to forget what the connection waited for, when it is put back.
+    wants_nothing: bool,
+    /// A write or `close_notify` waits. Only `SSL_write` or `SSL_shutdown` continues it, as in OpenSSL.
+    write_waits: bool,
+    /// The `KeyUpdate` that the application asked for. It cannot ask while the connection is taken out.
+    key_update: c_int,
+    /// The `written` and `unsent` of [`Status`], if they change. They are stored when the connection is put
+    /// back.
+    progress: Option<(usize, usize)>,
+    /// More than one thread has used this connection.
+    shared: bool,
+    /// The `SSL` has an error for after the data.
+    deferred: bool,
+    /// A request for the client's certificate waits to be queued.
+    request_prepared: bool,
+    /// Set by [`Self::fetch`], so that the connection is given back as the reader of the `BIO`.
+    reader_out: bool,
 }
 
 impl<'a> Io<'a> {
     /// This fails if they are already taken out, which means that the application is calling from
     /// one of its callbacks.
     fn begin(ssl: &'a NotThreadSafe<Ssl>) -> Result<Self, Stop> {
+        Self::begin_held(ssl, &mut None, Purpose::Read)
+    }
+
+    /// The same, for a caller that holds the `SSL`. If this must wait, it ends the hold. This runs for each read
+    /// and write, so what is rare is in [`Self::wait_for_turn`].
+    #[inline(always)]
+    fn begin_held(
+        ssl: &'a NotThreadSafe<Ssl>,
+        hold: &mut Option<Held<'_>>,
+        purpose: Purpose,
+    ) -> Result<Self, Stop> {
+        let me = this_thread();
         let mut inner = ssl.get_mut();
-        if let ConnState::Busy = inner.conn {
-            return Err(Stop::Refused(Error::bad_data(SSL_IN_USE)));
+        let mut waits = 0u32;
+        while matches!(inner.conn, ConnState::Busy)
+            || (inner.reader != 0 && !purpose.goes_with_reader(inner.reader == me))
+            || (inner.status.sending && purpose == Purpose::Write)
+        {
+            drop(inner);
+            Self::wait_for_turn(ssl, hold, purpose, &mut waits)?;
+            inner = ssl.get_mut();
         }
 
+        if inner.busy_thread != me {
+            // Once set, it stays set.
+            inner.shared |= inner.busy_thread != 0;
+            inner.busy_thread = me;
+        }
         inner.busy_bio = (inner.get_rbio(), inner.get_wbio());
         let tracing = inner.msg_callback.is_some();
         let padding = inner
@@ -277,14 +395,102 @@ impl<'a> Io<'a> {
             ssl,
             conn: mem::replace(&mut inner.conn, ConnState::Busy),
             bio: inner.bio.take(),
-            _callbacks: SslCallbackContext::new(inner.pointer),
+            callbacks: SslCallbackContext::new(inner.pointer),
             early_events: Vec::new(),
             quiet: settled,
+            other_sends: inner.status.sending,
+            wants_nothing: false,
+            write_waits: inner.status.unsent > 0 || inner.status.close_unsent,
+            key_update: inner.key_update,
+            progress: None,
+            shared: inner.shared,
+            deferred: inner.deferred_error.is_some(),
+            request_prepared: inner.post_auth == PostAuth::Prepared,
+            reader_out: false,
         };
         if !settled {
             io.install_callbacks(tracing, padding);
         }
         Ok(io)
+    }
+
+    /// Queue the request that `SSL_verify_client_post_handshake` prepared, if there is one. Then the operation
+    /// sends it, as in OpenSSL.
+    #[inline]
+    fn queue_prepared_request(&mut self, hold: &mut Option<Held<'_>>) -> Result<(), Stop> {
+        if !self.request_prepared {
+            return Ok(());
+        }
+        self.request_prepared = false;
+        *hold = None;
+        self.queue_client_auth()
+    }
+
+    /// Queue the request that `SSL_verify_client_post_handshake` prepared. This encrypts it, so the padding
+    /// callback may run, and nothing may be borrowed.
+    #[cold]
+    fn queue_client_auth(&mut self) -> Result<(), Stop> {
+        let ssl = self.ssl;
+        let (conn, _) = self.both()?;
+        let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
+        let request = ssl.get_mut().client_auth_request(resumed);
+        let queued = match conn {
+            Connection::Server(server) => server.request_client_auth(request).is_ok(),
+            Connection::Client(_) => false,
+        };
+        let mut inner = ssl.get_mut();
+        if !queued {
+            inner.post_auth = PostAuth::Idle;
+            return Err(Stop::Refused(Error::ssl(error::INVALID_CONFIG)));
+        }
+        inner.post_auth = PostAuth::Sent;
+        inner.certreqs_sent = inner.certreqs_sent.saturating_add(1);
+        Ok(())
+    }
+
+    /// Lets another thread finish what it does with the connection. Or refuses, if this thread itself has the
+    /// connection: then the application calls from one of its callbacks.
+    #[cold]
+    fn wait_for_turn(
+        ssl: &NotThreadSafe<Ssl>,
+        hold: &mut Option<Held<'_>>,
+        purpose: Purpose,
+        waits: &mut u32,
+    ) -> Result<(), Stop> {
+        let me = this_thread();
+        {
+            let mut inner = ssl.get_mut();
+            let busy = matches!(inner.conn, ConnState::Busy) && inner.busy_thread == me;
+            if busy || (inner.reader == me && purpose != Purpose::Return) {
+                return Err(Stop::Refused(Error::bad_data(SSL_IN_USE)));
+            }
+            // The next read of the other thread knows that this one waits.
+            inner.shared = true;
+        }
+        // Another thread uses the connection, and gives it back soon. Or it reads from its `BIO`, and that can
+        // take as long as the peer takes to answer.
+        *hold = None;
+        *waits = waits.saturating_add(1);
+        match *waits {
+            0..=100 => std::thread::yield_now(),
+            _ => std::thread::sleep(Duration::from_micros(50)),
+        }
+        Ok(())
+    }
+
+    /// Like `begin`, for a call that only sends. Unlike `begin`, it goes on while another thread reads from its
+    /// `BIO`, see `fetch`. A call that reads must use `begin`.
+    fn begin_send(ssl: &'a NotThreadSafe<Ssl>) -> Result<Self, Stop> {
+        Self::begin_held(ssl, &mut None, Purpose::Send)
+    }
+
+    /// Like `begin`, to send data. It also waits for the end of a write in another thread.
+    #[inline]
+    fn begin_to_send(
+        ssl: &'a NotThreadSafe<Ssl>,
+        hold: &mut Option<Held<'_>>,
+    ) -> Result<Self, Stop> {
+        Self::begin_held(ssl, hold, Purpose::Write)
     }
 
     /// Set what rustls calls while it runs: the message callback, which keeps its events, and the
@@ -315,6 +521,14 @@ impl<'a> Io<'a> {
             ConnState::Accepted(accepted) => accepted.take_message_events(),
             _ => Vec::new(),
         };
+        // Record header events come only from a record layer that takes the callback. Without one, they
+        // are not given, as OpenSSL 3.2 and later do not give them. Nothing is checked if there are none.
+        if !events.is_empty()
+            && !self.ssl.get().header_traced
+            && crate::libcrypto::version() >= 0x3020_0000
+        {
+            events.retain(|event| !matches!(event.content_type, 256 | 257));
+        }
         events.append(&mut self.early_events);
         events
     }
@@ -323,8 +537,9 @@ impl<'a> Io<'a> {
     ///
     /// rustls keeps the message until `send` takes it, so a `BIO` that blocks neither loses it nor
     /// sends it twice.
+    #[inline]
     fn queue_key_update(&mut self) -> Result<bool, Stop> {
-        let update_type = self.ssl.get().key_update;
+        let update_type = self.key_update;
         if update_type == SSL_KEY_UPDATE_NONE {
             return Ok(false);
         }
@@ -334,7 +549,13 @@ impl<'a> Io<'a> {
             _ => conn.refresh_traffic_keys_not_requested(),
         };
         queued.map_err(Stop::from_rustls)?;
+        // A new key: the record layer is made again, with the callback that is set now.
+        {
+            let mut ssl = self.ssl.get_mut();
+            ssl.header_traced = ssl.msg_callback.is_some();
+        }
         self.ssl.get_mut().key_update = SSL_KEY_UPDATE_NONE;
+        self.key_update = SSL_KEY_UPDATE_NONE;
         Ok(true)
     }
 
@@ -368,21 +589,18 @@ impl<'a> Io<'a> {
             ssl.peer_key_update = answer;
             ssl.suite_snapshot = suite;
         }
-        let callback = {
-            let ssl = self.ssl.get();
-            let own = ssl.info_callback.clone();
-            if own.cb.is_some() {
-                own
-            } else {
-                let from_ctx = ssl.ctx.get().info_callback.clone();
-                from_ctx
-            }
-        };
+        let callback = self.ssl.get().info_callback();
         callback.invoke(info);
     }
 
     /// Give everything that rustls wants to send to the `BIO`.
+    ///
+    /// While another thread waits in [`Self::wait_to_write`], this does nothing: that thread is sending the first
+    /// bytes of the queue, and then sends the rest.
     fn send(&mut self) -> Result<(), Stop> {
+        if self.other_sends {
+            return Ok(());
+        }
         let (conn, bio) = self.both()?;
         while conn.wants_write() {
             match conn.write_tls(bio) {
@@ -394,6 +612,80 @@ impl<'a> Io<'a> {
         Ok(())
     }
 
+    /// Send what rustls answers to a message that came after the handshake. OpenSSL flushes the `BIO` after
+    /// such a message.
+    #[inline]
+    fn send_answer(&mut self) -> Result<(), Stop> {
+        if self.other_sends || !self.both()?.0.wants_write() {
+            return Ok(());
+        }
+        self.send_and_flush()
+    }
+
+    /// Waits for what stopped an operation, if that is a blocking socket.
+    fn wait_for(self, stop: Stop) -> Result<Self, Stop> {
+        let Some((read, write)) = self.bio.as_ref().and_then(Bio::socket_to_wait_for) else {
+            return Err(stop);
+        };
+        match stop {
+            Stop::Wait(Want::Writing) => self.wait_to_write(write),
+            Stop::Wait(_) => self.wait_to_read(read),
+            stop => Err(stop),
+        }
+    }
+
+    /// Like `send`, for application data. When a blocking socket takes no more, this gives the socket, for
+    /// [`Self::wait_to_write`]. Then send again.
+    #[inline]
+    fn send_data(&mut self) -> Result<Option<c_int>, Stop> {
+        let Err(stop) = self.send() else {
+            return Ok(None);
+        };
+        match self.bio.as_ref().and_then(Bio::socket_to_wait_for) {
+            Some((_, fd)) if matches!(stop, Stop::Wait(_)) => Ok(Some(fd)),
+            _ => Err(stop),
+        }
+    }
+
+    /// Waits until a blocking socket takes the next bytes, without holding the connection, so that another
+    /// thread can read.
+    fn wait_to_write(mut self, fd: c_int) -> Result<Self, Stop> {
+        let mut next = FirstPart(Vec::new());
+        let (conn, _) = self.both()?;
+        let _ = conn.write_tls(&mut next);
+
+        let ssl = self.ssl;
+        ssl.get_mut().status.sending = true;
+        let mut sent = Ok(0);
+        let begun = self.begin_again(Purpose::Send, || sent = bio::wait_to_write(fd, &next.0));
+        ssl.get_mut().status.sending = false;
+        let mut io = begun?;
+        io.other_sends = false;
+
+        let (conn, bio) = io.both()?;
+        match sent {
+            Ok(len) => {
+                // These bytes are sent, so they leave the queue.
+                let _ = conn.write_tls(&mut Skip(len));
+                bio.wrote_directly(len);
+                Ok(io)
+            }
+            Err(errno) => Err(Stop::from_write(bio.write_wait_failed(errno))),
+        }
+    }
+
+    /// Waits for the peer without holding the connection, so that another thread can write. `fd` is a
+    /// blocking socket.
+    fn wait_to_read(self, fd: c_int) -> Result<Self, Stop> {
+        let mut waited = Ok(());
+        let mut io = self.begin_again(Purpose::Read, || waited = bio::wait_to_read(fd))?;
+        let (_, bio) = io.both()?;
+        match waited {
+            Ok(()) => Ok(io),
+            Err(errno) => Err(Stop::from_read(bio.read_wait_failed(errno))),
+        }
+    }
+
     /// The same, and flush the `BIO`, which OpenSSL does after a handshake message or an alert.
     fn send_and_flush(&mut self) -> Result<(), Stop> {
         self.send()?;
@@ -401,7 +693,49 @@ impl<'a> Io<'a> {
         bio.flush_written().map_err(Stop::from_write)
     }
 
+    /// Reads from the application's `BIO` while the connection is given back, when the read may wait for the
+    /// peer. So another thread can write meanwhile. The bytes wait in the `BIO`, and `receive` takes them as
+    /// if the `BIO` had returned them. Only an established connection takes this path.
+    #[inline(never)]
+    fn fetch(self) -> Result<Self, Stop> {
+        // The events of what was sent go before the callback, as in OpenSSL.
+        let mut io = self.restart()?;
+        if io.established().is_none() {
+            return Ok(io);
+        }
+        let Some(reader) = io.bio.as_ref().map(Bio::detach_read) else {
+            return Ok(io);
+        };
+        let ssl = io.ssl;
+        // Dropping `io` gives the connection back, and marks this thread as the reader.
+        io.reader_out = true;
+        // The mark ends with this function, in a panic too. Otherwise every other reader would wait forever.
+        let _mark = ReaderMark(ssl);
+        drop(io);
+
+        // No borrow and no hold while the callback runs. Other threads may use the connection now.
+        let (fetched, errno) = reader.read();
+
+        // The mark stays until the bytes are stored. Another reader waits meanwhile, so the bytes keep their
+        // order.
+        Self::begin_held(ssl, &mut None, Purpose::Return).and_then(|mut io| {
+            let bio = io.bio.as_mut().ok_or_else(no_bio)?;
+            bio.set_read_errno(errno);
+            let fetched = fetched.map_err(|err| {
+                bio.saw_failure(&err);
+                Stop::from_read(err)
+            })?;
+            let ended = fetched.is_empty();
+            bio.keep_fetched(fetched);
+            match ended {
+                true => Err(Stop::Eof),
+                false => Ok(io),
+            }
+        })
+    }
+
     /// Read a part of a record, and process it if that completes the record.
+    #[inline]
     fn receive(&mut self) -> Result<(), Stop> {
         let (conn, bio) = self.both()?;
         match conn.read_tls(bio) {
@@ -410,9 +744,23 @@ impl<'a> Io<'a> {
             Err(err) => return Err(Stop::from_read(err)),
         }
 
-        if let Some(reason) = bio.not_tls() {
+        let phase = || match (conn.is_handshaking(), conn.protocol_version()) {
+            (true, None) => Phase::Hello,
+            (true, Some(_)) => Phase::Handshake,
+            (false, Some(ProtocolVersion::TLSv1_3)) => Phase::Tls13,
+            (false, _) => Phase::Tls12,
+        };
+        if let Some(refusal) = bio.refused_header(phase) {
+            // OpenSSL sends the alert, encrypted once the keys are in place, and then fails.
+            if let Some(alert) = refusal.alert.map(AlertDescription::from) {
+                conn.queue_fatal_alert(alert);
+                // The refusal is the error to report, not a failure to send the alert.
+                if self.send_and_flush().is_ok() {
+                    self.tell_application(Info::AlertSent(alert));
+                }
+            }
             return Err(Stop::Broken {
-                error: Error::ssl(reason),
+                error: Error::ssl(refusal.reason),
                 reading: true,
             });
         }
@@ -445,12 +793,38 @@ impl<'a> Io<'a> {
                 Err(Stop::Alert(alert))
             }
             Err(err) => {
+                // Data that came before the bad record is read first, as OpenSSL does.
+                let buffered = self.has_plaintext();
+                // A failed answer to a request after the handshake stops in its certificate, or in
+                // the certificate verify message, if its signature is bad.
+                if self.ssl.get().post_auth == PostAuth::Sent {
+                    let compressed = self
+                        .established()
+                        .is_some_and(|conn| conn.client_auth_compressed());
+                    let failed = match err {
+                        rustls::Error::InvalidCertificate(CertificateError::BadSignature) => {
+                            HandshakeState::FailedCertVerify
+                        }
+                        _ if compressed => HandshakeState::FailedCompressedCert,
+                        _ => HandshakeState::FailedCert,
+                    };
+                    self.ssl.get_mut().status.failed_in = Some(failed);
+                }
                 // rustls has an alert for the peer. The first error is the one to report. It is
                 // reported to the application once it is written, as OpenSSL does.
                 let flushed = self.send_and_flush();
                 let alert = self.established().and_then(|conn| conn.take_fatal_alert());
                 if let (Ok(()), Some(alert)) = (flushed, alert) {
                     self.tell_application(Info::AlertSent(alert));
+                }
+                if buffered {
+                    self.deferred = true;
+                    // The first error is the one to report, so a stored one is kept.
+                    let mut ssl = self.ssl.get_mut();
+                    if ssl.deferred_error.is_none() {
+                        ssl.deferred_error = Some(err);
+                    }
+                    return Ok(());
                 }
                 Err(Stop::from_rustls(err))
             }
@@ -540,6 +914,10 @@ impl<'a> Io<'a> {
     /// no data for it, such as a session ticket. It may not want to block for the next one.
     fn receive_data(&mut self) -> Result<(), Stop> {
         self.receive()?;
+        // Inside a record, nothing new was processed.
+        if self.inside_record() || self.has_plaintext() {
+            return Ok(());
+        }
 
         let (auto_retry, closed) = {
             let ssl = self.ssl.get();
@@ -548,16 +926,35 @@ impl<'a> Io<'a> {
                 ssl.shutdown_flags.is_received(),
             )
         };
-        if auto_retry || closed || self.has_plaintext() {
+        if auto_retry || closed {
             return Ok(());
         }
+        // OpenSSL answers a request, or reads the whole answer, in one step. So this comes before the
+        // application is told to read again.
+        if self
+            .established()
+            .is_some_and(|conn| conn.client_auth_answering())
+        {
+            return Ok(());
+        }
+        if !self.write_waits {
+            if let Err(Stop::Wait(want)) = self.send_answer() {
+                return Err(Stop::Wait(want));
+            }
+        }
         match &mut self.bio {
-            Some(bio) if bio.between_records() => {
+            Some(bio) if bio.between_records() && !bio.has_pending() => {
                 bio.pretend_read_blocked();
                 Err(Stop::Wait(Want::Reading))
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether a part of a record was read, and the rest was not.
+    #[inline]
+    fn inside_record(&self) -> bool {
+        self.bio.as_ref().is_some_and(|bio| !bio.between_records())
     }
 
     /// Whether there is application data that was received but not read.
@@ -639,17 +1036,36 @@ impl<'a> Io<'a> {
         }
         let ssl = self.ssl;
         ssl.get_mut().msg_events.extend(events);
+        self.begin_again(Purpose::Read, || crate::msg_callback::drain(ssl))
+    }
+}
+
+impl<'a> Io<'a> {
+    /// Gives the connection back while `run` runs, and takes it again.
+    fn begin_again(self, purpose: Purpose, run: impl FnOnce()) -> Result<Self, Stop> {
+        let ssl = self.ssl;
+        let shared = self.bio.as_ref().is_some_and(Bio::has_sockets);
         drop(self);
-        crate::msg_callback::drain(ssl);
-        Io::begin(ssl)
+        run();
+        let mut io = Self::begin_held(ssl, &mut None, purpose)?;
+        if let (true, Some(bio)) = (shared, &mut io.bio) {
+            bio.find_sockets();
+        }
+        Ok(io)
     }
 }
 
 impl Io<'_> {
     /// Put the connection and the `BIO` back into the `SSL`.
     fn put_back(&mut self) {
+        if let Some(bio) = &mut self.bio {
+            bio.forget_sockets();
+        }
         let ssl = self.ssl;
         let mut inner = ssl.get_mut();
+        if self.reader_out {
+            inner.reader = this_thread();
+        }
         #[cfg(ossl_abi = "4")]
         if inner.ech.attempt.is_some() {
             if let Some(conn) = self.established() {
@@ -659,10 +1075,28 @@ impl Io<'_> {
         inner.conn = mem::replace(&mut self.conn, ConnState::Nothing);
         // Only a `KeyUpdate` can change after the handshake. This runs for each read and write.
         if inner.snapshot_is_final {
-            if let ConnState::Client(Transport::Tls(tls))
-            | ConnState::Server(Transport::Tls(tls), _) = &inner.conn
-            {
-                inner.peer_key_update = tls.key_update_answer_pending();
+            let (answer, count) = match &inner.conn {
+                ConnState::Client(Transport::Tls(tls))
+                | ConnState::Server(Transport::Tls(tls), _) => {
+                    (tls.key_update_answer_pending(), tls.post_handshake_auths())
+                }
+                _ => (inner.peer_key_update, inner.post_auth_count),
+            };
+            inner.peer_key_update = answer;
+            // A post-handshake authentication has finished. Its randoms and Finished messages are new.
+            if count != inner.post_auth_count {
+                let empty = match &inner.conn {
+                    ConnState::Client(Transport::Tls(tls))
+                    | ConnState::Server(Transport::Tls(tls), _) => {
+                        tls.peer_certificates().is_none()
+                    }
+                    _ => false,
+                };
+                inner.post_auth_done(count, empty);
+                if let Some((randoms, _, suite)) = snapshot_of(&inner.conn) {
+                    inner.randoms = randoms;
+                    inner.suite_snapshot = suite;
+                }
             }
         } else if let Some((randoms, answer, suite)) = snapshot_of(&inner.conn) {
             inner.randoms = randoms;
@@ -679,14 +1113,103 @@ impl Io<'_> {
             (Some(new), Some(old)) => new.continue_from(old),
             (bio, _) => *bio = self.bio.take(),
         }
+        if self.wants_nothing {
+            inner.status.want = Want::Nothing;
+        }
+        if let Some((written, unsent)) = self.progress {
+            inner.status.written = written;
+            inner.status.unsent = unsent;
+        }
+        if inner.has_no_session_news() {
+            self.callbacks.skip_sessions();
+        }
         // `self.bio` may be freed after this, and `inner` is not borrowed then
     }
 }
 
+/// Whether a client that answers a request after the handshake without a certificate keeps the certificate of
+/// its earlier answer. That is so from OpenSSL 4.1.
+fn keeps_peer_certificates() -> bool {
+    crate::libcrypto::version() >= crate::conf::OPENSSL_4_1
+}
+
+impl Ssl {
+    /// What the request of `SSL_verify_client_post_handshake` is made of.
+    fn client_auth_request(&mut self, resumed: bool) -> ClientAuthRequest {
+        // Making a provider also reads the client's hello, which is gone by now.
+        let groups = mem::take(&mut self.peer_groups);
+        let group_ids = mem::take(&mut self.peer_group_ids);
+        let ciphers = mem::take(&mut self.raw_client_ciphers);
+        let provider = self.server_crypto_provider();
+        self.peer_groups = groups;
+        self.peer_group_ids = group_ids;
+        self.raw_client_ciphers = ciphers;
+        ClientAuthRequest {
+            verifier: self.verifier(provider, true),
+            // OpenSSL sends tickets again after an authentication. A resumed connection sends one.
+            tickets: match resumed {
+                true => self.num_tickets.min(1),
+                false => self.num_tickets,
+            },
+            keep_peer_certificates: keeps_peer_certificates(),
+        }
+    }
+
+    /// A post-handshake authentication has finished, and rustls has `count` of them. The peer's
+    /// certificates are read again, and a server's sessions are made again.
+    fn post_auth_done(&mut self, count: u32, empty: bool) {
+        self.post_auth_count = count;
+        if self.post_auth == PostAuth::Sent {
+            self.post_auth = PostAuth::Idle;
+        }
+        self.peer_cert = None;
+        // A client that sent no certificate leaves an empty chain, not none, as OpenSSL does before 4.1.
+        self.peer_cert_chain =
+            (empty && self.is_server() && !keeps_peer_certificates()).then(OwnedX509Stack::empty);
+        if self.is_server() {
+            self.session_state.authenticated = true;
+        }
+    }
+
+    fn handshake_state(&self) -> HandshakeState {
+        if self.status.failed {
+            return self.status.failed_in.unwrap_or(HandshakeState::Error);
+        }
+
+        let awaiting = match self.mode {
+            ConnMode::Server => HandshakeState::ServerAwaitingClientHello,
+            ConnMode::Client => HandshakeState::ClientAwaitingServerHello,
+            ConnMode::Unknown => HandshakeState::Before,
+        };
+        match &self.conn {
+            _ if self.status.handshake_done && self.client_answering => {
+                HandshakeState::ClientReadingCertRequest
+            }
+            // A request that is prepared or sent is still a finished state, as OpenSSL reports it.
+            _ if self.status.handshake_done => HandshakeState::Finished,
+            ConnState::Busy | ConnState::Client(_) | ConnState::Server(..) => awaiting,
+            _ => HandshakeState::Before,
+        }
+    }
+
+    /// Whether a read or write can start at once: nothing is left to do, or to report, before it.
+    fn is_ready(&self) -> bool {
+        self.status.role_chosen
+            && self.quic.is_none()
+            && self.handshake_state() == HandshakeState::Finished
+    }
+}
+
 impl NotThreadSafe<Ssl> {
-    pub fn set_bio(&self, bio: Bio) {
-        // Freeing a `BIO` can call the application, so the borrow must be over by then.
-        let old = self.get_mut().bio.replace(bio);
+    pub fn set_bio(&self, mut bio: Bio) {
+        // Freeing a `BIO` can call the application, so the borrow must be over by then. The new `BIO`
+        // goes on in the record where the old one stopped.
+        let mut ssl = self.get_mut();
+        if let Some(earlier) = ssl.bio.as_mut() {
+            bio.take_stream_from(earlier);
+        }
+        let old = ssl.bio.replace(bio);
+        drop(ssl);
         drop(old);
     }
 
@@ -736,13 +1259,18 @@ impl NotThreadSafe<Ssl> {
                 return Err(Stop::Reported(0));
             }
             self.finish_handshake()?;
+            self.send_post_auth()?;
             self.send_key_update()
         })
     }
 
     /// `SSL_in_init`. OpenSSL is in its handshake from `SSL_key_update` until the update is sent.
     pub fn in_init(&self) -> bool {
-        self.handshake_state().in_init() || self.get().key_update != SSL_KEY_UPDATE_NONE
+        // A prepared request is in init until it is written, as in OpenSSL.
+        let ssl = self.get();
+        ssl.handshake_state().in_init()
+            || ssl.key_update != SSL_KEY_UPDATE_NONE
+            || ssl.post_auth == PostAuth::Prepared
     }
 
     /// `SSL_get_key_update_type`. A `KeyUpdate` that the application asked for is reported until it
@@ -801,11 +1329,88 @@ impl NotThreadSafe<Ssl> {
         if self.get().key_update == SSL_KEY_UPDATE_NONE {
             return Ok(());
         }
-        let mut io = Io::begin(self)?;
+        let mut io = Io::begin_send(self)?;
         if io.queue_key_update()? {
             io.send_and_flush()?;
         }
         Ok(())
+    }
+
+    /// `SSL_verify_client_post_handshake`. It only prepares the request: `SSL_do_handshake`, `SSL_read`
+    /// or `SSL_write` sends it, and `SSL_read` reads the answer.
+    pub fn verify_client_post_handshake(&self) -> c_int {
+        match self.check_post_auth() {
+            Ok(()) => {
+                self.get_mut().post_auth = PostAuth::Prepared;
+                1
+            }
+            Err(reason) => {
+                Error::ssl(reason).raise();
+                0
+            }
+        }
+    }
+
+    /// The checks of `SSL_verify_client_post_handshake`, in the order of OpenSSL's `ssl_lib.c`.
+    fn check_post_auth(&self) -> Result<(), c_int> {
+        let ssl = self.get();
+        if ssl.quic.is_some() {
+            return Err(error::WRONG_SSL_VERSION);
+        }
+        let tls13 = match ssl.conn().and_then(|conn| conn.protocol_version()) {
+            Some(version) => version == ProtocolVersion::TLSv1_3,
+            // A server that is in its handshake has a version, which OpenSSL already has.
+            // So has one that is busy, because a callback asks.
+            None => {
+                matches!(
+                    ssl.conn,
+                    ConnState::Accepting(_) | ConnState::Accepted(_) | ConnState::Busy
+                ) && ssl.current_version() == 0x0304
+            }
+        };
+        if !tls13 {
+            return Err(error::WRONG_SSL_VERSION);
+        }
+        if !ssl.is_server() {
+            return Err(error::NOT_SERVER);
+        }
+        if ssl.handshake_state().in_init() || ssl.post_auth == PostAuth::Prepared {
+            return Err(error::STILL_IN_INIT);
+        }
+        let offered = match &ssl.conn {
+            ConnState::Server(Transport::Tls(conn), _) => match &**conn {
+                Connection::Server(server) => server.offers_post_handshake_auth(),
+                Connection::Client(_) => false,
+            },
+            _ => ssl.status.pha_offered,
+        };
+        if !offered {
+            return Err(error::EXTENSION_NOT_RECEIVED);
+        }
+        match ssl.post_auth {
+            PostAuth::Idle => {}
+            PostAuth::Prepared => return Err(error::REQUEST_PENDING),
+            PostAuth::Sent => return Err(error::REQUEST_SENT),
+        }
+        // As `send_certificate_request`: the verify mode must ask for a certificate.
+        if !ssl.verify_mode.server_must_attempt_client_auth() {
+            return Err(error::INVALID_CONFIG);
+        }
+        // SSL_VERIFY_CLIENT_ONCE: a request was sent already, in the handshake or after it.
+        if ssl.verify_mode.client_once() && ssl.certreqs_sent > 0 {
+            return Err(error::INVALID_CONFIG);
+        }
+        Ok(())
+    }
+
+    /// Send the request that `SSL_verify_client_post_handshake` prepared, as `SSL_do_handshake` does.
+    fn send_post_auth(&self) -> Result<(), Stop> {
+        if self.get().post_auth != PostAuth::Prepared {
+            return Ok(());
+        }
+        let mut io = Io::begin_send(self)?;
+        io.queue_prepared_request(&mut None)?;
+        io.send_and_flush()
     }
 
     pub fn connect(&self) -> Result<(), c_int> {
@@ -829,18 +1434,20 @@ impl NotThreadSafe<Ssl> {
     }
 
     pub fn read(&self, buffer: &mut [u8]) -> Result<usize, c_int> {
-        self.operation(|| self.read_or_peek(buffer.is_empty(), |conn| conn.reader().read(buffer)))
+        self.operation_held(|hold| {
+            self.read_or_peek(hold, buffer.is_empty(), |conn| conn.reader().read(buffer))
+        })
     }
 
     /// Like `read`, but the data stays there to be read again.
     pub fn peek(&self, buffer: &mut [u8]) -> Result<usize, c_int> {
-        self.operation(|| {
+        self.operation_held(|hold| {
             if self.get().shutdown_flags.is_received() && !self.get().status.failed {
                 // unlike `SSL_read`, this does not change what `SSL_want` returns
                 self.check_role()?;
                 return Err(Stop::Reported(0));
             }
-            self.read_or_peek(buffer.is_empty(), |conn| {
+            self.read_or_peek(hold, buffer.is_empty(), |conn| {
                 let mut reader = conn.reader();
                 let available = reader.fill_buf()?;
                 let len = available.len().min(buffer.len());
@@ -852,21 +1459,44 @@ impl NotThreadSafe<Ssl> {
 
     fn read_or_peek(
         &self,
+        hold: Held<'_>,
         nothing_asked: bool,
         mut take: impl FnMut(&mut Connection) -> io::Result<usize>,
     ) -> Result<usize, Stop> {
-        self.check_role()?;
-        if self.get().shutdown_flags.is_received() && !(self.get().status.failed && ABI_4) {
-            return Err(Stop::Return(0));
-        }
-        self.finish_handshake()?;
-        if self.get().quic.is_some() {
-            return Err(self.read_quic());
+        // No application code runs while this is there, and nothing waits.
+        let mut hold = Some(hold);
+        let ready = {
+            let ssl = self.get();
+            ssl.is_ready() && !ssl.shutdown_flags.is_received()
+        };
+        if !ready {
+            hold = None;
+            self.check_role()?;
+            if self.get().shutdown_flags.is_received() && !(self.get().status.failed && ABI_4) {
+                return Err(Stop::Return(0));
+            }
+            self.finish_handshake()?;
+            if self.get().quic.is_some() {
+                return Err(self.read_quic());
+            }
         }
 
-        let mut io = Io::begin(self)?;
+        let mut io = Io::begin_held(self, &mut hold, Purpose::Read)?;
+        io.queue_prepared_request(&mut hold)?;
+        // Dropped before `io`, which may call the application.
+        let mut hold = hold;
+        if let Some(bio) = &mut io.bio {
+            bio.find_sockets();
+        }
+        if !io.quiet {
+            // A key update is encrypted here, and the padding callback runs for it.
+            drop(hold.take());
+        }
         if io.queue_key_update()? {
-            io.send()?;
+            drop(hold.take());
+            while let Some(fd) = io.send_data()? {
+                io = io.wait_to_write(fd)?;
+            }
         }
         loop {
             if io.has_plaintext() {
@@ -874,25 +1504,46 @@ impl NotThreadSafe<Ssl> {
                     return Err(Stop::Return(0));
                 }
                 if let Some(Ok(len @ 1..)) = io.established().map(&mut take) {
-                    self.get_mut().status.want = Want::Nothing;
+                    io.wants_nothing = true;
                     return Ok(len);
                 }
             }
-            if self.get().shutdown_flags.is_received() {
-                return Err(Stop::Return(0));
-            }
 
-            // There may be an answer to a key update. If it cannot be sent now, it can be later.
+            // There may be an answer to a key update or to a request for a certificate. As in OpenSSL, it is sent
+            // before anything more is read. If that fails, reading gives the reason.
             // A write or `close_notify` that waits is only continued by `SSL_write` or
             // `SSL_shutdown`, as in OpenSSL.
-            let write_waits = {
-                let ssl = self.get();
-                ssl.status.unsent > 0 || ssl.status.close_unsent
-            };
-            if !write_waits {
-                let _ = io.send();
+            // None of this changes inside a record, and each look at the `SSL` takes a lock.
+            if !io.inside_record() && self.get().shutdown_flags.is_received() {
+                return Err(Stop::Return(0));
             }
-            io.receive_data()?;
+            drop(hold.take());
+            if !io.write_waits {
+                if let Err(stop @ Stop::Wait(_)) = io.send_answer() {
+                    io = io.wait_for(stop)?;
+                    continue;
+                }
+            }
+            // A read from the application's `BIO` may wait for the peer, so the connection is given back for it.
+            // Only plain sockets wait in `wait_to_read`, and they never reach `fetch`.
+            if io.deferred {
+                // A bad record is reported once the data before it is read, and before more is read.
+                io.deferred = false;
+                let deferred = self.get_mut().deferred_error.take();
+                if let Some(err) = deferred {
+                    return Err(Stop::from_rustls(err));
+                }
+            }
+            if io
+                .bio
+                .as_ref()
+                .is_some_and(|bio| bio.should_detach(io.shared))
+            {
+                io = io.fetch()?;
+            }
+            if let Err(stop) = io.receive_data() {
+                io = io.wait_for(stop)?;
+            }
             if !io.quiet {
                 io = io.restart()?;
             }
@@ -1053,7 +1704,7 @@ impl NotThreadSafe<Ssl> {
         {
             if before == len {
                 // Only the flush is left, and OpenSSL does not look at the buffer then.
-                Io::begin(self)?.send_and_flush()?;
+                Io::begin_send(self)?.send_and_flush()?;
                 self.set_write(WriteState::Retry);
                 return Ok(());
             }
@@ -1182,56 +1833,72 @@ impl NotThreadSafe<Ssl> {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<usize, c_int> {
-        self.operation(|| {
-            self.check_role()?;
-            if self.get().shutdown_flags.is_sent() && !(self.get().status.failed && ABI_4) {
-                self.get_mut().status.want = Want::Nothing;
-                return Err(Stop::Refused(Error::ssl(error::PROTOCOL_IS_SHUTDOWN)));
-            }
-            // The application must repeat a write that was not finished. We have already encrypted
-            // some of the data, so it cannot take that back.
-            let promised = self.get().status.written + self.get().status.unsent;
-            if data.len() < promised && !(self.get().status.failed && ABI_4) {
-                return Err(Stop::broken(Error::ssl(error::BAD_LENGTH)));
-            }
-            if self.get().status.failed {
-                // nothing comes of this, but OpenSSL counts from here again
-                self.get_mut().status.written = 0;
-            }
-            self.finish_handshake()?;
-
-            let (partial, mut written, unsent) = {
+        self.operation_held(|hold| {
+            // No application code runs while this is there, and nothing waits.
+            let mut hold = Some(hold);
+            let (ready, partial, mut written, unsent) = {
                 let ssl = self.get();
+                let status = &ssl.status;
                 (
+                    ssl.is_ready() && !ssl.shutdown_flags.is_sent(),
                     ssl.modes & SSL_MODE_ENABLE_PARTIAL_WRITE != 0,
-                    ssl.status.written,
-                    ssl.status.unsent,
+                    status.written,
+                    status.unsent,
                 )
             };
+            // The application must repeat a write that was not finished. We have already encrypted
+            // some of the data, so it cannot take that back.
+            let too_short = data.len() < written + unsent;
+            if !ready || too_short {
+                hold = None;
+                self.check_role()?;
+                if self.get().shutdown_flags.is_sent() && !(self.get().status.failed && ABI_4) {
+                    self.get_mut().status.want = Want::Nothing;
+                    return Err(Stop::Refused(Error::ssl(error::PROTOCOL_IS_SHUTDOWN)));
+                }
+                if too_short && !(self.get().status.failed && ABI_4) {
+                    return Err(Stop::broken(Error::ssl(error::BAD_LENGTH)));
+                }
+                if self.get().status.failed {
+                    // nothing comes of this, but OpenSSL counts from here again
+                    self.get_mut().status.written = 0;
+                }
+                self.finish_handshake()?;
+            }
 
-            let mut io = Io::begin(self)?;
+            let mut io = Io::begin_to_send(self, &mut hold)?;
+            io.queue_prepared_request(&mut hold)?;
+            // Dropped before `io`, which may call the application.
+            let mut hold = hold;
+            if let Some(bio) = &mut io.bio {
+                bio.find_sockets();
+            }
+            if !io.quiet {
+                // A key update is encrypted here, and the padding callback runs for it.
+                drop(hold.take());
+            }
             io.queue_key_update()?;
-            io.send()?;
+            if io.both()?.0.wants_write() || !io.quiet {
+                drop(hold.take());
+                while let Some(fd) = io.send_data()? {
+                    io = io.wait_to_write(fd)?;
+                }
+            }
             written += unsent;
 
-            loop {
-                {
-                    let mut ssl = self.get_mut();
-                    ssl.status.written = written;
-                    ssl.status.unsent = 0;
-                }
-                if written == data.len() {
-                    break;
-                }
-
+            while written < data.len() {
+                io.progress = Some((written, 0));
                 let end = data.len().min(written + MAX_FRAGMENT);
                 let (conn, _) = io.both()?;
                 let accepted = conn
                     .writer()
                     .write(&data[written..end])
                     .map_err(|_| Stop::broken(Error::ssl(error::INTERNAL_ERROR)))?;
-                self.get_mut().status.unsent = accepted;
-                io.send()?;
+                io.progress = Some((written, accepted));
+                drop(hold.take());
+                while let Some(fd) = io.send_data()? {
+                    io = io.wait_to_write(fd)?;
+                }
                 written += accepted;
 
                 if partial {
@@ -1239,10 +1906,8 @@ impl NotThreadSafe<Ssl> {
                 }
             }
 
-            let mut ssl = self.get_mut();
-            ssl.status.written = 0;
-            ssl.status.unsent = 0;
-            ssl.status.want = Want::Nothing;
+            io.progress = Some((0, 0));
+            io.wants_nothing = true;
             Ok(written)
         })
     }
@@ -1289,7 +1954,7 @@ impl NotThreadSafe<Ssl> {
                 return self.shutdown_quic();
             }
 
-            let mut io = Io::begin(self)?;
+            let mut io = Io::begin_to_send(self, &mut None)?;
             let (sent, received) = {
                 let ssl = self.get();
                 (
@@ -1360,6 +2025,10 @@ impl NotThreadSafe<Ssl> {
     }
 
     pub fn pending_plaintext(&self) -> usize {
+        // Another thread reads from its `BIO` now. Waiting for it could be long, so this answers 0.
+        if self.get().reader != 0 {
+            return 0;
+        }
         let Ok(mut io) = Io::begin(self) else {
             return 0;
         };
@@ -1423,26 +2092,13 @@ impl NotThreadSafe<Ssl> {
     }
 
     pub fn handshake_state(&self) -> HandshakeState {
-        let ssl = self.get();
-        if ssl.status.failed {
-            return HandshakeState::Error;
-        }
-
-        let awaiting = match ssl.mode {
-            ConnMode::Server => HandshakeState::ServerAwaitingClientHello,
-            ConnMode::Client => HandshakeState::ClientAwaitingServerHello,
-            ConnMode::Unknown => HandshakeState::Before,
-        };
-        match &ssl.conn {
-            _ if ssl.status.handshake_done => HandshakeState::Finished,
-            ConnState::Busy | ConnState::Client(_) | ConnState::Server(..) => awaiting,
-            _ => HandshakeState::Before,
-        }
+        self.get().handshake_state()
     }
 
     /// `SSL_clear`: get ready for another connection with the same settings.
     pub fn clear(&self) -> Result<(), Error> {
-        if matches!(self.get().conn, ConnState::Busy) || self.in_quic_callback() {
+        let reading = self.get().reader != 0;
+        if matches!(self.get().conn, ConnState::Busy) || reading || self.in_quic_callback() {
             return Err(Error::bad_data(SSL_IN_USE));
         }
 
@@ -1469,6 +2125,9 @@ impl NotThreadSafe<Ssl> {
                 ..Status::default()
             };
             ssl.shutdown_flags.set(0);
+            ssl.post_auth = PostAuth::Idle;
+            ssl.post_auth_count = 0;
+            ssl.client_answering = false;
             ssl.key_update = SSL_KEY_UPDATE_NONE;
             ssl.early = early_data::State::default();
             ssl.randoms = Randoms::default();
@@ -1478,11 +2137,15 @@ impl NotThreadSafe<Ssl> {
             // As `ossl_ssl_connection_reset` does: a session that `ssl_clear_bad_session` frees takes its
             // peer's raw key with it. Any other session stays, and with it the key.
             if unclosed.is_some() {
-                ssl.verify_state = Default::default();
+                ssl.verify_state.forget_key();
             }
             ssl.session_state.reset(unclosed.is_some());
             #[cfg(ossl_abi = "4")]
             ssl.ech.clear_connection();
+            // Bytes that were read for the old connection are not for the new one.
+            if let Some(bio) = ssl.bio.as_mut() {
+                bio.restart_stream();
+            }
             (mem::replace(&mut ssl.conn, ConnState::Nothing), old_mcert)
         };
         drop(old);
@@ -1497,6 +2160,18 @@ impl NotThreadSafe<Ssl> {
 
     /// Run something that the application follows with `SSL_get_error`.
     fn operation<T>(&self, run: impl FnOnce() -> Result<T, Stop>) -> Result<T, c_int> {
+        self.operation_held(|hold| {
+            drop(hold);
+            run()
+        })
+    }
+
+    /// The same. `run` starts while the `SSL` is held, which makes its first borrows cheap.
+    fn operation_held<'a, T>(
+        &'a self,
+        run: impl FnOnce(Held<'a>) -> Result<T, Stop>,
+    ) -> Result<T, c_int> {
+        let hold = self.hold();
         {
             let mut ssl = self.get_mut();
             ssl.status.failure = match ssl.status.failed && ABI_4 {
@@ -1510,7 +2185,7 @@ impl NotThreadSafe<Ssl> {
 
         bio::clear_errno();
         let mark = err::Mark::new();
-        let result = run();
+        let result = run(hold);
 
         // Callbacks may have called functions that we do not support, and gone on without them.
         // That must not look like a failure of this operation.
@@ -1542,7 +2217,17 @@ impl NotThreadSafe<Ssl> {
         let during = |want| if handshaking { want } else { Want::Nothing };
         let (closed, failure) = if handshaking { (-1, -1) } else { (0, -1) };
 
+        // OpenSSL returned what the `BIO` did until 3.2.
+        let (stop, failure) = match stop {
+            Stop::NothingRead if crate::libcrypto::version() < 0x3020_0000 => {
+                (Stop::Transport(Want::Reading), closed)
+            }
+            Stop::NothingRead => (Stop::Transport(Want::Reading), failure),
+            stop => (stop, failure),
+        };
+
         match stop {
+            Stop::NothingRead => failure,
             Stop::Reported(ret) => ret,
             Stop::Return(ret) => {
                 if ret == 0 {
@@ -1643,7 +2328,7 @@ impl NotThreadSafe<Ssl> {
         if self.get().status.failed {
             return Err(Stop::Return(-1));
         }
-        if self.handshake_state() == HandshakeState::Finished {
+        if self.get().status.handshake_done {
             return Ok(());
         }
         self.prepare_handshake()?;
@@ -1652,7 +2337,22 @@ impl NotThreadSafe<Ssl> {
         if matches!(result, Err(Stop::Broken { .. })) {
             self.report_quic_failure();
         }
+        if result.is_ok() {
+            self.tell_handshake(Info::HandshakeDone);
+        }
         result
+    }
+
+    /// Tell the info callback that the handshake starts or ends.
+    fn tell_handshake(&self, info: Info) {
+        let (callback, pointer) = {
+            let ssl = self.get();
+            (ssl.info_callback(), ssl.pointer)
+        };
+        if callback.cb.is_some() {
+            let _callbacks = SslCallbackContext::new(pointer);
+            callback.invoke(info);
+        }
     }
 
     /// Everything before the handshake runs: the start of a connection, its settings, and the first
@@ -1669,6 +2369,15 @@ impl NotThreadSafe<Ssl> {
 
         // OpenSSL does this too, so that `SSL_get_error` finds only new errors.
         err::clear();
+
+        let starts = {
+            let ssl = self.get();
+            matches!(ssl.conn, ConnState::Nothing) && !ssl.status.start_told
+        };
+        if starts {
+            self.get_mut().status.start_told = true;
+            self.tell_handshake(Info::HandshakeStart);
+        }
 
         // The client's callbacks may use the connection, so they run before it is borrowed.
         let client_start = {
@@ -1699,8 +2408,11 @@ impl NotThreadSafe<Ssl> {
         {
             let mut ssl = self.get_mut();
             if matches!(ssl.conn, ConnState::Nothing) {
-                // A new handshake starts with no peer: what the last one left is not the peer's.
-                ssl.verify_state.forget_peer();
+                // The record layer of the handshake takes the message callback now.
+                ssl.header_traced = ssl.msg_callback.is_some();
+                // A new handshake starts with no raw key. The verified chain stays until the next check, as in
+                // OpenSSL.
+                ssl.verify_state.forget_key();
                 match ssl.mode {
                     #[cfg(ossl_abi = "4")]
                     ConnMode::Server if ssl.ech.store.is_some() => {
@@ -1761,16 +2473,19 @@ impl NotThreadSafe<Ssl> {
             let sent = io.send_and_flush();
             let (conn, bio) = io.both()?;
             if !conn.is_handshaking() {
+                let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
+                let tls13 = conn.protocol_version() == Some(ProtocolVersion::TLSv1_3);
+                let pha_offered = matches!(&*conn, Connection::Server(server) if server.offers_post_handshake_auth());
                 return match sent {
                     // A client may close right after its last message, without waiting for the
                     // session tickets. It may have sent data before that.
                     Err(Stop::Transport(_))
                         if matches!(*conn, Connection::Server(_)) && bio.peer_is_gone() =>
                     {
-                        self.finished()
+                        self.finished(resumed, tls13, pha_offered)
                     }
                     Err(stop) => Err(stop),
-                    Ok(()) => self.finished(),
+                    Ok(()) => self.finished(resumed, tls13, pha_offered),
                 };
             }
             sent?;
@@ -1783,10 +2498,19 @@ impl NotThreadSafe<Ssl> {
         }
     }
 
-    fn finished(&self) -> Result<(), Stop> {
+    /// The handshake is over. `resumed` tells whether a CertificateRequest was left out of it, and `tls13`
+    /// the version.
+    fn finished(&self, resumed: bool, tls13: bool, pha_offered: bool) -> Result<(), Stop> {
         let mut ssl = self.get_mut();
         ssl.status.want = Want::Nothing;
         ssl.status.handshake_done = true;
+        ssl.status.pha_offered = pha_offered;
+        // As `send_certificate_request` in the handshake: it counts for SSL_VERIFY_CLIENT_ONCE.
+        if ssl.is_server() && ssl.verify_mode.asks_in_handshake(tls13) && !resumed {
+            ssl.certreqs_sent = ssl.certreqs_sent.saturating_add(1);
+        }
+        // The application record layer takes the message callback now.
+        ssl.header_traced = ssl.msg_callback.is_some();
         Ok(())
     }
 
@@ -1853,9 +2577,12 @@ impl NotThreadSafe<Ssl> {
                 Err(err) => return Err(Stop::from_read(err)),
             }
 
-            if let Some(reason) = bio.not_tls() {
+            if let Some(refusal) = bio.refused_header(|| Phase::Hello) {
+                if let Some(alert) = refusal.alert {
+                    io.send_early_alert(&plain_alert(AlertDescription::from(alert)));
+                }
                 return Err(Stop::Broken {
-                    error: Error::ssl(reason),
+                    error: Error::ssl(refusal.reason),
                     reading: true,
                 });
             }
@@ -1873,7 +2600,7 @@ impl NotThreadSafe<Ssl> {
         let _callbacks = SslCallbackContext::new(self.get().pointer);
 
         if self.get().status.callbacks_done < 1 {
-            let client_hello = self.get().client_hello_callback.clone();
+            let client_hello = self.get().ctx.get().client_hello_callback.clone();
             self.check_answer(client_hello.invoke())?;
             let (registrations, tls13, sct) = {
                 let mut ssl = self.get_mut();
@@ -1898,28 +2625,35 @@ impl NotThreadSafe<Ssl> {
         if self.get().status.callbacks_done < 2 {
             {
                 let mut ssl = self.get_mut();
+                // rustls refuses some names, such as one whose last label is all digits. The name
+                // from our own parser is used then, as OpenSSL keeps it.
+                let raw = ssl.hello.server_name.clone();
                 ssl.server_name = match &ssl.conn {
                     ConnState::Accepted(accepted) => accepted
                         .client_hello()
                         .server_name()
-                        .and_then(|sni| CString::new(sni.as_bytes()).ok()),
+                        .map(|sni| sni.as_bytes().to_vec())
+                        .or(raw)
+                        .and_then(|sni| CString::new(sni).ok()),
                     _ => None,
                 };
             }
 
-            let servername = self.get().servername_callback.clone();
+            let servername = self.get().servername_callback();
             self.check_answer(servername.invoke())?;
 
             let offer = match &self.get().conn {
                 ConnState::Accepted(accepted) => accepted.client_hello().alpn().map(encode_alpn),
                 _ => None,
             };
+            // Only the callback selects a protocol. The list of `SSL_CTX_set_alpn_protos` is for clients,
+            // although an application may set it for a server too.
+            let mut choice = None;
             if let Some(offer) = offer {
-                let alpn = self.get().alpn_callback.clone();
-                if let Some(choice) = self.check_answer(alpn.invoke(&offer))? {
-                    self.get_mut().alpn = vec![choice];
-                }
+                let alpn = self.get().ctx.get().alpn_callback.clone();
+                choice = self.check_answer(alpn.invoke(&offer))?;
             }
+            self.get_mut().alpn = choice.into_iter().collect();
             self.plan_server_security();
             self.get_mut().status.callbacks_done = 2;
         }
@@ -1943,7 +2677,7 @@ impl NotThreadSafe<Ssl> {
             Ok(value) => Ok(value),
             Err(Refusal::AskAgain(want)) => Err(Stop::Wait(want)),
             Err(Refusal::Fatal(error, alert)) => {
-                Io::begin(self)?.refuse_client(alert);
+                Io::begin_send(self)?.refuse_client(alert);
                 Err(Stop::broken(error))
             }
         }
@@ -1954,7 +2688,7 @@ impl NotThreadSafe<Ssl> {
         let (accepted, config, cache) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                Io::begin(self)?.refuse_client(error.alert());
+                Io::begin_send(self)?.refuse_client(error.alert());
                 return Err(Stop::broken(error));
             }
         };
@@ -1985,7 +2719,7 @@ impl NotThreadSafe<Ssl> {
                     settle_resumption(&cache, kind)
                 };
                 match failed {
-                    Some(reason) => Err(Io::begin(self)?.abort_resumption(reason)),
+                    Some(reason) => Err(Io::begin_send(self)?.abort_resumption(reason)),
                     None => {
                         self.collect_quic();
                         Ok(())
@@ -2006,20 +2740,20 @@ impl NotThreadSafe<Ssl> {
                     true => ctrl_support::CLIENTHELLO_TLSEXT,
                     false => self.get().why_no_certificate_fits(&config),
                 }));
-                Io::begin(self)?.refuse_client(error.alert());
+                Io::begin_send(self)?.refuse_client(error.alert());
                 Err(Stop::broken(error))
             }
             // The cache recorded why the handshake fails, such as a session ID that the application
             // refused. That is the reason OpenSSL gives, not the one that rustls has.
             Err((_, record)) if cache.failure().is_some() => {
                 self.get_mut().conn = ConnState::Nothing;
-                Io::begin(self)?.send_early_alert(&record);
+                Io::begin_send(self)?.send_early_alert(&record);
                 let reason = cache.failure().unwrap_or(error::INTERNAL_ERROR);
                 Err(Stop::broken(Error::ssl(reason)))
             }
             Err((error, record)) => {
                 self.get_mut().conn = ConnState::Nothing;
-                Io::begin(self)?.send_early_alert(&record);
+                Io::begin_send(self)?.send_early_alert(&record);
                 Err(Stop::from_rustls(error))
             }
         }
@@ -2188,7 +2922,8 @@ impl NotThreadSafe<Ssl> {
             self.tell_quic()?;
             let done = self.get().conn().is_some_and(|conn| !conn.is_handshaking());
             if done {
-                return self.finished();
+                let resumed = self.get().was_session_reused();
+                return self.finished(resumed, true, false);
             }
             let data = self.receive_quic()?;
             self.process_quic(&data)?;

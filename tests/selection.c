@@ -162,11 +162,6 @@ static void certificates(void) {
     }
     for (size_t j = 0; j < LEN(sigalgs); j++) {
       for (size_t v = 0; v < LEN(versions); v++) {
-        /* Our client offers no P-521 group, which TLS1.2 needs for such a
-         * certificate. rustls has no such key exchange. */
-        if (has_p521(servers[i]) && versions[v] == TLS1_2_VERSION) {
-          continue;
-        }
         /* In TLS 1.2, OpenSSL signs with SHA-512 even for a P-256 key. ring
          * cannot. */
         if (versions[v] == TLS1_2_VERSION && sigalgs[j] != NULL &&

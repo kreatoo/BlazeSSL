@@ -125,14 +125,29 @@ const SSL3_RT_MAX_PLAIN_LENGTH: c_long = 16384;
 /// Both Suite B flags.
 const SSL_CERT_FLAG_SUITEB_128_LOS: c_long = 0x30000;
 
-/// Whether `SSL_CTX_set_min_proto_version` and its relatives accept `new` beside the
-/// `other` bound: `Some(false)` is accepted and ignored, as OpenSSL does for DTLS
-/// versions. An empty range is accepted, and fails the handshake.
-fn version_bound(new: c_long, other: c_long) -> Option<bool> {
-    match new {
-        0 | 0x0300..=0x0304 => (!is_dtls_version(other)).then_some(true),
-        _ if is_dtls_version(new) => (other == 0).then_some(false),
+/// `ssl_set_version_bound` on a TLS method, for one bound. `Some(true)` sets the bound, `Some(false)`
+/// accepts the version and ignores it, as OpenSSL does for a DTLS version, and `None` refuses it. From
+/// OpenSSL 4.0, SSLv3 is refused.
+pub(crate) fn tls_version_bound(version: c_long) -> Option<bool> {
+    let lowest_tls: c_long = match crate::libcrypto::version() >= 0x4000_0000 {
+        true => 0x0301,
+        false => 0x0300,
+    };
+    match version {
+        0 => Some(true),
+        _ if (lowest_tls..=0x0304).contains(&version) => Some(true),
+        _ if is_dtls_version(version) => Some(false),
         _ => None,
+    }
+}
+
+/// Whether `SSL_CTX_set_min_proto_version` and its relatives accept `new` beside the `other` bound.
+/// `Some(false)` is accepted and ignored, as OpenSSL does for DTLS versions. Mixing DTLS and TLS is
+/// refused, as `ssl_check_allowed_versions` does. An empty range is accepted, and fails the handshake.
+pub(crate) fn version_bound(new: c_long, other: c_long) -> Option<bool> {
+    match tls_version_bound(new)? {
+        true => (!is_dtls_version(other)).then_some(true),
+        false => (other == 0).then_some(false),
     }
 }
 
@@ -885,7 +900,15 @@ entry! {
             SSL_CTRL_SET_MAX_SEND_FRAGMENT => {
                 let mut s = ssl.get_mut();
                 let s = &mut *s;
-                set_max_send_fragment(&mut s.max_send_fragment, &mut s.split_send_fragment, larg)
+                let set = set_max_send_fragment(
+                    &mut s.max_send_fragment,
+                    &mut s.split_send_fragment,
+                    larg,
+                );
+                if set == 1 {
+                    s.apply_record_size();
+                }
+                set
             }
             SSL_CTRL_SET_SPLIT_SEND_FRAGMENT => {
                 let mut s = ssl.get_mut();
@@ -996,6 +1019,7 @@ entry! {
                 if parg.is_null() {
                     let mut s = ssl.get_mut();
                     s.sni_server_name = None;
+                    s.sni_host = None;
                     s.server_name = None;
                     return 1;
                 }
@@ -1333,9 +1357,20 @@ entry! {
                 1
             }
             SSL_CTRL_GET_PEER_TMP_KEY | SSL_CTRL_GET_TMP_KEY => {
-                // Without an error: a program that only shows it would take that for a failed read.
-                log::warn!("ephemeral key export is not supported");
-                0
+                // The key is written through `parg`. Without it there is nothing to write.
+                if parg.is_null() {
+                    return 0;
+                }
+                // Only the public part is known: the private key of our share is not kept.
+                let own = cmd == SSL_CTRL_GET_TMP_KEY;
+                let Some((group, share)) = ssl.get().key_share(own) else {
+                    return 0;
+                };
+                let Some(key) = evp_pkey::public_key_from_share(group, &share) else {
+                    return 0;
+                };
+                write_ptr(parg, key.into_raw());
+                1
             }
             SSL_CTRL_GET_EC_POINT_FORMATS => {
                 log::warn!("peer ec_point_formats is not supported");

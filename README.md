@@ -25,6 +25,9 @@ You need Rust, `lld`, `pkg-config` and the OpenSSL development headers.
 $ make test
 ```
 
+On Nix, use the flake. The [guide](https://kreatoo.github.io/BlazeSSL/ssl/manual/using/index.html#nix) shows how to
+replace OpenSSL in one program or in a whole NixOS system.
+
 BlazeSSL is a modified fork of
 [rustls-openssl-compat](https://github.com/rustls/rustls-openssl-compat) by the rustls project.
 

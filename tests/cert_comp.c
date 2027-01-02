@@ -549,6 +549,38 @@ static void trace_lines(void) {
   SSL_CTX_free(s);
 }
 
+/** A context of TLS_method counts as a server, as Node.js uses it. */
+static void general_method(void) {
+  printf("== general method\n");
+  SSL_CTX *ctx = new_ctx(TLS_method(), TLS1_3_VERSION);
+  check(SSL_CTX_use_certificate_chain_file(ctx, "test-ca/rsa/server.cert") == 1,
+        "certificate");
+  check(SSL_CTX_use_PrivateKey_file(ctx, "test-ca/rsa/server.key",
+                                    SSL_FILETYPE_PEM) == 1,
+        "key");
+  set_prefs(ctx);
+  unsigned char *data = NULL;
+  size_t orig = 0;
+  printf("context: compress %d", SSL_CTX_compress_certs(ctx, 0));
+  printf(", get1 %d\n",
+         SSL_CTX_get1_compressed_cert(ctx, algs[0], &data, &orig) > 0);
+  OPENSSL_free(data);
+  data = NULL;
+  SSL *ssl = SSL_new(ctx);
+  printf("before a role: compress %d", SSL_compress_certs(ssl, 0));
+  printf(", get1 %d\n",
+         SSL_get1_compressed_cert(ssl, algs[0], &data, &orig) > 0);
+  OPENSSL_free(data);
+  data = NULL;
+  SSL_set_connect_state(ssl);
+  printf("as a client: compress %d", SSL_compress_certs(ssl, 0));
+  printf(", get1 %d\n",
+         SSL_get1_compressed_cert(ssl, algs[0], &data, &orig) > 0);
+  ERR_clear_error();
+  SSL_free(ssl);
+  SSL_CTX_free(ctx);
+}
+
 static void misuse(void) {
   printf("== misuse\n");
   SSL_CTX *c = client_ctx(TLS1_3_VERSION, "test-ca/rsa/ca.cert");
@@ -962,6 +994,7 @@ int main(int argc, char **argv) {
   retry_group();
   trace_lines();
   misuse();
+  general_method();
   switched_context();
   dane_case(0, "dane compressed");
   dane_case(1, "dane wrong record");

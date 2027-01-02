@@ -47,6 +47,32 @@ mod tests {
     use crate::verify::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use crate::{DigitallySignedStruct, DistinguishedName, KeyLog, version};
 
+    /// A record that the caller refuses gets its alert queued in the clear before the keys are set.
+    #[test]
+    fn queued_alert_is_sent_for_a_refused_record() {
+        let config =
+            ClientConfig::builder_with_provider(super::provider::default_provider().into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots())
+                .with_no_client_auth();
+        let mut conn = crate::Connection::Client(
+            ClientConnection::new(config.into(), ServerName::try_from("localhost").unwrap())
+                .unwrap(),
+        );
+        let mut sent = Vec::new();
+        conn.write_tls(&mut sent).unwrap();
+        let hello = sent.len();
+
+        conn.queue_fatal_alert(crate::enums::AlertDescription::UnexpectedMessage);
+        conn.write_tls(&mut sent).unwrap();
+        // the record is a fatal alert, with the level 2 and the description 10
+        let alert = &sent[hello..];
+        assert_eq!(alert.len(), 7);
+        assert_eq!(alert[0], 21);
+        assert_eq!(&alert[3..], &[0, 2, 2, 10]);
+    }
+
     /// Tests that session_ticket(35) extension
     /// is not sent if the client does not support TLS 1.2.
     #[test]
@@ -535,7 +561,7 @@ mod tests {
 
     fn client_key() -> PrivateKeyDer<'static> {
         PrivateKeyDer::from_pem_reader(
-            &mut include_bytes!("../../../test-ca/rsa-2048/client.key").as_slice(),
+            &mut include_bytes!("../../../../test-ca/rsa/client.key").as_slice(),
         )
         .unwrap()
     }
@@ -683,6 +709,421 @@ mod tests {
                     .set(secret.to_vec())
                     .unwrap();
             }
+        }
+    }
+
+    /// Post-handshake client authentication, from the client side. The server side uses
+    /// `ServerConnection::request_client_auth`.
+    mod post_handshake_auth {
+        use std::sync::Mutex;
+
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        use pki_types::{CertificateDer, ServerName};
+
+        use super::super::client_hello_sent_for_config;
+        use super::x25519_provider;
+        use crate::client::{ClientConfig, ClientConnection};
+        use crate::enums::SignatureScheme;
+        use crate::pki_types::pem::PemObject;
+        use crate::pki_types::{PrivateKeyDer, UnixTime};
+        use crate::server::{ClientAuthRequest, ServerConfig, ServerConnection};
+        use crate::sync::Arc;
+        use crate::verify::{
+            ClientCertVerified, ClientCertVerifier, HandshakeSignatureValid, ServerCertVerified,
+            ServerCertVerifier,
+        };
+        use crate::{DigitallySignedStruct, DistinguishedName, Error, version};
+
+        const SERVER_NAME: &str = "testserver.com";
+
+        /// Accepts any server certificate. The TLS 1.3 signature is checked.
+        #[derive(Debug)]
+        struct AcceptAnyServerCert;
+
+        impl ServerCertVerifier for AcceptAnyServerCert {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Err(Error::General("TLS 1.2 is not used here".into()))
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                verify_tls13(message, cert, dss)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rsa_pss_schemes()
+            }
+        }
+
+        /// Accepts any client certificate chain, and records each end-entity certificate it
+        /// accepts. It is optional or mandatory, as `mandatory` says.
+        #[derive(Debug)]
+        struct RecordingClientVerifier {
+            mandatory: bool,
+            seen: Mutex<Vec<Vec<u8>>>,
+        }
+
+        impl RecordingClientVerifier {
+            fn new(mandatory: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    mandatory,
+                    seen: Mutex::new(Vec::new()),
+                })
+            }
+
+            /// The end-entity certificates accepted so far, in order.
+            fn seen(&self) -> Vec<Vec<u8>> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .clone()
+            }
+        }
+
+        impl ClientCertVerifier for RecordingClientVerifier {
+            fn offer_client_auth(&self) -> bool {
+                true
+            }
+
+            fn client_auth_mandatory(&self) -> bool {
+                self.mandatory
+            }
+
+            fn root_hint_subjects(&self) -> &[DistinguishedName] {
+                &[]
+            }
+
+            fn verify_client_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _now: UnixTime,
+            ) -> Result<ClientCertVerified, Error> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(end_entity.as_ref().to_vec());
+                Ok(ClientCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Err(Error::General("TLS 1.2 is not used here".into()))
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                verify_tls13(message, cert, dss)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rsa_pss_schemes()
+            }
+        }
+
+        fn verify_tls13(
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let provider = x25519_provider();
+            crate::webpki::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &provider.signature_verification_algorithms,
+            )
+        }
+
+        fn rsa_pss_schemes() -> Vec<SignatureScheme> {
+            vec![
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PSS_SHA384,
+                SignatureScheme::RSA_PSS_SHA512,
+            ]
+        }
+
+        fn server_cert() -> CertificateDer<'static> {
+            CertificateDer::from_pem_reader(
+                &mut include_bytes!("../../../../test-ca/rsa/server.cert").as_slice(),
+            )
+            .unwrap()
+        }
+
+        fn server_key() -> PrivateKeyDer<'static> {
+            PrivateKeyDer::from_pem_reader(
+                &mut include_bytes!("../../../../test-ca/rsa/server.key").as_slice(),
+            )
+            .unwrap()
+        }
+
+        fn client_cert() -> CertificateDer<'static> {
+            CertificateDer::from_pem_reader(
+                &mut include_bytes!("../../../../test-ca/rsa/client.cert").as_slice(),
+            )
+            .unwrap()
+        }
+
+        fn client_key() -> PrivateKeyDer<'static> {
+            PrivateKeyDer::from_pem_reader(
+                &mut include_bytes!("../../../../test-ca/rsa/client.key").as_slice(),
+            )
+            .unwrap()
+        }
+
+        /// A client that offers post-handshake authentication. It has a certificate if
+        /// `with_cert` is true.
+        fn client_config(with_cert: bool) -> ClientConfig {
+            let builder = ClientConfig::builder_with_provider(x25519_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert));
+            let mut config = match with_cert {
+                true => builder
+                    .with_client_auth_cert(vec![client_cert()], client_key())
+                    .unwrap(),
+                false => builder.with_no_client_auth(),
+            };
+            config.post_handshake_auth = true;
+            config
+        }
+
+        fn server_config() -> Arc<ServerConfig> {
+            let config = ServerConfig::builder_with_provider(x25519_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![server_cert()], server_key())
+                .unwrap();
+            Arc::new(config)
+        }
+
+        fn connect(client_config: ClientConfig) -> (ClientConnection, ServerConnection) {
+            let client = ClientConnection::new(
+                Arc::new(client_config),
+                ServerName::try_from(SERVER_NAME).unwrap(),
+            )
+            .unwrap();
+            let server = ServerConnection::new(server_config()).unwrap();
+            (client, server)
+        }
+
+        /// Moves the bytes that each side wants to send, until neither side has any.
+        fn exchange(
+            client: &mut ClientConnection,
+            server: &mut ServerConnection,
+        ) -> Result<(), Error> {
+            loop {
+                let mut moved = false;
+
+                let mut to_server = Vec::new();
+                client.write_tls(&mut to_server).unwrap();
+                let mut pending = to_server.as_slice();
+                if !pending.is_empty() {
+                    moved = true;
+                }
+                while !pending.is_empty() {
+                    server.read_tls(&mut pending).unwrap();
+                    server.process_new_packets()?;
+                }
+
+                let mut to_client = Vec::new();
+                server.write_tls(&mut to_client).unwrap();
+                let mut pending = to_client.as_slice();
+                if !pending.is_empty() {
+                    moved = true;
+                }
+                while !pending.is_empty() {
+                    client.read_tls(&mut pending).unwrap();
+                    client.process_new_packets()?;
+                }
+
+                if !moved {
+                    return Ok(());
+                }
+            }
+        }
+
+        fn handshake(client_config: ClientConfig) -> (ClientConnection, ServerConnection) {
+            let (mut client, mut server) = connect(client_config);
+            exchange(&mut client, &mut server).unwrap();
+            (client, server)
+        }
+
+        fn request(server: &mut ServerConnection, verifier: &Arc<RecordingClientVerifier>) {
+            server
+                .request_client_auth(ClientAuthRequest {
+                    verifier: verifier.clone(),
+                    tickets: 0,
+                    keep_peer_certificates: false,
+                })
+                .unwrap();
+        }
+
+        #[test]
+        fn certificate_status_request_only_when_configured() {
+            let mut config = client_config(false);
+            let asked = |config: ClientConfig| {
+                client_hello_sent_for_config(config)
+                    .unwrap()
+                    .extensions
+                    .certificate_status_request
+                    .is_some()
+            };
+            assert!(asked(config.clone()));
+            config.certificate_status_request = false;
+            assert!(!asked(config));
+        }
+
+        #[test]
+        fn raw_sni_is_sent_as_given() {
+            // rustls refuses a name whose last label is all digits, so this name is only
+            // in the bytes that are sent.
+            let mut config = client_config(false);
+            config.raw_sni = Some(b"sni.0".to_vec());
+            let (mut client, _server) = connect(config);
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            assert!(wire.windows(5).any(|window| window == b"sni.0"));
+        }
+
+        #[test]
+        fn record_size_set_after_handshake_applies_to_next_records() {
+            let (mut client, _server) = handshake(client_config(false));
+            client.core.common_state.set_max_fragment_size(Some(773)).unwrap();
+            std::io::Write::write_all(&mut client.writer(), &[0; 2000]).unwrap();
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            // The records are at most 768 bytes of data, with the inner type and the tag.
+            let mut records = 0;
+            let mut rest = wire.as_slice();
+            while !rest.is_empty() {
+                let len = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+                assert!(len <= 773 - 5 + 1 + 16, "record of {len} bytes");
+                rest = &rest[5 + len..];
+                records += 1;
+            }
+            assert!(records >= 3, "{records} records");
+        }
+
+        #[test]
+        fn client_hello_offers_extension_only_when_configured() {
+            let mut config = client_config(false);
+            assert!(
+                client_hello_sent_for_config(config.clone())
+                    .unwrap()
+                    .extensions
+                    .post_handshake_auth
+                    .is_some()
+            );
+
+            config.post_handshake_auth = false;
+            assert!(
+                client_hello_sent_for_config(config)
+                    .unwrap()
+                    .extensions
+                    .post_handshake_auth
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn server_request_is_answered_with_client_chain() {
+            let (mut client, mut server) = handshake(client_config(true));
+            let verifier = RecordingClientVerifier::new(true);
+            request(&mut server, &verifier);
+            exchange(&mut client, &mut server).unwrap();
+
+            assert_eq!(client.post_handshake_auths(), 1);
+            assert_eq!(verifier.seen(), vec![client_cert().as_ref().to_vec()]);
+        }
+
+        #[test]
+        fn client_without_certificate_is_accepted_by_optional_verifier() {
+            let (mut client, mut server) = handshake(client_config(false));
+            let verifier = RecordingClientVerifier::new(false);
+            request(&mut server, &verifier);
+            exchange(&mut client, &mut server).unwrap();
+
+            // The empty certificate is not judged, and the client still counts the answer.
+            assert_eq!(client.post_handshake_auths(), 1);
+            assert!(verifier.seen().is_empty());
+        }
+
+        #[test]
+        fn client_without_certificate_fails_mandatory_verifier() {
+            let (mut client, mut server) = handshake(client_config(false));
+            let verifier = RecordingClientVerifier::new(true);
+            request(&mut server, &verifier);
+
+            assert!(exchange(&mut client, &mut server).is_err());
+            assert!(verifier.seen().is_empty());
+        }
+
+        #[test]
+        fn two_requests_are_both_answered() {
+            let (mut client, mut server) = handshake(client_config(true));
+            let verifier = RecordingClientVerifier::new(true);
+            for _ in 0..2 {
+                request(&mut server, &verifier);
+                exchange(&mut client, &mut server).unwrap();
+            }
+
+            assert_eq!(client.post_handshake_auths(), 2);
+            assert_eq!(verifier.seen().len(), 2);
+        }
+
+        #[test]
+        fn client_key_update_before_answer_still_verifies() {
+            let (mut client, mut server) = handshake(client_config(true));
+            let verifier = RecordingClientVerifier::new(true);
+            request(&mut server, &verifier);
+
+            // The client reads the request only after it sends a KeyUpdate. The KeyUpdate is
+            // sent with the old keys, and the answer after it uses the new keys.
+            let mut request_bytes = Vec::new();
+            server.write_tls(&mut request_bytes).unwrap();
+            client.refresh_traffic_keys().unwrap();
+            let mut pending = request_bytes.as_slice();
+            while !pending.is_empty() {
+                client.read_tls(&mut pending).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            exchange(&mut client, &mut server).unwrap();
+
+            assert_eq!(client.post_handshake_auths(), 1);
+            assert_eq!(verifier.seen(), vec![client_cert().as_ref().to_vec()]);
         }
     }
 }
@@ -883,10 +1324,10 @@ fn client_hello_sent_for_config(config: ClientConfig) -> Result<ClientHelloPaylo
 }
 
 fn roots() -> RootCertStore {
+    use crate::pki_types::pem::PemObject;
     let mut r = RootCertStore::empty();
-    r.add(CertificateDer::from_slice(include_bytes!(
-        "../../../test-ca/rsa-2048/ca.der"
-    )))
-    .unwrap();
+    let ca = include_bytes!("../../../../test-ca/rsa/ca.cert");
+    r.add(CertificateDer::from_pem_slice(ca).unwrap())
+        .unwrap();
     r
 }

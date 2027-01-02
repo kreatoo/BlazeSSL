@@ -28,6 +28,8 @@ use crate::not_thread_safe::Shared;
 /// callback call site.
 pub struct SslCallbackContext {
     outer: Option<*mut SSL>,
+    /// Whether there may be sessions to hand out at the end.
+    sessions: bool,
 }
 
 impl SslCallbackContext {
@@ -38,7 +40,13 @@ impl SslCallbackContext {
     pub fn new(ssl: *mut SSL) -> Self {
         Self {
             outer: SSL_CALLBACK_CONTEXT.replace(Some(ssl)),
+            sessions: true,
         }
+    }
+
+    /// The connection received no sessions, so dropping this has less to do.
+    pub fn skip_sessions(&mut self) {
+        self.sessions = false;
     }
 
     /// Get the original SSL* pointer, or else `NULL`
@@ -58,7 +66,7 @@ impl SslCallbackContext {
 impl Drop for SslCallbackContext {
     fn drop(&mut self) {
         // The connection has been put back, so sessions it received can be handed out.
-        if !std::thread::panicking() {
+        if self.sessions && !std::thread::panicking() {
             crate::client_session::deliver(Self::ssl_ptr());
         }
         SSL_CALLBACK_CONTEXT.set(self.outer);
@@ -292,6 +300,12 @@ pub enum Info {
 
     /// `SSL_CB_ALERT | SSL_CB_WRITE`
     AlertSent(AlertDescription),
+
+    /// `SSL_CB_HANDSHAKE_START`
+    HandshakeStart,
+
+    /// `SSL_CB_HANDSHAKE_DONE`
+    HandshakeDone,
 }
 
 impl Info {
@@ -299,6 +313,8 @@ impl Info {
         match self {
             Self::AlertReceived(_) => SSL_CB_ALERT | SSL_CB_READ,
             Self::AlertSent(_) => SSL_CB_ALERT | SSL_CB_WRITE,
+            Self::HandshakeStart => SSL_CB_HANDSHAKE_START,
+            Self::HandshakeDone => SSL_CB_HANDSHAKE_DONE,
         }
     }
 
@@ -313,6 +329,7 @@ impl Info {
                 };
                 level << 8 | u8::from(*a) as c_int
             }
+            Self::HandshakeStart | Self::HandshakeDone => 1,
         }
     }
 }
@@ -320,6 +337,8 @@ impl Info {
 const SSL_CB_ALERT: c_int = 0x4000;
 const SSL_CB_READ: c_int = 0x0004;
 const SSL_CB_WRITE: c_int = 0x0008;
+const SSL_CB_HANDSHAKE_START: c_int = 0x0010;
+const SSL_CB_HANDSHAKE_DONE: c_int = 0x0020;
 
 /// Configuration needed to call a client hello callback later
 #[derive(Debug, Default, Clone)]

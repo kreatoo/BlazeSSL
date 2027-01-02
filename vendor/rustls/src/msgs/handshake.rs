@@ -284,6 +284,10 @@ pub(crate) enum ServerNamePayload<'a> {
 
     /// A successfully decoded, but syntactically-invalid value.
     Invalid,
+
+    /// A host name as the application gave it, for a name that `DnsName` cannot hold.
+    /// It is only sent, and never read.
+    Raw(Vec<u8>),
 }
 
 impl ServerNamePayload<'_> {
@@ -292,6 +296,7 @@ impl ServerNamePayload<'_> {
             Self::SingleDnsName(d) => ServerNamePayload::SingleDnsName(d.to_owned()),
             Self::IpAddress => ServerNamePayload::IpAddress,
             Self::Invalid => ServerNamePayload::Invalid,
+            Self::Raw(name) => ServerNamePayload::Raw(name),
         }
     }
 
@@ -312,12 +317,13 @@ impl<'a> Codec<'a> for ServerNamePayload<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let server_name_list = LengthPrefixedBuffer::new(Self::SIZE_LEN, bytes);
 
-        let ServerNamePayload::SingleDnsName(dns_name) = self else {
-            return;
+        let name_slice = match self {
+            ServerNamePayload::SingleDnsName(dns_name) => dns_name.as_ref().as_bytes(),
+            ServerNamePayload::Raw(name) => name.as_slice(),
+            ServerNamePayload::IpAddress | ServerNamePayload::Invalid => return,
         };
 
         ServerNameType::HostName.encode(server_name_list.buf);
-        let name_slice = dns_name.as_ref().as_bytes();
         (name_slice.len() as u16).encode(server_name_list.buf);
         server_name_list
             .buf
@@ -991,6 +997,10 @@ extension_struct! {
         /// Encrypted client hello outer extensions (draft-ietf-tls-esni)
         ExtensionType::EncryptedClientHelloOuterExtensions =>
             pub(crate) encrypted_client_hello_outer: Option<Vec<ExtensionType>>,
+
+        /// Post-handshake client authentication is offered (RFC 8446 section 4.2.6). Empty.
+        ExtensionType::PostHandshakeAuth =>
+            pub(crate) post_handshake_auth: Option<()>,
     } + {
         /// Order randomization seed.
         pub(crate) order_seed: u16,
@@ -1028,6 +1038,7 @@ impl ClientExtensions<'_> {
             transport_parameters_draft,
             encrypted_client_hello,
             encrypted_client_hello_outer,
+            post_handshake_auth,
             max_fragment_length,
             order_seed,
             contiguous_extensions,
@@ -1059,6 +1070,7 @@ impl ClientExtensions<'_> {
             max_fragment_length,
             encrypted_client_hello,
             encrypted_client_hello_outer,
+            post_handshake_auth,
             order_seed,
             contiguous_extensions,
         }

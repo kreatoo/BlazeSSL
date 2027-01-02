@@ -45,6 +45,13 @@ extern "C" {
         comp: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
     ) -> *mut OPENSSL_STACK;
     pub fn OPENSSL_sk_pop(sk: *mut c_void) -> *mut c_void;
+    #[cfg(ossl_abi = "3")]
+    pub fn OPENSSL_sk_set_cmp_func(
+        sk: *mut OPENSSL_STACK,
+        cmp: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>,
+    ) -> Option<unsafe extern "C" fn(*const c_void, *const c_void) -> c_int>;
+    #[cfg(ossl_abi = "3")]
+    pub fn OPENSSL_sk_sort(sk: *mut OPENSSL_STACK);
     pub fn OPENSSL_sk_pop_free(
         st: *mut OPENSSL_STACK,
         func: Option<unsafe extern "C" fn(arg1: *mut c_void)>,
