@@ -117,6 +117,14 @@
   compressed. `EchConfig::with_random_config_id` sends a random config ID that differs from the configured one.
   `encode_retry_configs` encodes the list. Nothing changes unless a mode is set.
 
+- `src/quic.rs`, `src/server/tls13.rs`, `src/server/test.rs`: `TransportParamsHook`, and `ServerConnection::set_transport_params_hook`,
+  for the transport parameters that a QUIC server gives late, as OpenSSL allows until the `EncryptedExtensions`. rustls calls
+  the hook once, after it has made the ServerHello and the handshake keys, and before it makes the `EncryptedExtensions`. The
+  hook takes the queued Initial data, which is the ServerHello, sees the connection as it is then, and returns the parameters to send, or an alert that fails the
+  handshake. It is not called for a `HelloRetryRequest`. `write_hs` now gives the handshake key change before an encrypted
+  message even when the queue starts with one, which the hook can make. Without a hook, nothing changes.
+  `server_transport_parameters` builds the extension for both ways.
+
 `git log vendor/rustls` shows them. The first commit there is the published crate. To update rustls, replace the
 directory with the new release in one commit, and apply the changes that are still needed in the next.
 

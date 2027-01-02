@@ -99,7 +99,7 @@ This is the order of the work. A feature is done when `tests/compare.rs` gives t
 | 4 | Custom extensions, `serverinfo`, `SSL_check_chain`, `SSL_new_session_ticket`, `SSL_CTX_sessions`, stateless cookies, and the other single functions | Various |
 | 5 | Certificates with ML-DSA and with more curves, X448, finite-field groups, and handshake messages over 64 KiB | New, special and long certificates |
 | 5 | Compression of certificates with Brotli and zstd | Node.js |
-| 6 | Encrypted Client Hello on a server, early data with QUIC, and HAProxy as an HTTP/3 server | nginx, HAProxy |
+| 6 | Encrypted Client Hello on a server, and early data with QUIC | nginx |
 | 7 | DTLS and SRTP | VPN and WebRTC programs |
 | 8 | OpenSSL's own QUIC connections | Hardly any program today |
 
@@ -114,7 +114,7 @@ New handshake code is where security bugs appear. The counts are packages that c
 | 1 | Client CA lists | 106 | 57 | 2 | Nothing in rustls is known to be in the way |
 | 1 | Key logging | 33 | 35 | 2 | rustls's `KeyLog` |
 | 1 | Export of keying material | 23 | 31 | 2 | rustls's exporter |
-| 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`. Works in nginx, curl and libngtcp2, not yet in HAProxy |
+| 2 | QUIC in other libraries: `SSL_set_quic_tls_cbs` | 0 | 7 | 3 | `rustls::quic`. Works in nginx, HAProxy, curl and libngtcp2 |
 | 3 | External pre-shared keys, TLS 1.2 and 1.3 | 27 | 21 | 3 | Done, with a patched rustls. See [vendor/README.md](https://github.com/kreatoo/BlazeSSL/blob/main/vendor/README.md) |
 | 4 | DTLS 1.2 and 1.3 | 21 | 23 | 5 | [dimpl](https://github.com/algesten/dimpl) |
 | 5 | OpenSSL's own QUIC connections | 2 | 1 | 5 | `quinn-proto` could do it |
@@ -122,8 +122,11 @@ New handshake code is where security bugs appear. The counts are packages that c
 
 - **QUIC in other libraries.** `src/quic.rs` does this. `rustls::quic` hides the raw traffic secrets, but it
   passes them to `KeyLog`. For the callbacks that look at the client hello, rustls's `Acceptor` reads the hello
-  from TLS records that we make up. HAProxy as a server fails. It sets its transport parameters after the
-  `ServerHello`. By then rustls has already written the `EncryptedExtensions` that contain them.
+  from TLS records that we make up. HAProxy sets its transport parameters when it gets the handshake write
+  secret, which is after the `ServerHello`. OpenSSL accepts them until the `EncryptedExtensions`. A rustls hook
+  (`TransportParamsHook`, see [vendor/README.md](https://github.com/kreatoo/BlazeSSL/blob/main/vendor/README.md))
+  runs the callbacks for the `ServerHello` and the handshake secrets, and then takes the parameters. This
+  works with HAProxy 3.5.
 - **Pre-shared keys.** External PSKs for TLS 1.3 (RFC 8446 section 4.2.11, `psk_dhe_ke`, no early data) are in
   `vendor/rustls`. The application uses them through `SSL_set_psk_*_callback`,
   `SSL_set_psk_use_session_callback`, `SSL_set_psk_find_session_callback`, `SSL_SESSION_set1_master_key`, and
@@ -175,7 +178,6 @@ itself is not certified, also with this build. The build only uses validated mod
 ## Before the first release
 
 - Look at the crypto engine again.
-- Decide about HAProxy with HTTP/3. It needs a change in rustls.
 
 ## Design rules
 

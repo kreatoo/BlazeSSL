@@ -606,6 +606,151 @@ mod tests {
     #[cfg(feature = "std")]
     use crate::{ClientConnection, ConnectionCommon, DistinguishedName, Error, SideData};
 
+    // --- The transport parameters of a QUIC server, taken when its ServerHello is made ---
+
+    /// A hook that records its calls, and gives `late` as the parameters, or fails.
+    #[cfg(feature = "std")]
+    struct LateParams {
+        calls: std::sync::Mutex<Vec<(Vec<u8>, crate::enums::CipherSuite)>>,
+        fail: bool,
+    }
+
+    #[cfg(feature = "std")]
+    impl crate::quic::TransportParamsHook for LateParams {
+        fn server_hello(
+            &self,
+            initial: Vec<u8>,
+            common: &crate::CommonState,
+        ) -> Result<Vec<u8>, crate::enums::AlertDescription> {
+            let suite = common.negotiated_cipher_suite().unwrap().suite();
+            assert!(common.negotiated_key_exchange_group().is_some());
+            assert_eq!(common.quic.params.as_deref(), Some(&b"client"[..]));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((initial, suite));
+            match self.fail {
+                true => Err(crate::enums::AlertDescription::InternalError),
+                false => Ok(b"late".to_vec()),
+            }
+        }
+    }
+
+    /// A QUIC client and a QUIC server, with the hook set on the server.
+    #[cfg(feature = "std")]
+    fn quic_pair(
+        hook: Arc<LateParams>,
+    ) -> (crate::quic::ClientConnection, crate::quic::ServerConnection) {
+        let name = ServerName::try_from("localhost").unwrap();
+        let client = crate::quic::ClientConnection::new(
+            pha_client_config(false, false),
+            crate::quic::Version::V1,
+            name,
+            b"client".to_vec(),
+        )
+        .unwrap();
+        let mut server = crate::quic::ServerConnection::new(
+            pha_server_config(),
+            crate::quic::Version::V1,
+            Vec::new(),
+        )
+        .unwrap();
+        server.set_transport_params_hook(hook);
+        (client, server)
+    }
+
+    /// Takes what a QUIC connection writes, with the packet number space of each part.
+    #[cfg(feature = "std")]
+    fn quic_write<D: SideData>(
+        conn: &mut crate::quic::ConnectionCommon<D>,
+    ) -> Vec<(crate::quic::Space, Vec<u8>)> {
+        use crate::quic::{KeyChange, Space};
+        let mut out = Vec::new();
+        let mut space = Space::Initial;
+        loop {
+            let mut data = Vec::new();
+            let change = conn.write_hs(&mut data);
+            if data.is_empty() && change.is_none() {
+                return out;
+            }
+            if !data.is_empty() {
+                out.push((space, data));
+            }
+            match change {
+                Some(KeyChange::Handshake { .. }) => space = Space::Handshake,
+                Some(KeyChange::OneRtt { .. }) => space = Space::ApplicationData,
+                None => {}
+            }
+        }
+    }
+
+    /// Gives what was written to a QUIC connection.
+    #[cfg(feature = "std")]
+    fn quic_read<D: SideData>(
+        conn: &mut crate::quic::ConnectionCommon<D>,
+        flight: &[(crate::quic::Space, Vec<u8>)],
+    ) -> Result<(), Error> {
+        for (space, data) in flight {
+            conn.read_hs_in_space(data, *space)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn quic_server_takes_its_parameters_at_the_server_hello() {
+        let hook = Arc::new(LateParams {
+            calls: Default::default(),
+            fail: false,
+        });
+        let (mut client, mut server) = quic_pair(hook.clone());
+
+        let hello = quic_write(&mut *client);
+        quic_read(&mut *server, &hello).unwrap();
+
+        // The hook ran once, for the ServerHello, with the negotiated suite.
+        let calls = hook.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.first(), Some(&2), "a ServerHello");
+        assert_eq!(
+            Some(calls[0].1),
+            server
+                .negotiated_cipher_suite()
+                .map(|suite| suite.suite())
+        );
+
+        // The hook has the ServerHello, and the rest comes from the connection.
+        quic_read(&mut *client, &[(crate::quic::Space::Initial, calls[0].0.clone())]).unwrap();
+        let flight = quic_write(&mut *server);
+        quic_read(&mut *client, &flight).unwrap();
+        let finished = quic_write(&mut *client);
+        quic_read(&mut *server, &finished).unwrap();
+
+        assert!(!client.is_handshaking());
+        assert!(!server.is_handshaking());
+        assert_eq!(client.quic_transport_parameters(), Some(&b"late"[..]));
+        assert_eq!(server.quic_transport_parameters(), Some(&b"client"[..]));
+        assert_eq!(hook.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn quic_server_hook_failure_fails_the_handshake() {
+        let hook = Arc::new(LateParams {
+            calls: Default::default(),
+            fail: true,
+        });
+        let (mut client, mut server) = quic_pair(hook.clone());
+
+        let hello = quic_write(&mut *client);
+        assert!(quic_read(&mut *server, &hello).is_err());
+        assert_eq!(
+            server.alert(),
+            Some(crate::enums::AlertDescription::InternalError)
+        );
+        assert_eq!(hook.calls.lock().unwrap().len(), 1);
+    }
+
     // --- Post-handshake client authentication (RFC 8446 section 4.6.2) ---
 
     /// Judges a client's answer by accepting it. `mandatory` makes a missing certificate an error.

@@ -1492,6 +1492,8 @@ struct Ssl {
     busy_thread: usize,
     /// More than one thread has used the connection.
     shared: bool,
+    /// What can be read of the connection while it is `Busy` with the callbacks of QUIC.
+    busy_view: Option<*const CommonState>,
     /// The thread that reads from the application's `BIO` while the connection is given back, see
     /// `connection::Io::fetch`. Zero for none. Its callbacks may not use the `SSL`, and other readers wait.
     reader: usize,
@@ -1706,6 +1708,7 @@ impl Ssl {
             busy_bio: (ptr::null_mut(), ptr::null_mut()),
             busy_thread: 0,
             shared: false,
+            busy_view: None,
             reader: 0,
             conn: ConnState::Nothing,
             peer_cert: None,
@@ -2585,7 +2588,7 @@ impl Ssl {
             .with_client_cert_verifier(verifier)
             .with_cert_resolver(resolver);
 
-        config.alpn_protocols = mem::take(&mut self.alpn);
+        config.alpn_protocols.clone_from(&self.alpn);
         // The registrations of extension 18 send the timestamps, see `custom_ext.rs`.
         let registrations = self.ctx.get().custom_exts.clone();
         if !registrations.is_empty() {
@@ -2767,6 +2770,10 @@ impl Ssl {
     fn conn(&self) -> Option<&CommonState> {
         match &self.conn {
             ConnState::Client(conn) | ConnState::Server(conn, _) => Some(conn),
+            // SAFETY: rustls lends this to `server_hello_made` and does not change it until that returns. By
+            // then `busy_view` is `None` again. Setting that needs this `Ssl` mutably, so no reference from
+            // here is left at that time.
+            ConnState::Busy => self.busy_view.map(|common| unsafe { &*common }),
             _ => None,
         }
     }
@@ -2822,7 +2829,13 @@ impl Ssl {
     }
 
     fn get_agreed_alpn(&self) -> Option<&[u8]> {
-        self.conn().and_then(|conn| conn.alpn_protocol())
+        let conn = self.conn()?;
+        // rustls settles the protocol with its ServerHello. The application's callback has chosen it by then, and
+        // OpenSSL gives that choice from then on, also while a server asks for another key share.
+        conn.alpn_protocol().or_else(|| {
+            let choice = self.alpn.first().filter(|_| self.is_server());
+            choice.filter(|_| conn.is_handshaking()).map(Vec::as_slice)
+        })
     }
 
     fn init_peer_cert(&mut self) {

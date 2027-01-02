@@ -938,6 +938,25 @@ mod client_hello {
             resuming.map(|(_, session)| session),
         )?;
 
+        // A QUIC application may give its transport parameters only now. The hook takes the
+        // ServerHello out of the queue and sends it, with the handshake secrets. See
+        // `TransportParamsHook`.
+        if let Some(hook) = cx.common.quic.hook.clone() {
+            let initial = cx.common.quic.take_plaintext_handshake();
+            let params = hook
+                .server_hello(initial, cx.common)
+                .map_err(|alert| {
+                    cx.common.send_fatal_alert(
+                        alert,
+                        Error::General("the transport parameters hook failed".to_owned()),
+                    )
+                })?;
+            ep.set_transport_parameters(crate::quic::server_transport_parameters(
+                cx.common.quic.version,
+                params,
+            ));
+        }
+
         // RFC 9149: echo the expected ticket count if the client sent the extension.
         if hello.ticket_request.is_some() && config.max_tls13_tickets > 0 {
             ep.extensions.ticket_request = Some(ServerTicketRequestHint {

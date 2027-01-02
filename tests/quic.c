@@ -47,6 +47,11 @@ struct options {
   int no_params;
   /* the server sends other transport parameters than usual */
   int other_params;
+  /* the server sets its transport parameters when it makes the handshake
+   * secret for writing, which is after its ServerHello */
+  int secret_params;
+  /* the first thing that the server sends takes at most this many bytes, or 0 */
+  size_t first_piece;
   enum fault client_fault, server_fault;
   int client_certificate;
   int untrusted;
@@ -75,6 +80,8 @@ struct end {
   /* OpenSSL repeats some callbacks, for the second client hello after a retry
    * and while it frees the SSL. Ours does not, so only show the first. */
   int told_params, asked_name, asked_protocol, refused;
+  /* the server's first send was cut short already */
+  int cut;
 };
 
 static const char *message_name(int type) {
@@ -100,6 +107,21 @@ static const char *message_name(int type) {
   }
 }
 
+/* What a server can ask about the connection in its callbacks. nginx asks for
+ * the protocol when it sends the ServerHello. */
+static void look(SSL *ssl, const struct end *end) {
+  if (!end->server) {
+    return;
+  }
+  const unsigned char *protocol = NULL;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected(ssl, &protocol, &len);
+  const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  printf("    sees protocol %.*s, group %d, %s, reused %d, name %s\n", (int)len,
+         protocol ? (const char *)protocol : "", (int)SSL_get_negotiated_group(ssl),
+         SSL_get_version(ssl), SSL_session_reused(ssl), name ? name : "(none)");
+}
+
 static int send_data(SSL *ssl, const unsigned char *data, size_t len,
                      size_t *consumed, void *arg) {
   struct end *end = arg;
@@ -107,6 +129,12 @@ static int send_data(SSL *ssl, const unsigned char *data, size_t len,
   if (end->fault == SEND) {
     printf("  %s: refuses to send\n", end->name);
     return 0;
+  }
+  if (end->server && end->options->first_piece != 0 && !end->cut) {
+    end->cut = 1;
+    if (len > end->options->first_piece) {
+      len = end->options->first_piece;
+    }
   }
   if (end->options->piece != 0) {
     /* take nothing every other time */
@@ -132,6 +160,7 @@ static int send_data(SSL *ssl, const unsigned char *data, size_t len,
     }
     printf("  %s: sends %s at level %d\n", end->name, message_name(message[0]),
            end->write_level);
+    look(ssl, end);
     unseen->used += size;
   }
   if (unseen->used == unseen->len) {
@@ -174,6 +203,8 @@ static int release_data(SSL *ssl, size_t len, void *arg) {
   return 1;
 }
 
+static const unsigned char secret_params[] = {4, 1, 11};
+
 static int yield_secret(SSL *ssl, uint32_t level, int direction,
                         const unsigned char *secret, size_t len, void *arg) {
   struct end *end = arg;
@@ -183,6 +214,14 @@ static int yield_secret(SSL *ssl, uint32_t level, int direction,
   printf("  %s: %s secret of level %u, %zu bytes, for %s\n", end->name,
          direction ? "write" : "read", level, len,
          cipher ? SSL_CIPHER_get_name(cipher) : "(none)");
+  look(ssl, end);
+  /* level 2 is the handshake, and the write secret is made after the
+   * ServerHello. The parameters may be set here, before the EncryptedExtensions. */
+  if (end->server && end->options->secret_params && level == 2 && direction) {
+    printf("  server: sets its own %d\n",
+           SSL_set_quic_tls_transport_params(ssl, secret_params,
+                                             sizeof(secret_params)));
+  }
   if (end->fault == SECRET) {
     return 0;
   }
@@ -200,18 +239,21 @@ static const unsigned char client_params[] = {1, 2, 0x40, 0x64, 4, 1, 7};
 static const unsigned char server_params[] = {4, 1, 9};
 static const unsigned char other_params[] = {4, 1, 8};
 
+static void show_params(const char *who, const unsigned char *params,
+                        size_t len) {
+  printf("  %s: parameters of the peer:", who);
+  for (size_t i = 0; i < len; i++) {
+    printf(" %02x", params[i]);
+  }
+  printf("\n");
+}
+
 static int got_params(SSL *ssl, const unsigned char *params, size_t len,
                       void *arg) {
   struct end *end = arg;
   check(ssl == end->ssl, "the SSL");
-  const unsigned char *expected = end->server                  ? client_params
-                                  : end->options->other_params ? other_params
-                                                               : server_params;
-  size_t expected_len =
-      end->server ? sizeof(client_params) : sizeof(server_params);
-  int same = len == expected_len && memcmp(params, expected, len) == 0;
   if (!end->told_params++) {
-    printf("  %s: parameters of the peer, as sent %d\n", end->name, same);
+    show_params(end->name, params, len);
   }
   if (end->fault == PARAMS) {
     return 0;
@@ -325,7 +367,8 @@ static void start(struct end *end, SSL_CTX *ctx, const struct options *options,
     SSL_set_connect_state(end->ssl);
   }
   check(SSL_set_quic_tls_cbs(end->ssl, callbacks, end), "callbacks");
-  if (!options->no_params && !(is_server && options->late_params)) {
+  if (!options->no_params &&
+      !(is_server && (options->late_params || options->secret_params))) {
     check(SSL_set_quic_tls_transport_params(
               end->ssl,
               !is_server              ? client_params
@@ -555,10 +598,24 @@ int main(void) {
   last_session = NULL;
   connection("resumed in pieces", &other, client_ctx, server_ctx, session);
   SSL_SESSION_free(session);
+  /* the resumed server sets its parameters in the handshake secret */
+  struct options late = {.secret_params = 1};
+  session = last_session;
+  last_session = NULL;
+  connection("resumed, parameters set late", &late, client_ctx, server_ctx,
+             session);
+  SSL_SESSION_free(session);
 
   CONNECT("in small pieces", .piece = 100);
   CONNECT("byte by byte", .piece = 1);
   CONNECT("parameters set late", .late_params = 1);
+  CONNECT("parameters set in the handshake secret", .secret_params = 1);
+  CONNECT("parameters set late, and again", .late_params = 1,
+          .secret_params = 1);
+  CONNECT("ServerHello in pieces, parameters set late", .secret_params = 1,
+          .first_piece = 10);
+  CONNECT("retry, parameters set late", .client_groups = "X25519:P-256",
+          .server_groups = "P-256", .secret_params = 1);
   CONNECT("retry for another group", .client_groups = "X25519:P-256",
           .server_groups = "P-256");
   CONNECT("retry in pieces", .client_groups = "X25519:P-256",
@@ -579,6 +636,9 @@ int main(void) {
   SSL_CTX_set_cert_cb(server_ctx, choose_certificate, NULL);
   CONNECT("certificate chosen later", .wait_for_certificate = 2);
   SSL_CTX_set_cert_cb(server_ctx, NULL, NULL);
+
+  CONNECT("server fails after setting its parameters", .secret_params = 1,
+          .server_fault = SECRET);
 
   static const char *const faults[] = {"",        "send",   "receive",
                                        "release", "secret", "params"};

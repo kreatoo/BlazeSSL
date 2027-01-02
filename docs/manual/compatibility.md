@@ -160,7 +160,7 @@ A server asks for a client certificate after the handshake when `SSL_verify_clie
 
 These differences apply to `SSL_set_quic_tls_cbs`:
 
-- A server must set its transport parameters before it answers the client hello. For example, it sets them in the callback that gives it the client's parameters. OpenSSL allows this until the `EncryptedExtensions` message.
+- A server may set its transport parameters until the `EncryptedExtensions` message, as OpenSSL allows. BlazeSSL gives them out when it makes the `ServerHello`. If the application takes none of the `ServerHello` at that moment, the parameters that it has set by then are used. OpenSSL waits.
 - Early data is refused on QUIC connections, including with `SSL_set_quic_tls_early_data_enabled`. OpenSSL allows it there.
 - The peer must send transport parameters. If either side has ALPN, both sides must agree on a protocol. OpenSSL leaves both checks to the QUIC implementation.
 - The application must enable `TLS_AES_128_GCM_SHA256`, even when it uses another suite.

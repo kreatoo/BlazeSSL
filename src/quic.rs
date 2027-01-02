@@ -12,11 +12,13 @@ use core::ops::{Deref, DerefMut};
 use core::{ptr, slice};
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use rustls::quic::{self, KeyChange, Space};
 use rustls::{AlertDescription, CommonState, Connection, KeyLog};
 
+use crate::cache::SingleServerCache;
 use crate::entry::SSL;
 use crate::error::{self, Error};
 use crate::session::wipe;
@@ -290,6 +292,10 @@ pub struct Quic {
     owes_read_secret: bool,
     /// A callback is running, so the connection cannot be used.
     pub in_callback: bool,
+    /// Set when a callback of the ServerHello's hook fails. See `connection::ServerHelloHook`.
+    pub hook_failed: Arc<AtomicBool>,
+    /// The session cache of the handshake. The hook sends nothing when a session was refused.
+    pub resumption: Option<Arc<SingleServerCache>>,
     /// The client hello, without records.
     pub hello: Vec<u8>,
     /// A client's first message with handshake protection, until it is complete.
@@ -309,6 +315,8 @@ impl Quic {
             read_space: Space::Initial,
             owes_read_secret: false,
             in_callback: false,
+            hook_failed: Arc::default(),
+            resumption: None,
             hello: Vec::new(),
             encrypted_extensions: Vec::new(),
             encrypted_extensions_read: false,
@@ -372,6 +380,13 @@ impl Quic {
                 Level::Application => Space::ApplicationData,
             };
         }
+    }
+
+    /// Queue the handshake secrets of a server, for the hook of its ServerHello. Each is given out
+    /// once, as in `collect`, so that `collect` does not give them again.
+    pub fn push_handshake_secrets(&mut self) {
+        self.push_secret(Level::Handshake, Direction::Write, true);
+        self.push_secret(Level::Handshake, Direction::Read, true);
     }
 
     fn push_secret(&mut self, level: Level, direction: Direction, is_server: bool) {

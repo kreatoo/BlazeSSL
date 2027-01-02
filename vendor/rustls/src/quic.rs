@@ -1,15 +1,18 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::fmt::Debug;
 
 /// This module contains optional APIs for implementing QUIC TLS.
-use crate::common_state::Side;
+use crate::common_state::{CommonState, Side};
 use crate::crypto::cipher::{AeadKey, Iv};
 use crate::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock};
 use crate::enums::AlertDescription;
 use crate::error::Error;
+use crate::msgs::base::Payload;
+use crate::msgs::handshake::{ServerExtensionsInput, TransportParameters};
 use crate::tls13::Tls13CipherSuite;
 use crate::tls13::key_schedule::{
     hkdf_expand_label, hkdf_expand_label_aead_key, hkdf_expand_label_block,
@@ -23,7 +26,10 @@ mod connection {
 
     use pki_types::ServerName;
 
-    use super::{DirectionalKeys, KeyChange, Space, Version};
+    use super::{
+        DirectionalKeys, KeyChange, Space, TransportParamsHook, Version,
+        server_transport_parameters,
+    };
     use crate::client::{ClientConfig, ClientConnectionData};
     use crate::common_state::{CommonState, DEFAULT_BUFFER_LIMIT, Protocol};
     use crate::conn::{ConnectionCore, SideData};
@@ -31,9 +37,7 @@ mod connection {
     use crate::error::{Error, PeerMisbehaved};
     use crate::msgs::base::Payload;
     use crate::msgs::deframer::buffers::{DeframerVecBuffer, Locator};
-    use crate::msgs::handshake::{
-        ClientExtensionsInput, ServerExtensionsInput, TransportParameters,
-    };
+    use crate::msgs::handshake::{ClientExtensionsInput, TransportParameters};
     use crate::msgs::message::InboundPlainMessage;
     use crate::server::{ServerConfig, ServerConnectionData};
     use crate::sync::Arc;
@@ -275,17 +279,18 @@ mod connection {
         ) -> Result<Self, Error> {
             config.quic_initial_suite()?;
 
-            let exts = ServerExtensionsInput {
-                transport_parameters: Some(match quic_version {
-                    Version::V1Draft => TransportParameters::QuicDraft(Payload::new(params)),
-                    Version::V1 | Version::V2 => TransportParameters::Quic(Payload::new(params)),
-                }),
-            };
+            let exts = server_transport_parameters(quic_version, params);
 
             let mut core = ConnectionCore::for_server(config, exts)?;
             core.common_state.protocol = Protocol::Quic;
             core.common_state.quic.version = quic_version;
             Ok(Self { inner: core.into() })
+        }
+
+        /// Give the transport parameters from a hook, which rustls calls when it makes the
+        /// ServerHello. Set it before the client hello is read. See `TransportParamsHook`.
+        pub fn set_transport_params_hook(&mut self, hook: Arc<dyn TransportParamsHook>) {
+            self.inner.core.common_state.quic.hook = Some(hook);
         }
 
         /// Explicitly discard early data, notifying the client
@@ -493,6 +498,40 @@ mod connection {
 #[cfg(feature = "std")]
 pub use connection::{ClientConnection, Connection, ConnectionCommon, ServerConnection};
 
+/// Gives the transport parameters of a QUIC server when its ServerHello is made.
+///
+/// rustls calls `server_hello` once, after it has made the ServerHello and the handshake keys, and
+/// before it makes the `EncryptedExtensions`. The parameters that the server sends are the ones
+/// that it returns. Without a hook, the server sends the parameters it was given.
+///
+/// The hook is not called for a `HelloRetryRequest`, only for the ServerHello that ends the hello
+/// exchange.
+pub trait TransportParamsHook: Send + Sync {
+    /// `initial` is the handshake data for the Initial level that is queued so far. It is taken out
+    /// of the queue, so the hook must send it. `common` is the connection as it is now: the suite, the group,
+    /// the protocol and the client's parameters are known.
+    ///
+    /// Returns the transport parameters to send, or an alert that fails the handshake.
+    fn server_hello(
+        &self,
+        initial: Vec<u8>,
+        common: &CommonState,
+    ) -> Result<Vec<u8>, AlertDescription>;
+}
+
+/// The extension input of a server's transport parameters, in the version's extension.
+pub(crate) fn server_transport_parameters(
+    version: Version,
+    params: Vec<u8>,
+) -> ServerExtensionsInput<'static> {
+    ServerExtensionsInput {
+        transport_parameters: Some(match version {
+            Version::V1Draft => TransportParameters::QuicDraft(Payload::new(params)),
+            Version::V1 | Version::V2 => TransportParameters::Quic(Payload::new(params)),
+        }),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Quic {
     /// QUIC transport parameters received from the peer during the handshake
@@ -506,19 +545,40 @@ pub(crate) struct Quic {
     #[cfg(feature = "std")]
     pub(crate) returned_traffic_keys: bool,
     pub(crate) version: Version,
+    /// The hook that gives the transport parameters of a server. See `TransportParamsHook`.
+    pub(crate) hook: Option<Arc<dyn TransportParamsHook>>,
+}
+
+impl Quic {
+    /// Take the handshake messages at the front of the queue that are not encrypted. These are
+    /// for the Initial level.
+    pub(crate) fn take_plaintext_handshake(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(&(false, _)) = self.hs_queue.front() {
+            let Some((_, msg)) = self.hs_queue.pop_front() else {
+                break;
+            };
+            out.extend_from_slice(&msg);
+        }
+        out
+    }
 }
 
 #[cfg(feature = "std")]
 impl Quic {
     pub(crate) fn write_hs(&mut self, buf: &mut Vec<u8>) -> Option<KeyChange> {
-        while let Some((_, msg)) = self.hs_queue.pop_front() {
-            buf.extend_from_slice(&msg);
-            if let Some(&(true, _)) = self.hs_queue.front() {
-                if self.hs_secrets.is_some() {
-                    // Allow the caller to switch keys before proceeding.
-                    break;
-                }
+        loop {
+            match self.hs_queue.front() {
+                // Allow the caller to switch keys before an encrypted message goes out. This is
+                // checked before each message, because the hook may take the ones before it.
+                Some(&(true, _)) if self.hs_secrets.is_some() => break,
+                Some(_) => {}
+                None => break,
             }
+            let Some((_, msg)) = self.hs_queue.pop_front() else {
+                break;
+            };
+            buf.extend_from_slice(&msg);
         }
 
         if let Some(secrets) = self.hs_secrets.take() {

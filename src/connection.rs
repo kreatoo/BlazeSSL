@@ -12,6 +12,7 @@ use core::ffi::c_int;
 use core::{mem, ptr};
 use std::ffi::CString;
 use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::constants::{
 use crate::libcrypto::bio;
 use crate::libcrypto::types::BIO;
 use crate::libcrypto::{err, x509::OwnedX509, x509::OwnedX509Stack};
-use rustls::quic::Space;
+use rustls::quic::{Space, TransportParamsHook};
 use rustls::server::{AcceptedAlert, ClientAuthRequest};
 use rustls::{
     AlertDescription, CertificateError, Connection, HandshakeKind, MessageEvent, ProtocolVersion,
@@ -37,6 +38,7 @@ use crate::client_session;
 use crate::ctrl_support;
 use crate::early_data::{self, EarlyStep, ReadState, WriteState};
 use crate::error::{self, Error};
+use crate::ffi::clone_arc;
 use crate::key_log;
 use crate::libcrypto::bio::{Bio, Phase, Retry};
 use crate::msg_callback::{PaddingHook, OPENSSL_BEFORE_3_5};
@@ -2693,10 +2695,11 @@ impl NotThreadSafe<Ssl> {
             }
         };
 
-        // This looks up sessions, which can call the application. The connection is marked busy.
+        // The hook of the handshake calls the application, while the connection is busy. See
+        // `ServerHelloHook`.
         let hello = self.get_mut().quic.as_mut().map(|quic| {
-            let hello = mem::take(&mut quic.hello);
-            (hello, quic.send_params())
+            quic.resumption = Some(cache.clone());
+            (mem::take(&mut quic.hello), quic.hook_failed.clone())
         });
         let config = Arc::new(config);
         let result = {
@@ -2706,7 +2709,7 @@ impl NotThreadSafe<Ssl> {
                     .into_connection(config.clone())
                     .map(|conn| Connection::from(conn).into())
                     .map_err(|(error, alert)| (error, alert_record(alert))),
-                Some((hello, params)) => accept_quic(config.clone(), &hello, params),
+                Some((hello, failed)) => accept_quic(config.clone(), &hello, failed),
             }
         };
 
@@ -2720,6 +2723,9 @@ impl NotThreadSafe<Ssl> {
                 };
                 match failed {
                     Some(reason) => Err(Io::begin_send(self)?.abort_resumption(reason)),
+                    None if self.hook_failed() => {
+                        Err(Stop::broken(Error::ssl(error::INTERNAL_ERROR)))
+                    }
                     None => {
                         self.collect_quic();
                         Ok(())
@@ -2778,6 +2784,66 @@ impl NotThreadSafe<Ssl> {
         // SAFETY: both are None, so no pointer comes from the caller.
         self.set_bio(unsafe { Bio::new_pair(None, None) });
         Ok(())
+    }
+
+    /// Whether a callback of the ServerHello's hook failed.
+    fn hook_failed(&self) -> bool {
+        self.get()
+            .quic
+            .as_ref()
+            .is_some_and(|quic| quic.hook_failed.load(Ordering::Acquire))
+    }
+
+    /// Tell the application about the ServerHello, the handshake secrets, and what was queued
+    /// before them. Returns the transport parameters to send.
+    ///
+    /// None means that nothing is sent: a callback failed, or the application refused the session.
+    /// See `ServerHelloHook`.
+    fn server_hello_made(
+        &self,
+        initial: Vec<u8>,
+        common: &rustls::CommonState,
+    ) -> Option<Vec<u8>> {
+        {
+            let mut ssl = self.get_mut();
+            ssl.suite_snapshot = common.negotiated_cipher_suite().map(|suite| suite.suite());
+            let quic = ssl.quic.as_mut()?;
+            // As in `settle_resumption`, a refused session ends the handshake before anything is sent.
+            if quic
+                .resumption
+                .as_ref()
+                .is_some_and(|cache| cache.failure().is_some())
+            {
+                return None;
+            }
+            quic.events.push_back(Event::Send {
+                data: initial,
+                sent: 0,
+            });
+            quic.push_handshake_secrets();
+            // The callbacks can ask about the connection, although it is busy.
+            ssl.busy_view = Some(common);
+        }
+        // The view ends before this function does, in a panic too.
+        let _view = BusyView(self);
+
+        let mut given = 0;
+        loop {
+            match self.tell_quic() {
+                // While the application takes the data in parts, it is offered the rest at once, because
+                // rustls cannot wait here. So the secrets still come before the parameters are taken.
+                Err(Stop::Wait(_)) => match self.get().quic.as_ref()?.events.front() {
+                    Some(Event::Send { sent, .. }) if *sent > given => given = *sent,
+                    // It takes nothing now. The rest comes later, with the secrets after it.
+                    _ => break,
+                },
+                Ok(()) => break,
+                Err(_) => return None,
+            }
+        }
+        // The borrow ends here, before the view does.
+        let params = self.get_mut().quic.as_mut().map(Quic::send_params);
+        params
     }
 
     /// Run a callback of the application's QUIC implementation, while nothing is borrowed.
@@ -2953,6 +3019,11 @@ impl NotThreadSafe<Ssl> {
         }
         drop(io);
 
+        // A callback of the hook failed. For a secret, the alert is queued already.
+        if self.hook_failed() {
+            return Err(Stop::broken(Error::ssl(error::INTERNAL_ERROR)));
+        }
+
         if let Some(quic) = &mut self.get_mut().quic {
             quic.received(data);
         }
@@ -3010,20 +3081,67 @@ impl NotThreadSafe<Ssl> {
 
 /// Make a server's QUIC connection from a client hello that was looked at already. On failure,
 /// this also returns a record with the alert.
+///
+/// If the hook failed, the connection is returned anyway, as `process_quic` keeps it. The caller
+/// then sees `hook_failed`.
 fn accept_quic(
     config: Arc<ServerConfig>,
     hello: &[u8],
-    params: Vec<u8>,
+    hook_failed: Arc<AtomicBool>,
 ) -> Result<Transport, (rustls::Error, Vec<u8>)> {
     let version = rustls::quic::Version::V1;
     let internal = AlertDescription::InternalError;
-    let mut conn = rustls::quic::ServerConnection::new(config, version, params)
+    // The parameters come from the hook, when the ServerHello is made.
+    let mut conn = rustls::quic::ServerConnection::new(config, version, Vec::new())
         .map_err(|error| (error, plain_alert(internal).to_vec()))?;
+    conn.set_transport_params_hook(Arc::new(ServerHelloHook {
+        failed: hook_failed.clone(),
+    }));
     match conn.read_hs_in_space(hello, Space::Initial) {
         Ok(()) => Ok(rustls::quic::Connection::from(conn).into()),
+        Err(_) if hook_failed.load(Ordering::Acquire) => {
+            Ok(rustls::quic::Connection::from(conn).into())
+        }
         Err(error) => {
             let alert = conn.alert().unwrap_or(internal);
             Err((error, plain_alert(alert).to_vec()))
+        }
+    }
+}
+
+/// Ends the view of the connection that `server_hello_made` gives to the callbacks.
+struct BusyView<'a>(&'a NotThreadSafe<Ssl>);
+
+impl Drop for BusyView<'_> {
+    fn drop(&mut self) {
+        self.0.get_mut().busy_view = None;
+    }
+}
+
+/// The hook of a server's QUIC connection. rustls calls it when it has made the ServerHello, with
+/// the connection busy. It tells the application of the ServerHello and of the handshake secrets,
+/// as `tell_quic` does, and then takes the transport parameters.
+struct ServerHelloHook {
+    /// Set when a callback fails. The handshake then ends with the alert that is queued.
+    failed: Arc<AtomicBool>,
+}
+
+impl TransportParamsHook for ServerHelloHook {
+    fn server_hello(
+        &self,
+        initial: Vec<u8>,
+        common: &rustls::CommonState,
+    ) -> Result<Vec<u8>, AlertDescription> {
+        // The `SSL` is the one whose connection rustls is using, as for the verifier.
+        let params = clone_arc(SslCallbackContext::ssl_ptr().cast_const())
+            .and_then(|ssl| ssl.server_hello_made(initial, common));
+        match params {
+            Some(params) => Ok(params),
+            None => {
+                self.failed.store(true, Ordering::Release);
+                // The events carry the alert for the application. rustls needs one too.
+                Err(AlertDescription::InternalError)
+            }
         }
     }
 }

@@ -67,23 +67,22 @@ pub(super) struct ExtensionProcessing {
 
 impl ExtensionProcessing {
     pub(super) fn new(extra_exts: ServerExtensionsInput<'static>) -> Self {
+        let mut this = Self::default();
+        this.set_transport_parameters(extra_exts);
+        this
+    }
+
+    pub(super) fn set_transport_parameters(&mut self, extra_exts: ServerExtensionsInput<'static>) {
         let ServerExtensionsInput {
             transport_parameters,
         } = extra_exts;
 
-        let mut extensions = Box::new(ServerExtensions::default());
         match transport_parameters {
-            Some(TransportParameters::Quic(v)) => extensions.transport_parameters = Some(v),
+            Some(TransportParameters::Quic(v)) => self.extensions.transport_parameters = Some(v),
             Some(TransportParameters::QuicDraft(v)) => {
-                extensions.transport_parameters_draft = Some(v)
+                self.extensions.transport_parameters_draft = Some(v)
             }
             None => {}
-        }
-
-        Self {
-            extensions,
-            #[cfg(feature = "tls12")]
-            send_ticket: false,
         }
     }
 
