@@ -229,13 +229,106 @@ impl<T> Shared<T> {
         shared
     }
 
-    pub fn get(&self) -> RwLockReadGuard<'_, T> {
-        // A panic while writing is reported to the application, which may carry on.
-        self.lock.read().unwrap_or_else(|err| err.into_inner())
+    pub fn get(&self) -> SharedRef<'_, T> {
+        let held = Held::new(ptr::from_ref(&self.lock).cast());
+        SharedRef {
+            // A panic while writing is reported to the application, which may carry on.
+            guard: self.lock.read().unwrap_or_else(|err| err.into_inner()),
+            _held: held,
+        }
     }
 
-    pub fn get_mut(&self) -> RwLockWriteGuard<'_, T> {
-        self.lock.write().unwrap_or_else(|err| err.into_inner())
+    pub fn get_mut(&self) -> SharedMut<'_, T> {
+        let held = Held::new(ptr::from_ref(&self.lock).cast());
+        SharedMut {
+            guard: self.lock.write().unwrap_or_else(|err| err.into_inner()),
+            _held: held,
+        }
+    }
+}
+
+/// A shared borrow of a [`Shared`].
+pub struct SharedRef<'a, T> {
+    guard: RwLockReadGuard<'a, T>,
+    _held: Held,
+}
+
+impl<T> Deref for SharedRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+/// An exclusive borrow of a [`Shared`].
+pub struct SharedMut<'a, T> {
+    guard: RwLockWriteGuard<'a, T>,
+    _held: Held,
+}
+
+impl<T> Deref for SharedMut<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for SharedMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+/// In debug builds, this knows which [`Shared`] objects the thread has borrowed. A second borrow of one
+/// panics. In a release build it would work nearly always, and deadlock when another thread waits to write.
+struct Held {
+    #[cfg(debug_assertions)]
+    lock: *const (),
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static HELD: core::cell::RefCell<Vec<*const ()>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(debug_assertions)]
+impl Held {
+    fn new(lock: *const ()) -> Self {
+        // While a thread ends, the list may be gone. Then nothing is checked.
+        let again = HELD.try_with(|held| {
+            let mut held = held.borrow_mut();
+            let again = held.contains(&lock);
+            held.push(lock);
+            again
+        });
+        let this = Self { lock };
+        assert!(
+            again != Ok(true),
+            "this thread has borrowed the object already, which can deadlock"
+        );
+        this
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(at) = held.iter().rposition(|lock| *lock == self.lock) {
+                held.remove(at);
+            }
+        });
+    }
+}
+
+#[cfg(not(debug_assertions))]
+impl Held {
+    #[inline(always)]
+    fn new(_: *const ()) -> Self {
+        Self {}
     }
 }
 
@@ -335,5 +428,21 @@ mod tests {
             drop(hold);
         });
         assert_eq!(*cell.get(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_second_borrow_of_a_shared_object_is_found() {
+        let (one, two) = (Shared::new(1), Shared::new(2));
+        {
+            // Different objects may be borrowed at once.
+            let (a, b) = (one.get(), two.get());
+            assert_eq!(*a + *b, 3);
+            assert!(panics(|| one.get()));
+            assert!(panics(|| one.get_mut()));
+        }
+        // Nothing is left of them.
+        *one.get_mut() += 1;
+        assert_eq!(*one.get(), 2);
     }
 }

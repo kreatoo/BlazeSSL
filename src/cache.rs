@@ -973,7 +973,12 @@ impl StoresServerSessions for SingleServerCache {
         {
             return None;
         }
-        self.renewing(sess.get().creation_time, sess.get().time_out);
+        // One borrow for both: two at once deadlock with a thread that waits to change the session.
+        let (created, time_out) = {
+            let inner = sess.get();
+            (inner.creation_time, inner.time_out)
+        };
+        self.renewing(created, time_out);
         self.state().looked_up = Some(sess);
         Some(value)
     }

@@ -32,14 +32,16 @@ fn alg_list(algs: *const c_int, len: usize) -> impl Iterator<Item = c_int> {
 
 /// The chain inputs of a connection, as its handshake takes them.
 fn ssl_chain_inputs(ssl: &Ssl) -> ChainInputs {
+    // `auto_chain_store` borrows the context too, and two borrows at once can deadlock.
+    let extra = ssl
+        .ctx
+        .get()
+        .extra_chain_certs
+        .as_ref()
+        .map(|stack| stack.to_rustls())
+        .unwrap_or_default();
     ChainInputs {
-        extra: ssl
-            .ctx
-            .get()
-            .extra_chain_certs
-            .as_ref()
-            .map(|stack| stack.to_rustls())
-            .unwrap_or_default(),
+        extra,
         store: ssl.auto_chain_store(),
     }
 }

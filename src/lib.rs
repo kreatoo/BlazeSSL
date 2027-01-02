@@ -2670,6 +2670,8 @@ impl Ssl {
         }
         let verifier = self.verifier(provider.clone(), false);
 
+        // Asked for before the context is borrowed below. A second borrow of it can deadlock.
+        let has_servername_callback = self.servername_callback().cb.is_some();
         let extra_chain: Vec<CertificateDer<'static>> = self
             .ctx
             .get()
@@ -2756,7 +2758,7 @@ impl Ssl {
                     .verify_mode
                     .asks_in_handshake(self.server_version() == ProtocolVersion::TLSv1_3)
                     && self.verify_mode.server_must_verify_client(),
-                has_servername_callback: self.servername_callback().cb.is_some(),
+                has_servername_callback,
             });
 
         // With raw public keys, nothing is resumed. A session would carry a key of other settings.

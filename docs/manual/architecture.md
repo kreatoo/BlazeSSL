@@ -59,7 +59,7 @@ The C code gets a pointer to each object. The type of the pointer depends on its
 The cells that hold the objects follow these rules:
 
 - An `SSL` is in a `NotThreadSafe` cell. Borrowing it again while a borrow is open panics. The panic reaches the application as an internal error.
-- An `SSL_CTX` and an `SSL_SESSION` are in a `Shared` cell. The cell is a read-write lock. A thread that holds a borrow must not take another one, even for reading. That can deadlock.
+- An `SSL_CTX` and an `SSL_SESSION` are in a `Shared` cell. The cell is a read-write lock. A thread that holds a borrow must not take another one of the same object, even for reading. That deadlocks if another thread waits to write. A debug build panics on the second borrow, so the tests find it.
 
 When the last reference to an `SSL_CTX` goes, the library flushes the session cache. Then it frees the extra data.
 

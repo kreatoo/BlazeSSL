@@ -682,6 +682,13 @@ fn early_threads() {
     compare("early_threads");
 }
 
+/// Threads that connect while another thread changes the `SSL_CTX`. See `tests/ctx_threads.c`.
+#[test]
+#[ignore]
+fn ctx_threads() {
+    compare("ctx_threads");
+}
+
 /// The major and minor version of the OpenSSL that the build uses, from pkg-config.
 fn openssl_version() -> (u32, u32) {
     let out = Command::new("pkg-config")
